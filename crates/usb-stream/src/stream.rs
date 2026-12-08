@@ -375,15 +375,12 @@ impl<B: BulkIn> Pump<B> {
                 continue;
             };
             self.shared.received.fetch_add(1, Ordering::Relaxed);
-            let step = match completion.status {
-                Ok(()) => {
-                    let len = completion.actual_len.min(completion.buffer.len());
-                    self.deliver(&completion.buffer[..len], tx)
-                }
-                Err(_) => {
-                    cancelled = cancelled.saturating_add(self.transfer_size as u64);
-                    Step::Progress
-                }
+            let step = if let Ok(()) = completion.status {
+                let len = completion.actual_len.min(completion.buffer.len());
+                self.deliver(&completion.buffer[..len], tx)
+            } else {
+                cancelled = cancelled.saturating_add(self.transfer_size as u64);
+                Step::Progress
             };
             self.parked.push(completion.buffer);
             if step == Step::Ended {
@@ -447,7 +444,9 @@ mod tests {
 
     impl FakeBulkIn {
         fn state(&self) -> MutexGuard<'_, FakeState> {
-            self.state.lock().unwrap_or_else(|e| e.into_inner())
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
         fn push_data(&self, bytes: impl Into<Vec<u8>>) {
@@ -601,6 +600,10 @@ mod tests {
     fn an_empty_buffer_pool_is_counted_as_exact_missing() {
         let fake = FakeBulkIn::default();
         let (mut pump, tx, rx) = pump(fake.clone());
+        #[expect(
+            clippy::collection_is_never_read,
+            reason = "holds every buffer so the pool runs dry"
+        )]
         let mut held = Vec::new();
         for value in 0..=DEPTH {
             fake.push_data([value as u8; 4]);

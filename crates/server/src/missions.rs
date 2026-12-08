@@ -1,6 +1,8 @@
+use sdrmm_array::{MissionShape, descriptor};
 use sdrmm_wire::{
-    ChannelInfo, DeviceSet, Mission, MissionBody, MissionControl, MissionProblem, MissionWorkspace,
-    MissionsResponse, NodeBody, PatchGraph, PatchNode, StateSnapshot, mission::MAX_MISSIONS,
+    ChannelInfo, DeviceSet, FixMethod, Mission, MissionBody, MissionControl, MissionProblem,
+    MissionWorkspace, MissionsResponse, NodeBody, PatchGraph, PatchNode, StateSnapshot,
+    TriangulationNode, mission::MAX_MISSIONS,
 };
 use sha2::{Digest, Sha256};
 
@@ -73,11 +75,11 @@ impl<'a> Scene<'a> {
     fn build(&self, node: &PatchNode) -> Option<Mission> {
         let built = match &node.body {
             NodeBody::Hunt(settings) => hunt::hunt(self, &node.id, settings),
-            NodeBody::Df(_) => coherent::df(self, &node.id),
-            NodeBody::PassiveRadar(_) => coherent::radar(self, &node.id),
             NodeBody::SignalMap(settings) => survey::survey(self, &node.id, settings),
-            NodeBody::Triangulation(_) => triangulation::triangulation(self, &node.id),
-            _ => return None,
+            NodeBody::Triangulation(node_body) if on_grid(node_body) => {
+                triangulation::triangulation(self, &node.id)
+            }
+            body => coherent::coherent(self, &node.id, processor_mission(body)?),
         };
         Some(Mission {
             node: node.id.clone(),
@@ -90,15 +92,21 @@ impl<'a> Scene<'a> {
     }
 }
 
-const fn is_mission(body: &NodeBody) -> bool {
-    matches!(
-        body,
-        NodeBody::Hunt(_)
-            | NodeBody::Df(_)
-            | NodeBody::PassiveRadar(_)
-            | NodeBody::SignalMap(_)
-            | NodeBody::Triangulation(_)
-    )
+fn processor_mission(body: &NodeBody) -> Option<MissionShape> {
+    descriptor(body.processor_params()?.type_id())?.mission()
+}
+
+fn is_mission(body: &NodeBody) -> bool {
+    match body {
+        NodeBody::Hunt(_) | NodeBody::SignalMap(_) => true,
+        NodeBody::Triangulation(triangulation) => on_grid(triangulation),
+        body => processor_mission(body).is_some(),
+    }
+}
+
+/// Lines keeps no fusion state to follow or clear, so only a grid is a mission.
+fn on_grid(triangulation: &TriangulationNode) -> bool {
+    triangulation.settings.method == FixMethod::Grid
 }
 
 fn label(node: &PatchNode) -> String {

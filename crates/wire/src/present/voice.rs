@@ -1,70 +1,16 @@
 use super::{
     ClipName, EventPayload, Field, FieldValue, Place, Presentation, Unit, VoiceFacts, count,
-    fields, flag, joined, lat_lon, measure::modulation_label, number, only_if, percent, position,
-    text, text_of, trimmed,
+    fields, flag, joined, lat_lon, number, only_if, percent, position, text, text_of, trimmed,
 };
 use crate::{
-    decode::{
-        DvFrame, DvFrameKind, DvMode, DvTrunkProtocol, EventKind, ScramblerStatus,
-        ToneSquelchStatus,
-    },
-    monitor::Transmission,
+    decode::{CodeStyle, DvFrame, DvFrameKind, EventKind, SiteNaming, modulation_label},
+    monitor::{Transmission, TransmissionState},
     rest::VoiceCall,
     units::hertz,
 };
 
-impl EventPayload for ToneSquelchStatus {
-    fn present(&self, _kind: EventKind) -> Presentation {
-        let mut parts = Vec::new();
-        if let Some(hz) = self.ctcss_hz {
-            parts.push(format!("CTCSS {hz:.1} Hz"));
-        }
-        if let Some(code) = self.dcs_code {
-            parts.push(format!("DCS {code:03}"));
-        }
-        if parts.is_empty() {
-            parts.push("no tone".to_owned());
-        }
-        let squelch = if self.open { "open" } else { "muted" };
-        parts.push(squelch.to_owned());
-        Presentation {
-            fields: fields(&[
-                ("CTCSS", number(self.ctcss_hz, Unit::Hz, 1)),
-                (
-                    "DCS",
-                    self.dcs_code.and_then(|code| text_of(format!("{code:03}"))),
-                ),
-                ("Audio", text_of(squelch)),
-            ]),
-            ..Presentation::of(joined(parts))
-        }
-    }
-}
-
-impl EventPayload for ScramblerStatus {
-    fn present(&self, _kind: EventKind) -> Presentation {
-        let found = self.inversion_hz.is_some();
-        Presentation {
-            fields: fields(&[
-                ("Inversion", number(self.inversion_hz, Unit::Hz, 0)),
-                (
-                    "Confidence",
-                    percent(self.confidence as f32).filter(|_| found),
-                ),
-            ]),
-            ..Presentation::of(match self.inversion_hz {
-                Some(hz) => format!(
-                    "inversion {hz:.0} Hz · {:.0}% confidence",
-                    self.confidence * 100.0
-                ),
-                None => "no inversion".to_owned(),
-            })
-        }
-    }
-}
-
 impl EventPayload for DvFrame {
-    fn present(&self, _kind: EventKind) -> Presentation {
+    fn present(&self, _kind: &EventKind) -> Presentation {
         Presentation {
             entity: trimmed(self.source_call.as_deref())
                 .or_else(|| self.source.map(|id| id.to_string())),
@@ -77,71 +23,104 @@ impl EventPayload for DvFrame {
             }),
             callsign: trimmed(self.source_call.as_deref()),
             fields: dv_fields(self),
+            verified: Some(dv_verified(self)),
             ..Presentation::of(dv_summary(self))
         }
     }
 }
 
+/// A frame whose check passed, or voice whose frame carries no check.
+fn dv_verified(f: &DvFrame) -> bool {
+    f.crc_verified == Some(true)
+        || matches!(f.kind, DvFrameKind::Voice) && f.crc_verified != Some(false)
+}
+
 fn dv_fields(f: &DvFrame) -> Vec<Field> {
     let mut shown = fields(&[
-        ("Mode", text_of(f.mode.label())),
-        ("Frame", text_of(dv_frame_kind(f.kind))),
-        ("Network", text(Some(&dv_network(f)))),
-        ("Vendor", dv_vendor(f)),
-        ("Trunking", text(Some(&dv_trunking(f)))),
-        ("Parties", text(f.parties().as_deref())),
-        ("Talker alias", text(f.talker_alias.as_deref())),
+        ("mode", "Mode", text(Some(&f.mode))),
+        ("frame", "Frame", text_of(dv_frame_kind(f.kind))),
+        ("network", "Network", text(Some(&dv_network(f)))),
+        ("vendor", "Vendor", dv_vendor(f)),
+        ("trunking", "Trunking", text(Some(&dv_trunking(f)))),
+        ("parties", "Parties", text(f.parties().as_deref())),
         (
+            "talker_alias",
+            "Talker alias",
+            text(f.talker_alias.as_deref()),
+        ),
+        (
+            "call",
             "Call",
             f.group_call.and_then(|group| text_of(call_type(group))),
         ),
-        ("Via", text(f.via.as_deref())),
-        ("Signalling", text(f.opcode.as_deref())),
-        ("Position", position(f.lat, f.lon)),
+        ("via", "Via", text(f.via.as_deref())),
+        ("signalling", "Signalling", text(f.opcode.as_deref())),
+        ("position", "Position", position(f.lat, f.lon)),
         (
+            "position_error",
             "Position error",
             number(f.position_error_m, Unit::Metres, 0),
         ),
-        ("Channel", count(f.channel)),
-        ("Channel frequency", dv_channel_definition(f)),
-        ("Rest channel", count(f.rest_channel)),
+        ("channel", "Channel", count(f.channel)),
+        (
+            "channel_frequency",
+            "Channel frequency",
+            dv_channel_definition(f),
+        ),
+        ("rest_channel", "Rest channel", count(f.rest_channel)),
     ]);
     shown.extend(dv_site_fields(f));
     shown.extend(fields(&[
-        ("Emergency", flag(f.emergency)),
-        ("Late entry", flag(f.late_entry)),
-        ("Slot activity", text(Some(&slot_activity(f)))),
-        ("Encrypted", flag(f.encrypted)),
+        ("emergency", "Emergency", flag(f.emergency)),
+        ("late_entry", "Late entry", flag(f.late_entry)),
         (
+            "slot_activity",
+            "Slot activity",
+            text(Some(&slot_activity(f))),
+        ),
+        ("encrypted", "Encrypted", flag(f.encrypted)),
+        (
+            "algorithm",
             "Algorithm",
             f.algorithm_id.and_then(|id| text_of(hex(id, 2))),
         ),
-        ("Key ID", f.key_id.and_then(|id| text_of(hex(id, 4)))),
-        ("Message indicator", text(f.message_indicator.as_deref())),
         (
+            "key_id",
+            "Key ID",
+            f.key_id.and_then(|id| text_of(hex(id, 4))),
+        ),
+        (
+            "message_indicator",
+            "Message indicator",
+            text(f.message_indicator.as_deref()),
+        ),
+        ("cipher", "Deciphered", text(f.cipher.as_deref())),
+        (
+            "repaired",
             "Repaired",
             count(Some(f.errors_corrected).filter(|bits| *bits > 0)),
         ),
         (
+            "checksum",
             "Checksum",
             f.crc_verified.and_then(|ok| text_of(checksum(ok))),
         ),
-        ("Text", text(f.text.as_deref())),
-        ("Data", text(f.data.as_deref())),
+        ("text", "Text", text(f.text.as_deref())),
+        ("data", "Data", text(f.data.as_deref())),
     ]));
     shown
 }
 
 fn dv_site_fields(f: &DvFrame) -> Vec<Field> {
-    let (network, system, site) = if f.mode == DvMode::Tetra {
+    let (network, system, site) = if f.site_naming == SiteNaming::Cellular {
         ("MNC", "MCC", "Location area")
     } else {
         ("Network ID", "System ID", "Site ID")
     };
     fields(&[
-        (network, f.network_id.and_then(text_of)),
-        (system, f.system_id.and_then(text_of)),
-        (site, f.site_id.and_then(text_of)),
+        ("network", network, f.network_id.and_then(text_of)),
+        ("system", system, f.system_id.and_then(text_of)),
+        ("site", site, f.site_id.and_then(text_of)),
     ])
 }
 
@@ -179,10 +158,10 @@ fn dv_network(f: &DvFrame) -> String {
 }
 
 fn color_code(f: &DvFrame) -> Option<String> {
-    f.color_code.map(|cc| match f.mode {
-        DvMode::P25 => format!("NAC {cc:03X}"),
-        DvMode::Nxdn | DvMode::Dpmr => format!("RAN {cc}"),
-        _ => format!("CC {cc}"),
+    f.color_code.map(|cc| match f.code_style {
+        CodeStyle::Nac => format!("NAC {cc:03X}"),
+        CodeStyle::Ran => format!("RAN {cc}"),
+        CodeStyle::ColorCode => format!("CC {cc}"),
     })
 }
 
@@ -195,11 +174,7 @@ fn dv_vendor(f: &DvFrame) -> Option<FieldValue> {
 }
 
 fn dv_trunking(f: &DvFrame) -> String {
-    let system = f.trunk_protocol.map(|protocol| match protocol {
-        DvTrunkProtocol::CapacityPlus => "Capacity Plus",
-        DvTrunkProtocol::HyteraXpt => "Hytera XPT",
-        DvTrunkProtocol::TierThree => "Tier III",
-    });
+    let system = f.trunk_label.as_deref().or(f.trunk_protocol.as_deref());
     let role = f.control_channel.map(|control| {
         if control {
             "control channel"
@@ -226,8 +201,7 @@ fn slot_activity(f: &DvFrame) -> String {
         .map(|item| {
             let hash = item
                 .destination_hash
-                .map(|hash| format!(" (hash {})", hex(hash, 2)))
-                .unwrap_or_default();
+                .map_or_default(|hash| format!(" (hash {})", hex(hash, 2)));
             format!("TS{} {}{hash}", item.slot, item.activity)
         })
         .collect::<Vec<_>>()
@@ -235,7 +209,7 @@ fn slot_activity(f: &DvFrame) -> String {
 }
 
 fn dv_summary(f: &DvFrame) -> String {
-    let mut parts = vec![f.mode.label().to_owned()];
+    let mut parts = vec![f.mode.clone()];
     if let Some(slot) = f.slot {
         parts.push(format!("TS{slot}"));
     }
@@ -258,7 +232,7 @@ fn dv_summary(f: &DvFrame) -> String {
 }
 
 impl EventPayload for VoiceCall {
-    fn present(&self, _kind: EventKind) -> Presentation {
+    fn present(&self, _kind: &EventKind) -> Presentation {
         Presentation {
             entity: self.source.map(|id| id.to_string()),
             voice: Some(VoiceFacts {
@@ -280,6 +254,7 @@ impl EventPayload for VoiceCall {
                 }),
             }),
             audio_error: self.audio_error.clone(),
+            text: self.transcript.clone(),
             fields: call_fields(self),
             ..Presentation::of(call_summary(self))
         }
@@ -291,21 +266,35 @@ impl EventPayload for VoiceCall {
 }
 
 fn call_fields(c: &VoiceCall) -> Vec<Field> {
-    let destination = c.destination.map(|id| match c.group_call {
-        Some(false) => format!("radio {id}"),
-        _ => format!("talkgroup {id}"),
-    });
+    let destination = c
+        .destination
+        .map(|id| match (c.group_call, &c.talkgroup_name) {
+            (Some(false), _) => format!("radio {id}"),
+            (_, Some(name)) => format!("{name} (talkgroup {id})"),
+            (_, None) => format!("talkgroup {id}"),
+        });
     fields(&[
-        ("Mode", text_of(c.mode_label())),
-        ("Destination", text(destination.as_deref())),
-        ("Source", c.source.and_then(text_of)),
-        ("Timeslot", count(c.slot)),
-        ("Colour code", count(c.color_code)),
-        ("Duration", seconds(c.duration_ms, 1)),
-        ("Started", Some(FieldValue::Time(c.started_at.clone()))),
-        ("Emergency", only_if(c.emergency)),
-        ("Encrypted", only_if(c.encrypted)),
-        ("Audio", text(c.audio_error.as_deref())),
+        ("mode", "Mode", text_of(c.mode_label())),
+        ("destination", "Destination", text(destination.as_deref())),
+        ("source", "Source", c.source.and_then(text_of)),
+        ("talker_alias", "Alias", text(c.talker_alias.as_deref())),
+        ("timeslot", "Timeslot", count(c.slot)),
+        ("colour_code", "Colour code", count(c.color_code)),
+        ("duration", "Duration", seconds(c.duration_ms, 1)),
+        (
+            "started",
+            "Started",
+            Some(FieldValue::Time(c.started_at.clone())),
+        ),
+        ("emergency", "Emergency", only_if(c.emergency)),
+        ("encrypted", "Encrypted", only_if(c.encrypted)),
+        (
+            "key",
+            "Key ID",
+            c.key_id.and_then(|id| text_of(format!("{id:X}"))),
+        ),
+        ("audio", "Audio", text(c.audio_error.as_deref())),
+        ("transcript", "Transcript", text(c.transcript.as_deref())),
     ])
 }
 
@@ -316,10 +305,11 @@ fn seconds(ms: u64, digits: u8) -> Option<FieldValue> {
 fn call_summary(c: &VoiceCall) -> String {
     let mut parts = vec![c.mode_label()];
     if let Some(id) = c.destination {
-        parts.push(match c.group_call {
-            Some(true) => format!("talkgroup {id}"),
-            Some(false) => format!("radio {id}"),
-            None => format!("to {id}"),
+        parts.push(match (c.group_call, &c.talkgroup_name) {
+            (Some(false), _) => format!("radio {id}"),
+            (_, Some(name)) => name.clone(),
+            (Some(true), None) => format!("talkgroup {id}"),
+            (None, None) => format!("to {id}"),
         });
     }
     parts.extend(c.source.map(|id| format!("from {id}")));
@@ -332,11 +322,12 @@ fn call_summary(c: &VoiceCall) -> String {
     if c.encrypted {
         parts.push("encrypted".to_owned());
     }
+    parts.extend(trimmed(c.transcript.as_deref()));
     joined(parts)
 }
 
 impl EventPayload for Transmission {
-    fn present(&self, _kind: EventKind) -> Presentation {
+    fn present(&self, _kind: &EventKind) -> Presentation {
         Presentation {
             duration_ms: Some(self.duration_ms),
             clip: self.audio.clone(),
@@ -349,6 +340,7 @@ impl EventPayload for Transmission {
                 freq_hz: None,
                 tag: None,
             }),
+            text: self.transcript.clone(),
             fields: transmission_fields(self),
             ..Presentation::of(self.summary())
         }
@@ -360,6 +352,9 @@ impl EventPayload for Transmission {
 }
 
 fn transmission_fields(t: &Transmission) -> Vec<Field> {
+    if t.state == TransmissionState::Problem {
+        return fields(&[("error", "Error", text(t.error.as_deref()))]);
+    }
     let decoder = t.decoder.as_deref().map(|decoder| {
         let how = if t.decoder_confirmed {
             "confirmed"
@@ -369,22 +364,29 @@ fn transmission_fields(t: &Transmission) -> Vec<Field> {
         format!("{} ({how})", decoder.to_uppercase())
     });
     fields(&[
-        ("Transmission", text_of(t.id)),
-        ("State", text_of(t.state.label())),
+        ("transmission", "Transmission", text_of(t.id)),
+        ("state", "State", text_of(t.state.label())),
         (
+            "frequency",
             "Frequency",
             number(Some(t.signal.frequency_hz), Unit::Hz, 0),
         ),
         (
+            "bandwidth",
             "Bandwidth",
             number(Some(t.signal.bandwidth_hz), Unit::Hz, 0),
         ),
-        ("Modulation", text_of(modulation_label(&t.signal))),
-        ("Decoder", text(decoder.as_deref())),
-        ("Confidence", percent(t.signal.confidence)),
-        ("SNR", number(Some(t.signal.snr_db), Unit::Db, 1)),
-        ("Duration", seconds(t.duration_ms, 2)),
-        ("Error", text(t.error.as_deref())),
+        (
+            "modulation",
+            "Modulation",
+            text_of(modulation_label(&t.signal)),
+        ),
+        ("decoder", "Decoder", text(decoder.as_deref())),
+        ("confidence", "Confidence", percent(t.signal.confidence)),
+        ("snr", "SNR", number(Some(t.signal.snr_db), Unit::Db, 1)),
+        ("duration", "Duration", seconds(t.duration_ms, 2)),
+        ("error", "Error", text(t.error.as_deref())),
+        ("transcript", "Transcript", text(t.transcript.as_deref())),
     ])
 }
 
@@ -395,7 +397,7 @@ mod tests {
     fn dv(json: serde_json::Value) -> Presentation {
         serde_json::from_value::<DvFrame>(json)
             .unwrap()
-            .present(EventKind::Dv)
+            .present(&EventKind::DV)
     }
 
     #[test]
@@ -441,7 +443,7 @@ mod tests {
     #[test]
     fn a_tetra_cell_is_named_by_country_network_and_area() {
         let view = dv(serde_json::json!({
-            "mode": "tetra", "kind": "control", "errors_corrected": 0, "system_id": 250,
+            "mode": "TETRA", "site_naming": "cellular", "kind": "control", "errors_corrected": 0, "system_id": 250,
             "network_id": 13, "site_id": 1052, "color_code": 44,
         }));
         assert_eq!(view.field("MCC"), text_of(250).as_ref());
@@ -454,7 +456,7 @@ mod tests {
     fn trunking_names_the_side_and_the_checksum() {
         let control = dv(serde_json::json!({
             "mode": "dmr", "kind": "control", "errors_corrected": 0,
-            "trunk_protocol": "tier_three", "control_channel": true, "crc_verified": true,
+            "trunk_protocol": "tier_three", "trunk_label": "Tier III", "control_channel": true, "crc_verified": true,
         }));
         assert_eq!(
             control.field("Trunking"),
@@ -463,7 +465,7 @@ mod tests {
         assert_eq!(control.field("Checksum"), text_of("verified").as_ref());
         let traffic = dv(serde_json::json!({
             "mode": "dmr", "kind": "control", "errors_corrected": 0,
-            "trunk_protocol": "tier_three", "control_channel": false, "crc_verified": false,
+            "trunk_protocol": "tier_three", "trunk_label": "Tier III", "control_channel": false, "crc_verified": false,
         }));
         assert_eq!(
             traffic.field("Trunking"),
@@ -484,11 +486,11 @@ mod tests {
         let view = serde_json::from_value::<VoiceCall>(serde_json::json!({
             "id": 1, "node": "n", "started_at": "2026-01-01T00:00:00Z",
             "ended_at": "2026-01-01T00:00:04Z", "duration_ms": 4200, "device_set": 0,
-            "channel": 0, "freq_hz": 438e6, "mode": "dmr", "slot": 1, "destination": 9,
+            "channel": 0, "freq_hz": 438e6, "mode": "DMR", "slot": 1, "destination": 9,
             "group_call": false, "source": 2621, "encrypted": false, "emergency": true,
         }))
         .unwrap()
-        .present(EventKind::Call);
+        .present(&EventKind::CALL);
         assert_eq!(view.field("Mode"), text_of("DMR").as_ref());
         assert_eq!(view.field("Destination"), text_of("radio 9").as_ref());
         assert_eq!(
@@ -504,8 +506,59 @@ mod tests {
     }
 
     #[test]
+    fn a_transcribed_call_says_what_was_heard_in_its_summary() {
+        let call = |transcript: &str| {
+            serde_json::from_value::<VoiceCall>(serde_json::json!({
+                "id": 1, "node": "n", "started_at": "2026-01-01T00:00:00Z",
+                "ended_at": "2026-01-01T00:00:04Z", "duration_ms": 4200, "device_set": 0,
+                "channel": 0, "freq_hz": 119.9e6, "mode": "am", "encrypted": false,
+                "emergency": false, "transcript": transcript,
+            }))
+            .unwrap()
+            .present(&EventKind::CALL)
+        };
+        assert!(
+            call(" cleared for takeoff ")
+                .summary
+                .ends_with(" · cleared for takeoff")
+        );
+        assert!(call("  ").summary.ends_with("4.2 s"));
+    }
+
+    #[test]
+    fn a_transcribed_transmission_says_what_was_heard_in_its_summary() {
+        let mut heard = crate::decode::test_kinds::transmission();
+        heard.transcript = Some("contact radar".to_owned());
+        assert!(
+            heard
+                .present(&EventKind::TRANSMISSION)
+                .summary
+                .ends_with(" · contact radar")
+        );
+    }
+
+    #[test]
+    fn a_named_talkgroup_leads_with_its_name() {
+        let view = serde_json::from_value::<VoiceCall>(serde_json::json!({
+            "id": 1, "node": "n", "started_at": "2026-01-01T00:00:00Z",
+            "ended_at": "2026-01-01T00:00:04Z", "duration_ms": 4200, "device_set": 0,
+            "channel": 0, "freq_hz": 851e6, "mode": "P25", "destination": 9,
+            "group_call": true, "talkgroup_name": "Fire", "encrypted": false, "emergency": false,
+        }))
+        .unwrap()
+        .present(&EventKind::CALL);
+        assert_eq!(
+            view.field("Destination"),
+            text_of("Fire (talkgroup 9)").as_ref()
+        );
+        assert!(view.summary.contains("Fire"));
+        assert!(!view.summary.contains("talkgroup 9"));
+    }
+
+    #[test]
     fn a_transmission_lists_its_signal_and_decoder() {
-        let mut view = crate::decode::fixtures::fixture(EventKind::Transmission).present();
+        let mut heard = crate::decode::test_kinds::transmission();
+        let mut view = heard.present(&EventKind::TRANSMISSION);
         assert_eq!(view.field("State"), text_of("completed").as_ref());
         assert_eq!(
             view.field("Frequency"),
@@ -517,48 +570,9 @@ mod tests {
             number(Some(1.0), Unit::Seconds, 2).as_ref()
         );
         assert_eq!(view.field("Decoder"), None);
-        let crate::DecoderEvent::Transmission(mut heard) =
-            crate::decode::fixtures::fixture(EventKind::Transmission)
-        else {
-            panic!("transmission fixture");
-        };
-        heard.decoder = Some("pocsag".to_owned());
+        heard.decoder = Some("probe".to_owned());
         heard.decoder_confirmed = true;
-        view = heard.present(EventKind::Transmission);
-        assert_eq!(
-            view.field("Decoder"),
-            text_of("POCSAG (confirmed)").as_ref()
-        );
-    }
-
-    #[test]
-    fn tone_and_scrambler_show_what_was_heard() {
-        let tone = ToneSquelchStatus {
-            ctcss_hz: Some(88.5),
-            dcs_code: None,
-            open: true,
-        }
-        .present(EventKind::Tone);
-        assert_eq!(tone.labels(), ["CTCSS", "Audio"]);
-        assert_eq!(tone.field("Audio"), text_of("open").as_ref());
-        let dcs = ToneSquelchStatus {
-            ctcss_hz: None,
-            dcs_code: Some(23),
-            open: false,
-        }
-        .present(EventKind::Tone);
-        assert_eq!(dcs.field("DCS"), text_of("023").as_ref());
-        let none = ScramblerStatus {
-            inversion_hz: None,
-            confidence: 0.2,
-        }
-        .present(EventKind::Scrambler);
-        assert!(none.fields.is_empty());
-        let found = ScramblerStatus {
-            inversion_hz: Some(3_300.0),
-            confidence: 0.9,
-        }
-        .present(EventKind::Scrambler);
-        assert_eq!(found.labels(), ["Inversion", "Confidence"]);
+        view = heard.present(&EventKind::TRANSMISSION);
+        assert_eq!(view.field("Decoder"), text_of("PROBE (confirmed)").as_ref());
     }
 }

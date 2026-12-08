@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use sdrmm_device::{
     BlockPool, Capture, CaptureConfig, CaptureRadio, DeviceDriver, DeviceError, RxSink, SdrDevice,
@@ -6,7 +9,7 @@ use sdrmm_device::{
     net::{Adopted, CONNECT_TIMEOUT, Connection, Endpoint, Read},
     single_rx_sink,
 };
-use sdrmm_wire::{Capabilities, DeviceInfo, DeviceSettings};
+use sdrmm_wire::{Capabilities, DeviceBackend, DeviceInfo, DeviceSettings};
 
 use crate::{
     caps::Remote,
@@ -15,10 +18,16 @@ use crate::{
 };
 
 mod caps;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod proto;
 mod stream;
 
-const DRIVER_ID: &str = "rtltcp";
+const DRIVER_ID: DeviceBackend = DeviceBackend::RTLTCP;
+
+const PATIENCE: Duration = Duration::from_secs(15);
+const BETWEEN_DIALS: Duration = Duration::from_millis(500);
+const GREETING_HANDOFF: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default)]
 pub struct RtlTcpDriver {
@@ -34,7 +43,7 @@ impl RtlTcpDriver {
 
 fn device_info(endpoint: &Endpoint) -> DeviceInfo {
     DeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key: endpoint.to_string(),
         label: format!("rtl_tcp {endpoint}"),
         serial: None,
@@ -43,8 +52,13 @@ fn device_info(endpoint: &Endpoint) -> DeviceInfo {
 }
 
 impl DeviceDriver for RtlTcpDriver {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         DRIVER_ID
+    }
+
+    fn spec(&self) -> sdrmm_wire::BackendSpec {
+        sdrmm_wire::BackendSpec::new(DRIVER_ID, "rtl_tcp", sdrmm_wire::BackendReach::Network)
+            .address_hint("192.168.1.5:1234")
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -66,21 +80,46 @@ impl DeviceDriver for RtlTcpDriver {
         }
         Some(device_info(&endpoint))
     }
+
+    fn adopted(&self) -> Vec<String> {
+        self.adopted.keys()
+    }
+
+    fn forget(&self, key: &str) -> bool {
+        self.adopted.forget(key)
+    }
+}
+
+fn dial(endpoint: &Endpoint) -> Result<Connection, DeviceError> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let unanswered = match endpoint.connect_within(CONNECT_TIMEOUT) {
+            Ok(socket) => return Ok(Connection::new(socket)),
+            Err(unanswered) => unanswered,
+        };
+        if Instant::now() + BETWEEN_DIALS >= deadline {
+            return Err(unanswered);
+        }
+        std::thread::sleep(BETWEEN_DIALS);
+    }
 }
 
 fn connect(endpoint: &Endpoint) -> Result<(Connection, Greeting), DeviceError> {
-    let connection = Connection::new(endpoint.connect()?);
+    let connection = dial(endpoint)?;
+    let deadline = Instant::now() + PATIENCE;
     let mut bytes = [0u8; GREETING_LEN];
     let mut got = 0;
     while got < GREETING_LEN {
-        match connection.read(&mut bytes[got..], CONNECT_TIMEOUT) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(DeviceError::InUse(format!(
+                "{endpoint}: no rtl_tcp greeting within {PATIENCE:?}; the server serves one \
+                 client at a time"
+            )));
+        }
+        match connection.read(&mut bytes[got..], left.min(CONNECT_TIMEOUT)) {
             Read::Got(n) => got += n,
-            Read::Idle => {
-                return Err(DeviceError::InUse(format!(
-                    "{endpoint}: no rtl_tcp greeting within {CONNECT_TIMEOUT:?}; the server serves \
-                     one client at a time"
-                )));
-            }
+            Read::Idle => {}
             Read::Ended => {
                 return Err(DeviceError::Io(format!(
                     "{endpoint}: {}",
@@ -94,8 +133,15 @@ fn connect(endpoint: &Endpoint) -> Result<(Connection, Greeting), DeviceError> {
 }
 
 #[derive(Debug)]
+struct Greeted {
+    connection: Arc<Connection>,
+    at: Instant,
+}
+
+#[derive(Debug)]
 struct RtlRadio {
     endpoint: Endpoint,
+    greeted: Mutex<Option<Greeted>>,
     connection: Mutex<Option<Arc<Connection>>>,
     remote: Mutex<Remote>,
     pool: BlockPool,
@@ -111,30 +157,45 @@ impl RtlRadio {
         }
         Ok(())
     }
+
+    fn link(&self) -> Result<Arc<Connection>, DeviceError> {
+        let stale = lock(&self.connection).take();
+        if let Some(stale) = stale {
+            stale.close();
+        }
+        let greeted = lock(&self.greeted).take();
+        if let Some(greeted) = greeted {
+            if greeted.at.elapsed() < GREETING_HANDOFF {
+                return Ok(greeted.connection);
+            }
+            greeted.connection.close();
+        }
+        Ok(Arc::new(connect(&self.endpoint)?.0))
+    }
 }
 
 impl CaptureRadio for RtlRadio {
     type Stream = RtlTcpStream;
 
     fn arm(&self) -> Result<RtlTcpStream, DeviceError> {
-        let (connection, greeting) = connect(&self.endpoint)?;
-        let connection = Arc::new(connection);
+        let connection = self.link()?;
         let remote = lock(&self.remote);
         for (command, param) in remote.replay() {
             connection.send(&frame(command, param))?;
         }
         *lock(&self.connection) = Some(connection.clone());
         drop(remote);
-        tracing::debug!(
-            endpoint = %self.endpoint,
-            tuner = greeting.tuner.name(),
-            "rtl_tcp stream armed"
-        );
+        tracing::debug!(endpoint = %self.endpoint, "rtl_tcp stream armed");
         Ok(RtlTcpStream::new(connection, self.pool.clone()))
     }
 
     fn disarm(&self) {
-        if let Some(connection) = lock(&self.connection).take() {
+        let greeted = lock(&self.greeted).take();
+        if let Some(greeted) = greeted {
+            greeted.connection.close();
+        }
+        let connection = lock(&self.connection).take();
+        if let Some(connection) = connection {
             connection.close();
         }
     }
@@ -151,7 +212,6 @@ pub struct RtlTcpDevice {
 impl RtlTcpDevice {
     fn open(endpoint: Endpoint) -> Result<Self, DeviceError> {
         let (connection, greeting) = connect(&endpoint)?;
-        connection.close();
         let gain_table = caps::gain_table(greeting.tuner, greeting.gain_steps);
         tracing::info!(
             %endpoint,
@@ -167,6 +227,10 @@ impl RtlTcpDevice {
             gain_table,
             radio: Arc::new(RtlRadio {
                 endpoint,
+                greeted: Mutex::new(Some(Greeted {
+                    connection: Arc::new(connection),
+                    at: Instant::now(),
+                })),
                 connection: Mutex::new(None),
                 remote: Mutex::new(remote),
                 pool: BlockPool::default(),
@@ -199,7 +263,7 @@ impl SdrDevice for RtlTcpDevice {
             self.radio.clone(),
             stream::converter(),
             single_rx_sink(sinks)?,
-            CaptureConfig::new("sdrmm-rtltcp-rx", DRIVER_ID)
+            CaptureConfig::new("sdrmm-rtltcp-rx", DRIVER_ID.as_str())
                 .with_sample_rate(self.settings.sample_rate),
         )
     }

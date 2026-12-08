@@ -1,4 +1,7 @@
-use sdrmm_device::{DeviceError, check_stream_settings};
+use sdrmm_device::{
+    DeviceError, check_stream_settings,
+    rtl2832::{R82XX_GAINS, RATE_MENU, RATE_WINDOWS, nearest_gain, rate_ranges},
+};
 use sdrmm_wire::{
     Agc, AgcSetting, Capabilities, DcArtifact, DeviceSettings, Duplex, ExtraSetting, ExtraValue,
     GainKind, GainStage, GainValue, Range, StreamScope,
@@ -7,19 +10,6 @@ use sdrmm_wire::{
 use crate::proto::{Command, Tuner, ordered};
 
 pub(crate) const RTL_AGC: &str = "rtl_agc";
-
-const RATE_MENU: [f64; 9] = [
-    250_000.0,
-    1_024_000.0,
-    1_536_000.0,
-    1_920_000.0,
-    2_048_000.0,
-    2_400_000.0,
-    2_560_000.0,
-    2_880_000.0,
-    3_200_000.0,
-];
-const RATE_WINDOWS: [(f64, f64); 2] = [(225_001.0, 300_000.0), (900_001.0, 3_200_000.0)];
 
 const PPM_MAX: f64 = 200.0;
 
@@ -34,10 +24,6 @@ const FC0013_GAINS: [i32; 23] = [
     188, 191, 197,
 ];
 const FC2580_GAINS: [i32; 1] = [0];
-const R82XX_GAINS: [i32; 29] = [
-    0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254, 280, 297, 328, 338, 364, 372,
-    386, 402, 421, 434, 439, 445, 480, 496,
-];
 
 pub(crate) fn gain_table(tuner: Tuner, reported_steps: u32) -> &'static [i32] {
     let table: &'static [i32] = match tuner {
@@ -90,7 +76,7 @@ pub(crate) fn capabilities(tuner: Tuner, gains: &[i32]) -> Capabilities {
     Capabilities {
         freq_ranges: freq_ranges(tuner),
         sample_rates: RATE_MENU.to_vec(),
-        sample_rate_ranges: Vec::new(),
+        sample_rate_ranges: rate_ranges(),
         gains: vec![
             GainStage::new(GainKind::Tuner, range)
                 .with_values(gains.iter().copied().map(tenths_to_db).collect()),
@@ -115,18 +101,12 @@ pub(crate) fn capabilities(tuner: Tuner, gains: &[i32]) -> Capabilities {
         retune_keeps_phase: false,
         rx_inputs: Vec::new(),
         clean_fraction: None,
+        bank: None,
     }
 }
 
 fn tenths_to_db(tenths: i32) -> f64 {
     f64::from(tenths) / 10.0
-}
-
-fn nearest_gain(table: &[i32], tenths: i32) -> Option<i32> {
-    table
-        .iter()
-        .copied()
-        .min_by_key(|g| ((i64::from(*g) - i64::from(tenths)).abs(), i64::from(*g)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,7 +199,7 @@ pub(crate) fn validate(
     if let Some(rate) = delta.sample_rate {
         if !RATE_WINDOWS
             .iter()
-            .any(|(lo, hi)| *lo <= rate && rate <= *hi)
+            .any(|&(lo, hi)| f64::from(lo) <= rate && rate <= f64::from(hi))
         {
             return Err(DeviceError::Unsupported(format!(
                 "sample_rate {rate} outside the RTL2832U windows \
@@ -369,9 +349,25 @@ mod tests {
         GainValue::new(GainKind::Tuner, value_db)
     }
 
-    fn apply(settings: DeviceSettings) -> Result<(Remote, Vec<(Command, u32)>), DeviceError> {
+    fn apply(settings: &DeviceSettings) -> Result<(Remote, Vec<(Command, u32)>), DeviceError> {
         let (caps, current, table) = r820t();
-        validate(&settings, &caps, current, table)
+        validate(settings, &caps, current, table)
+    }
+
+    #[test]
+    fn every_rate_the_windows_accept_is_advertised() {
+        let (caps, _, _) = r820t();
+        assert_eq!(caps.sample_rate_ranges.len(), RATE_WINDOWS.len());
+        for rate in [250_000.0, 1_000_000.0, 3_200_000.0] {
+            assert!(sdrmm_wire::any_range_holds(&caps.sample_rate_ranges, rate));
+            assert!(
+                apply(&delta(DeviceSettings {
+                    sample_rate: Some(rate),
+                    ..DeviceSettings::default()
+                }))
+                .is_ok()
+            );
+        }
     }
 
     #[test]
@@ -477,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_gain_request_snaps_to_the_tuner_table_and_is_reported_snapped() {
-        let (next, batch) = apply(delta(DeviceSettings {
+        let (next, batch) = apply(&delta(DeviceSettings {
             gains: vec![tuner(24.0)],
             ..DeviceSettings::default()
         }))
@@ -486,7 +482,7 @@ mod tests {
         assert_eq!(batch, vec![(Command::GainMode, 1), (Command::Gain, 229)]);
         assert_eq!(next.wire().gains[0].value_db, 22.9);
 
-        let (tie, _) = apply(delta(DeviceSettings {
+        let (tie, _) = apply(&delta(DeviceSettings {
             gains: vec![tuner(36.8)],
             ..DeviceSettings::default()
         }))
@@ -496,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_rate_and_gain_change_together_arrive_in_the_radios_order() {
-        let (_, batch) = apply(delta(DeviceSettings {
+        let (_, batch) = apply(&delta(DeviceSettings {
             sample_rate: Some(2_400_000.0),
             gains: vec![tuner(0.0)],
             center_hz: Some(433_920_000.0),
@@ -516,7 +512,7 @@ mod tests {
 
     #[test]
     fn leaving_agc_restores_the_last_manual_gain() {
-        let (manual, _) = apply(delta(DeviceSettings {
+        let (manual, _) = apply(&delta(DeviceSettings {
             gains: vec![tuner(16.6)],
             ..DeviceSettings::default()
         }))
@@ -544,7 +540,7 @@ mod tests {
 
     #[test]
     fn the_bias_tee_is_a_command_and_is_reported_back() {
-        let (on, batch) = apply(delta(DeviceSettings {
+        let (on, batch) = apply(&delta(DeviceSettings {
             bias_tee: Some(true),
             ..DeviceSettings::default()
         }))
@@ -636,7 +632,7 @@ mod tests {
                 "bad value",
             ),
         ] {
-            match apply(settings) {
+            match apply(&settings) {
                 Err(DeviceError::Unsupported(message)) => {
                     assert!(message.contains(needle), "{message} lacks {needle}");
                 }
@@ -647,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_replay_carries_every_setting_in_order() {
-        let (next, _) = apply(delta(DeviceSettings {
+        let (next, _) = apply(&delta(DeviceSettings {
             center_hz: Some(433_920_000.0),
             sample_rate: Some(2_400_000.0),
             ppm: Some(-12.0),
@@ -672,7 +668,7 @@ mod tests {
 
     #[test]
     fn the_reported_settings_are_what_was_asked_for() {
-        let (next, _) = apply(delta(DeviceSettings {
+        let (next, _) = apply(&delta(DeviceSettings {
             center_hz: Some(433_920_000.0),
             ppm: Some(2.4),
             extra: vec![ExtraValue {

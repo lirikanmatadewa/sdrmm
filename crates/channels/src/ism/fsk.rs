@@ -1,5 +1,5 @@
 use num_complex::Complex;
-use sdrmm_dsp::fastmath::fast_arg;
+use sdrmm_dsp::math::fastmath::fast_arg;
 
 use super::pulse::{MAX_PULSE, MAX_PULSES};
 
@@ -30,7 +30,7 @@ struct Levels {
 
 impl Levels {
     fn mid(&self) -> f32 {
-        (self.low + self.high) * 0.5
+        f32::midpoint(self.low, self.high)
     }
 
     fn separation(&self) -> f32 {

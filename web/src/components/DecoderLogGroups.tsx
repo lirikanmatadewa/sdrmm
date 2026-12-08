@@ -1,12 +1,23 @@
 import { type RefObject, useState } from "react";
+import { useNodeRemembered } from "../canvas/useNodeRemembered";
 import { useKindLabel } from "../lib/eventKinds";
+import { oneOf } from "../lib/remembered";
 import type { LogGroupKey } from "../lib/types";
 import { Button } from "./BaseControls";
 import { TABLE_CELL, TABLE_HEAD, TABLE_TEXT, tableRow } from "./controls";
 import { formatClock } from "./decoderViews";
 import { RowDetail } from "./LogRowDetail";
-import { formatAirtime, type GroupRow, type GroupSort, hasAirtime, sortGroups } from "./logGroups";
-import { useRowAnchor } from "./rowAnchor";
+import {
+  formatAirtime,
+  GROUP_SORTS,
+  type GroupRow,
+  type GroupSort,
+  hasAirtime,
+  sortGroups,
+} from "./logGroups";
+import { WindowedTable } from "./WindowedTable";
+
+const IS_SORT = oneOf(GROUP_SORTS);
 
 interface Column {
   key: string;
@@ -39,52 +50,67 @@ function columnsFor(by: LogGroupKey, airtime: boolean): Column[] {
 }
 
 export function DecoderLogGroups({
+  node,
   rows,
   by,
   scroller,
 }: {
+  node: string;
   rows: readonly GroupRow[];
   by: LogGroupKey;
   scroller: RefObject<HTMLDivElement | null>;
 }) {
-  const [sort, setSort] = useState<GroupSort>("last");
+  const [sort, setSort] = useNodeRemembered<GroupSort>(node, "logSort", "last", IS_SORT);
   const [opened, setOpened] = useState<string | null>(null);
-  const anchor = useRowAnchor(scroller, opened);
+  const kindLabel = useKindLabel();
   const airtime = hasAirtime(rows);
   const columns = columnsFor(by, airtime);
+  const sorted = sortGroups(rows, sort, by);
+  const toggle = (key: string): void => setOpened((current) => (current === key ? null : key));
   return (
-    <table className="w-full table-fixed border-collapse text-xs">
-      <colgroup>
-        {columns.map((column) => (
-          <col
-            key={column.key}
-            style={column.width === undefined ? undefined : { width: column.width }}
-          />
-        ))}
-      </colgroup>
-      <thead className="sticky top-0 bg-panel">
-        <tr className="border-b border-line">
-          {columns.map((column) => (
-            <SortHead key={column.key} column={column} sort={sort} onSort={setSort} />
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {sortGroups(rows, sort, by).map((row, index) => (
-          <GroupRows
-            key={row.key}
-            row={row}
-            striped={index % 2 === 1}
-            byFrequency={by === "frequency"}
-            airtime={airtime}
-            span={columns.length}
-            open={opened === row.key}
-            anchor={opened === row.key ? anchor : undefined}
-            onToggle={() => setOpened(opened === row.key ? null : row.key)}
-          />
-        ))}
-      </tbody>
-    </table>
+    <WindowedTable
+      scroller={scroller}
+      keys={sorted.map((row) => row.key)}
+      pinned={opened}
+      columns={columns.length}
+      className="w-full table-fixed border-collapse text-xs"
+      head={
+        <>
+          <colgroup>
+            {columns.map((column) => (
+              <col
+                key={column.key}
+                style={column.width === undefined ? undefined : { width: column.width }}
+              />
+            ))}
+          </colgroup>
+          <thead className="sticky top-0 bg-panel">
+            <tr className="border-b border-line">
+              {columns.map((column) => (
+                <SortHead key={column.key} column={column} sort={sort} onSort={setSort} />
+              ))}
+            </tr>
+          </thead>
+        </>
+      }
+      renderRow={(index) => {
+        const row = sorted[index];
+        return (
+          row !== undefined && (
+            <GroupRows
+              row={row}
+              kind={kindLabel(row.kind)}
+              striped={index % 2 === 1}
+              byFrequency={by === "frequency"}
+              airtime={airtime}
+              span={columns.length}
+              open={opened === row.key}
+              onToggle={toggle}
+            />
+          )
+        );
+      }}
+    />
   );
 }
 
@@ -124,36 +150,34 @@ function SortHead({
 
 function GroupRows({
   row,
+  kind,
   striped,
   byFrequency,
   airtime,
   span,
   open,
-  anchor,
   onToggle,
 }: {
   row: GroupRow;
+  kind: string;
   striped: boolean;
   byFrequency: boolean;
   airtime: boolean;
   span: number;
   open: boolean;
-  anchor?: RefObject<HTMLTableRowElement | null>;
-  onToggle: () => void;
+  onToggle: (key: string) => void;
 }) {
-  const kindLabel = useKindLabel();
   return (
     <>
       <tr
-        ref={anchor}
         className={tableRow(striped)}
         aria-expanded={open}
         tabIndex={0}
-        onClick={onToggle}
+        onClick={() => onToggle(row.key)}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            onToggle();
+            onToggle(row.key);
           }
         }}
       >
@@ -163,7 +187,7 @@ function GroupRows({
         >
           {row.label}
         </td>
-        <td className={`${TABLE_TEXT} truncate text-ink-dim`}>{kindLabel(row.kind)}</td>
+        <td className={`${TABLE_TEXT} truncate text-ink-dim`}>{kind}</td>
         <td className={`${TABLE_CELL} truncate text-right text-ink`}>{row.count}</td>
         {airtime && (
           <td className={`${TABLE_CELL} truncate text-right text-ink-dim`}>

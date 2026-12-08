@@ -5,10 +5,9 @@ use std::{
 };
 
 use axum::extract::ws::Message;
-use sdrmm_wire::FrameKind;
+use sdrmm_wire::{FrameError, FrameKind};
 use tokio::sync::Notify;
 
-const CONTROL_LIMIT: usize = 64;
 const BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 const AUDIO_AGE: Duration = Duration::from_millis(100);
@@ -16,7 +15,11 @@ const MEDIA_AGE: Duration = Duration::from_millis(250);
 const AUDIO_LIMIT: usize = 256;
 const MEDIA_LIMIT: usize = 128;
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A control message waiting this long means the client stopped reading. A count would also
+/// trip on a burst, as a large patch sends when it starts.
+const CONTROL_AGE: Duration = Duration::from_secs(5);
 const STREAM_STOPPED_PREFIX: &str = r#"{"type":"StreamStopped""#;
+const STATE_CHANGED_PREFIX: &str = r#"{"type":"StateChanged""#;
 
 #[derive(serde::Deserialize)]
 struct StoppedStream {
@@ -33,6 +36,8 @@ struct Packet {
     queued: Instant,
     key: Option<(u8, u16)>,
     barrier: Option<u16>,
+    /// A refetch hint: one still queued already covers the same one sent again.
+    refetch: bool,
 }
 
 #[derive(Default)]
@@ -81,11 +86,13 @@ fn packet(message: Message) -> Packet {
         }
         _ => None,
     };
+    let refetch = matches!(&message, Message::Text(text) if text.starts_with(STATE_CHANGED_PREFIX));
     Packet {
         message,
         queued: Instant::now(),
         key,
         barrier,
+        refetch,
     }
 }
 
@@ -121,9 +128,16 @@ impl Queue {
         self.expire(packet.queued);
         let len = packet.len();
         if packet.key.is_none() {
-            if self.control.len() >= CONTROL_LIMIT || len > BYTE_LIMIT {
+            if len > BYTE_LIMIT || self.control_stalled(packet.queued) {
+                tracing::warn!(
+                    queued = self.control.len(),
+                    "client stopped reading; closing"
+                );
                 self.closed = true;
                 return Err(());
+            }
+            if self.queued_already(&packet) {
+                return Ok(());
             }
             while self.bytes + len > BYTE_LIMIT {
                 let Some(old) = self.media.pop_front().or_else(|| self.audio.pop_front()) else {
@@ -160,6 +174,20 @@ impl Queue {
         self.bytes += len;
         queue.push_back(packet);
         Ok(())
+    }
+
+    fn control_stalled(&self, now: Instant) -> bool {
+        self.control
+            .front()
+            .is_some_and(|oldest| now.duration_since(oldest.queued) > CONTROL_AGE)
+    }
+
+    fn queued_already(&self, packet: &Packet) -> bool {
+        packet.refetch
+            && self
+                .control
+                .iter()
+                .any(|held| held.refetch && held.message == packet.message)
     }
 
     fn push_pointer(&mut self, peer: u32, packet: Packet) -> Result<(), ()> {
@@ -229,8 +257,19 @@ impl Outbox {
         }
     }
 
-    pub(super) async fn send(&self, message: Message) -> Result<(), ()> {
+    pub(super) fn send(&self, message: Message) -> Result<(), ()> {
         self.enqueue(packet(message))
+    }
+
+    pub(super) fn send_frame(&self, frame: Result<Vec<u8>, FrameError>) -> Result<(), ()> {
+        match frame {
+            Ok(bytes) => self.send(Message::Binary(bytes.into())),
+            Err(refused) => {
+                tracing::warn!(error = %refused, "a frame was refused at encode");
+                self.dropped(1);
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn send_pointer(&self, peer: u32, message: Message) -> Result<(), ()> {
@@ -257,6 +296,14 @@ impl Outbox {
 }
 
 impl Output {
+    pub(super) fn dropped(&self, count: u64) {
+        self.0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dropped += count;
+    }
+
     pub(super) async fn recv(&mut self) -> Option<Message> {
         loop {
             let ready = self.0.ready.notified();
@@ -335,18 +382,10 @@ mod tests {
     #[tokio::test]
     async fn control_precedes_audio_and_visuals_keep_only_the_latest_per_stream() {
         let (tx, mut rx) = channel();
-        tx.send(media(FrameKind::Spectrum, 1, 1))
-            .await
-            .expect("send");
-        tx.send(media(FrameKind::Spectrum, 1, 2))
-            .await
-            .expect("replace");
-        tx.send(media(FrameKind::AudioOpus, 2, 3))
-            .await
-            .expect("audio");
-        tx.send(Message::Text("control".into()))
-            .await
-            .expect("control");
+        tx.send(media(FrameKind::Spectrum, 1, 1)).expect("send");
+        tx.send(media(FrameKind::Spectrum, 1, 2)).expect("replace");
+        tx.send(media(FrameKind::AudioOpus, 2, 3)).expect("audio");
+        tx.send(Message::Text("control".into())).expect("control");
         assert_eq!(rx.recv().await, Some(Message::Text("control".into())));
         assert_eq!(rx.recv().await, Some(media(FrameKind::AudioOpus, 2, 3)));
         assert_eq!(rx.recv().await, Some(media(FrameKind::Spectrum, 1, 2)));
@@ -356,17 +395,15 @@ mod tests {
     #[tokio::test]
     async fn a_pointer_keeps_only_its_latest_position_and_never_closes_the_socket() {
         let (tx, mut rx) = channel();
-        for step in 0..(CONTROL_LIMIT * 4) {
+        for step in 0..256 {
             tx.send_pointer(1, Message::Text(format!("a{step}").into()))
                 .expect("pointer");
         }
         tx.send_pointer(2, Message::Text("b".into()))
             .expect("pointer");
-        tx.send(Message::Text("control".into()))
-            .await
-            .expect("control");
+        tx.send(Message::Text("control".into())).expect("control");
         assert_eq!(rx.recv().await, Some(Message::Text("control".into())));
-        let last = format!("a{}", CONTROL_LIMIT * 4 - 1);
+        let last = format!("a{}", 256 - 1);
         assert_eq!(rx.recv().await, Some(Message::Text(last.into())));
         assert_eq!(rx.recv().await, Some(Message::Text("b".into())));
         assert!(rx.try_recv().is_err());
@@ -383,16 +420,10 @@ mod tests {
     #[tokio::test]
     async fn a_stream_stops_behind_its_own_frames_and_ahead_of_everyone_else_s() {
         let (tx, mut rx) = channel();
-        tx.send(media(FrameKind::Spectrum, 7, 1))
-            .await
-            .expect("send");
-        tx.send(media(FrameKind::Spectrum, 8, 2))
-            .await
-            .expect("send");
-        tx.send(stream_stopped(7)).await.expect("send");
-        tx.send(Message::Text("control".into()))
-            .await
-            .expect("send");
+        tx.send(media(FrameKind::Spectrum, 7, 1)).expect("send");
+        tx.send(media(FrameKind::Spectrum, 8, 2)).expect("send");
+        tx.send(stream_stopped(7)).expect("send");
+        tx.send(Message::Text("control".into())).expect("send");
 
         assert_eq!(rx.recv().await, Some(Message::Text("control".into())));
         assert_eq!(rx.recv().await, Some(media(FrameKind::Spectrum, 7, 1)));
@@ -401,18 +432,16 @@ mod tests {
     }
 
     #[test]
-    fn stale_audio_is_discarded_and_control_congestion_closes_the_connection() {
+    fn stale_audio_is_discarded_and_a_stalled_client_closes_the_connection() {
         let mut queue = Queue::default();
         let mut old = packet(media(FrameKind::AudioOpus, 1, 0));
         old.queued -= AUDIO_AGE * 2;
         queue.push(old).expect("audio");
         assert!(queue.pop().is_none());
         assert_eq!(queue.dropped, 1);
-        for _ in 0..CONTROL_LIMIT {
-            queue
-                .push(packet(Message::Text("x".into())))
-                .expect("control");
-        }
+        let mut waiting = packet(Message::Text("x".into()));
+        waiting.queued -= CONTROL_AGE * 2;
+        queue.push(waiting).expect("control");
         assert!(
             queue
                 .push(packet(Message::Text("overflow".into())))
@@ -421,12 +450,44 @@ mod tests {
         assert!(queue.closed);
     }
 
+    fn state_changed(scope: sdrmm_wire::StateScope) -> Message {
+        let event = sdrmm_wire::ServerEvent::StateChanged { scope };
+        Message::Text(serde_json::to_string(&event).expect("json").into())
+    }
+
+    #[test]
+    fn a_burst_of_control_keeps_the_connection_and_queues_each_refetch_once() {
+        let mut queue = Queue::default();
+        for step in 0..1000 {
+            queue
+                .push(packet(Message::Text(format!("event {step}").into())))
+                .expect("burst");
+            queue
+                .push(packet(state_changed(sdrmm_wire::StateScope::DeviceSet(9))))
+                .expect("refetch");
+        }
+        queue
+            .push(packet(state_changed(sdrmm_wire::StateScope::Arrays)))
+            .expect("other scope");
+        assert!(!queue.closed);
+        assert_eq!(queue.control.len(), 1002);
+        assert_eq!(queue.pop(), Some(Message::Text("event 0".into())));
+        assert_eq!(
+            queue.pop(),
+            Some(state_changed(sdrmm_wire::StateScope::DeviceSet(9)))
+        );
+        queue
+            .push(packet(state_changed(sdrmm_wire::StateScope::DeviceSet(9))))
+            .expect("sent one is not held");
+        assert_eq!(queue.control.len(), 1001);
+    }
+
     #[test]
     fn bulky_frames_cannot_exceed_the_byte_budget_or_block_control() {
         let mut queue = Queue::default();
         for id in 0..32 {
             let mut bytes = vec![0; FRAME_LIMIT];
-            bytes[..4].copy_from_slice(&[1, FrameKind::VideoRgb as u8, id, 0]);
+            bytes[..4].copy_from_slice(&[1, FrameKind::VideoJpeg as u8, id, 0]);
             queue
                 .push(packet(Message::Binary(bytes.into())))
                 .expect("nonblocking");

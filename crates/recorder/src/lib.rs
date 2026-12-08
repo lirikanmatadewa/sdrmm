@@ -3,16 +3,19 @@ mod collection;
 mod export;
 mod import;
 mod library;
+mod track;
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 pub use audio::{
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SUFFIX, AudioInfo, AudioWriter, audio_stem, create_unique,
-    read_audio_info, save_unique, scan_audio,
+    read_audio_info, save_unique, scan_audio, source_stem,
 };
 pub use collection::{
     COLLECTION_SUFFIX, CollectionArray, CollectionReader, CollectionWriter, LaneMeta, ReadChunk,
@@ -20,22 +23,29 @@ pub use collection::{
 };
 pub use export::{Export, ExportKind};
 pub use import::{
-    ARCHIVE_SUFFIX, Datatype, Imported, MAX_IMPORT_NAME_LEN, import_archive, import_pair,
+    ARCHIVE_SUFFIX, Datatype, Imported, MAX_IMPORT_NAME_LEN, claim_spool, import_archive,
+    import_pair, sweep_spools,
 };
 pub use library::{Stored, scan_library};
 use num_complex::Complex;
 use sdrmm_wire::PositionFix;
 use serde::{Deserialize, Serialize};
+pub use track::RecordedTrack;
 
 pub const SIGMF_VERSION: &str = "1.2.6";
 pub const DATATYPE_CF32_LE: &str = "cf32_le";
-pub const BYTES_PER_SAMPLE: u64 = 8;
+pub const BYTES_PER_SAMPLE: u64 = sdrmm_wire::IQ_SAMPLE_BYTES;
 
-const RECORDER_NAME: &str = "SDR--";
+const RECORDER_NAME: &str = "SDRmm";
 const META_SUFFIX: &str = ".sigmf-meta";
 const DATA_SUFFIX: &str = ".sigmf-data";
 const TMP_META_SUFFIX: &str = ".sigmf-meta.tmp";
+const STAGED_META_SUFFIX: &str = ".sigmf-meta.staged";
+const EXTENSION_NAME: &str = "sdrmm";
+const EXTENSION_VERSION: &str = "1.0.0";
 const WRITE_CHUNK_SAMPLES: usize = 65_536;
+/// How long a take's data must sit untouched before [`recover_unfinished`] takes it for dead.
+const SETTLED_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SigmfError {
@@ -67,6 +77,12 @@ pub struct SigmfGlobal {
     pub datatype: String,
     #[serde(rename = "core:version")]
     pub version: String,
+    #[serde(
+        rename = "core:extensions",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extensions: Vec<SigmfExtension>,
     #[serde(
         rename = "core:sample_rate",
         default,
@@ -107,6 +123,32 @@ pub struct SigmfGlobal {
         skip_serializing_if = "Option::is_none"
     )]
     pub lane: Option<u32>,
+    #[serde(
+        rename = "core:geolocation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub geolocation: Option<SigmfGeolocation>,
+    /// Keys this build does not model, kept so a file another tool wrote loses nothing here.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigmfExtension {
+    pub name: String,
+    pub version: String,
+    pub optional: bool,
+}
+
+impl SigmfExtension {
+    pub(crate) fn sdrmm() -> Self {
+        Self {
+            name: EXTENSION_NAME.to_owned(),
+            version: EXTENSION_VERSION.to_owned(),
+            optional: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -143,6 +185,8 @@ pub struct SigmfCapture {
         skip_serializing_if = "Option::is_none"
     )]
     pub offsets: Option<Vec<i64>>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,8 +214,23 @@ pub fn data_path(stem: &Path) -> PathBuf {
     with_suffix(stem, DATA_SUFFIX)
 }
 
+/// Every file a take at `stem` can leave, published or not.
+#[must_use]
+pub fn take_files(stem: &Path) -> [PathBuf; 4] {
+    [
+        meta_path(stem),
+        tmp_meta_path(stem),
+        staged_meta_path(stem),
+        data_path(stem),
+    ]
+}
+
 fn tmp_meta_path(stem: &Path) -> PathBuf {
     with_suffix(stem, TMP_META_SUFFIX)
+}
+
+fn staged_meta_path(stem: &Path) -> PathBuf {
+    with_suffix(stem, STAGED_META_SUFFIX)
 }
 
 fn with_suffix(stem: &Path, suffix: &str) -> PathBuf {
@@ -185,6 +244,10 @@ pub(crate) fn read_meta(stem: &Path) -> Result<SigmfMeta, SigmfError> {
 }
 
 pub fn scan_stems(dir: &Path) -> Result<Vec<PathBuf>, SigmfError> {
+    stems_ending(dir, META_SUFFIX)
+}
+
+pub(crate) fn stems_ending(dir: &Path, suffix: &str) -> Result<Vec<PathBuf>, SigmfError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -194,7 +257,7 @@ pub fn scan_stems(dir: &Path) -> Result<Vec<PathBuf>, SigmfError> {
     for entry in entries {
         let name = entry?.file_name();
         let Some(name) = name.to_str() else { continue };
-        if let Some(stem) = name.strip_suffix(META_SUFFIX) {
+        if let Some(stem) = name.strip_suffix(suffix) {
             stems.push(dir.join(stem));
         }
     }
@@ -208,6 +271,7 @@ pub struct SigmfWriter {
     meta: SigmfMeta,
     stem: PathBuf,
     samples: u64,
+    skipped: u64,
     scratch: Vec<u8>,
 }
 
@@ -222,6 +286,7 @@ impl SigmfWriter {
             global: SigmfGlobal {
                 datatype: DATATYPE_CF32_LE.to_string(),
                 version: SIGMF_VERSION.to_string(),
+                extensions: Vec::new(),
                 sample_rate: Some(sample_rate),
                 recorder: Some(RECORDER_NAME.to_string()),
                 hw: Some(hw.to_string()),
@@ -230,6 +295,8 @@ impl SigmfWriter {
                 tags: Vec::new(),
                 rx_stream: None,
                 lane: None,
+                geolocation: None,
+                extra: serde_json::Map::new(),
             },
             captures: vec![SigmfCapture {
                 sample_start: 0,
@@ -268,6 +335,7 @@ impl SigmfWriter {
             meta,
             stem: stem.to_path_buf(),
             samples: 0,
+            skipped: 0,
             scratch: Vec::new(),
         })
     }
@@ -292,38 +360,41 @@ impl SigmfWriter {
     }
 
     pub fn add_capture(&mut self, frequency_hz: f64) {
-        if let Some(last) = self.meta.captures.last_mut()
-            && last.sample_start == self.samples
-        {
-            last.frequency = Some(frequency_hz);
-            return;
-        }
-        self.meta.captures.push(SigmfCapture {
-            sample_start: self.samples,
-            frequency: Some(frequency_hz),
-            ..SigmfCapture::default()
-        });
+        self.capture_here().frequency = Some(frequency_hz);
     }
 
     pub fn set_lane(&mut self, lane: u32) {
         self.meta.global.lane = Some(lane);
     }
 
+    /// A new capture keeps the place of the one before it: a capture without a geolocation says
+    /// the position was lost, not that the radio retuned.
     pub fn capture_here(&mut self) -> &mut SigmfCapture {
         let captures = &mut self.meta.captures;
-        let frequency = captures.last().and_then(|capture| capture.frequency);
         if captures
             .last()
             .is_none_or(|capture| capture.sample_start != self.samples)
         {
+            let last = captures.last();
             captures.push(SigmfCapture {
                 sample_start: self.samples,
-                frequency,
+                frequency: last.and_then(|capture| capture.frequency),
+                geolocation: last.and_then(|capture| capture.geolocation.clone()),
                 ..SigmfCapture::default()
             });
         }
         let at = captures.len() - 1;
         &mut captures[at]
+    }
+
+    /// Opens a capture after `missing` samples the file never received. Per `SigMF` the jump shows
+    /// in `core:global_index`, and `core:datetime` says when the stream picked up again.
+    pub fn skip(&mut self, missing: u64, at: &str) {
+        self.skipped += missing;
+        let global = self.samples + self.skipped;
+        let capture = self.capture_here();
+        capture.global_index = Some(global);
+        capture.datetime = Some(at.to_owned());
     }
 
     pub fn push_annotation(&mut self, annotation: serde_json::Value) {
@@ -373,13 +444,130 @@ impl SigmfWriter {
         &self.stem
     }
 
-    pub fn finalize(mut self) -> Result<SigmfMeta, SigmfError> {
-        self.data.flush()?;
-        self.data.get_ref().sync_all()?;
-        let tmp = tmp_meta_path(&self.stem);
-        write_meta_synced(File::create(&tmp)?, &self.meta)?;
-        fs::rename(&tmp, meta_path(&self.stem))?;
-        Ok(self.meta)
+    /// Publishes the pair even when the disk filled: the samples that reached it stay playable,
+    /// and the fault still comes back as the error.
+    pub fn finalize(self) -> Result<SigmfMeta, SigmfError> {
+        self.settle().stage().publish()
+    }
+
+    /// Flushes what the buffer holds. When the flush fails, the meta is cut to the whole
+    /// samples the file kept, so it never claims more than the disk took.
+    pub(crate) fn settle(mut self) -> Settled {
+        let flushed = self.data.flush();
+        let (data, _) = self.data.into_parts();
+        let mut settled = Settled {
+            stem: self.stem,
+            meta: self.meta,
+            data,
+            samples: self.samples,
+            fault: None,
+        };
+        if let Err(err) = flushed {
+            settled.note(err);
+            let kept = settled.on_disk();
+            settled.cut(kept);
+        }
+        settled
+    }
+}
+
+/// A recording whose samples are on disk as far as the disk took them.
+#[derive(Debug)]
+pub(crate) struct Settled {
+    stem: PathBuf,
+    meta: SigmfMeta,
+    data: File,
+    samples: u64,
+    fault: Option<SigmfError>,
+}
+
+impl Settled {
+    pub(crate) const fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    fn on_disk(&self) -> u64 {
+        self.data
+            .metadata()
+            .map_or(self.samples, |meta| meta.len() / BYTES_PER_SAMPLE)
+            .min(self.samples)
+    }
+
+    /// Cuts the data to `samples` and drops the captures that would start past its end.
+    pub(crate) fn cut(&mut self, samples: u64) {
+        let bytes = samples * BYTES_PER_SAMPLE;
+        if self.data.metadata().is_ok_and(|meta| meta.len() > bytes)
+            && let Err(err) = self.data.set_len(bytes)
+        {
+            self.note(err);
+        }
+        self.samples = samples;
+        let end = samples.max(1);
+        self.meta
+            .captures
+            .retain(|capture| capture.sample_start < end);
+    }
+
+    /// Writes the final meta beside the creation breadcrumb, never over it. When that write
+    /// fails the untouched breadcrumb is what gets published, so a pair always lands.
+    pub(crate) fn stage(mut self) -> StagedMeta {
+        if let Err(err) = self.data.sync_all() {
+            self.note(err);
+        }
+        let staged = staged_meta_path(&self.stem);
+        let from = match write_meta_at(&staged, &self.meta) {
+            Ok(()) => staged,
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                self.note(err);
+                tmp_meta_path(&self.stem)
+            }
+        };
+        StagedMeta {
+            stem: self.stem,
+            meta: self.meta,
+            from,
+            fault: self.fault,
+        }
+    }
+
+    fn note(&mut self, err: impl Into<SigmfError>) {
+        if self.fault.is_none() {
+            self.fault = Some(err.into());
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StagedMeta {
+    stem: PathBuf,
+    meta: SigmfMeta,
+    from: PathBuf,
+    fault: Option<SigmfError>,
+}
+
+impl StagedMeta {
+    pub(crate) fn stem(&self) -> &Path {
+        &self.stem
+    }
+
+    /// The meta file that publishing moves into place.
+    pub(crate) fn file(&self) -> &Path {
+        &self.from
+    }
+
+    /// Lands the pair, then reports any fault met on the way to it.
+    pub(crate) fn publish(self) -> Result<SigmfMeta, SigmfError> {
+        fs::rename(&self.from, meta_path(&self.stem))?;
+        remove_if_present(&tmp_meta_path(&self.stem))?;
+        self.fault.map_or(Ok(self.meta), Err)
+    }
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
     }
 }
 
@@ -396,8 +584,43 @@ fn claim_error(stem: &Path, err: std::io::Error) -> SigmfError {
 }
 
 fn write_meta_synced(mut file: File, meta: &SigmfMeta) -> Result<(), SigmfError> {
-    file.write_all(serde_json::to_string_pretty(meta)?.as_bytes())?;
+    let meta = declared(meta);
+    file.write_all(serde_json::to_string_pretty(&*meta)?.as_bytes())?;
     file.sync_all()?;
+    Ok(())
+}
+
+fn write_meta_at(path: &Path, meta: &SigmfMeta) -> Result<(), SigmfError> {
+    write_meta_synced(File::create(path)?, meta)
+}
+
+/// The meta with the sdrmm extension declared whenever it carries an sdrmm key, as `SigMF`
+/// asks of every namespace a file uses.
+fn declared(meta: &SigmfMeta) -> Cow<'_, SigmfMeta> {
+    let global = &meta.global;
+    let uses = global.name.is_some()
+        || !global.tags.is_empty()
+        || global.rx_stream.is_some()
+        || global.lane.is_some()
+        || meta
+            .captures
+            .iter()
+            .any(|capture| capture.offsets.is_some());
+    let listed = global
+        .extensions
+        .iter()
+        .any(|extension| extension.name == EXTENSION_NAME);
+    if !uses || listed {
+        return Cow::Borrowed(meta);
+    }
+    let mut meta = meta.clone();
+    meta.global.extensions.push(SigmfExtension::sdrmm());
+    Cow::Owned(meta)
+}
+
+pub(crate) fn publish_meta(stem: &Path, meta: &SigmfMeta) -> Result<(), SigmfError> {
+    write_meta_synced(File::create(tmp_meta_path(stem))?, meta)?;
+    fs::rename(tmp_meta_path(stem), meta_path(stem))?;
     Ok(())
 }
 
@@ -423,9 +646,79 @@ fn annotate_pair(stem: &Path, notes: RecordingNotes) -> Result<(), SigmfError> {
     meta.global.name = notes.name;
     meta.global.tags = notes.tags;
     meta.global.description = notes.note;
-    let tmp = tmp_meta_path(stem);
-    write_meta_synced(File::create(&tmp)?, &meta)?;
-    fs::rename(&tmp, meta_path(stem))?;
+    publish_meta(stem, &meta)
+}
+
+/// What [`recover_unfinished`] did: the takes it published and the ones it could not.
+#[derive(Debug, Default)]
+pub struct Recovery {
+    pub recovered: Vec<PathBuf>,
+    pub failed: Vec<(PathBuf, SigmfError)>,
+}
+
+impl Recovery {
+    fn note(&mut self, stem: &Path, outcome: Result<bool, SigmfError>) {
+        match outcome {
+            Ok(true) => self.recovered.push(stem.to_path_buf()),
+            Ok(false) => {}
+            Err(err) => self.failed.push((stem.to_path_buf(), err)),
+        }
+    }
+}
+
+/// Publishes the takes and collections a crash cut off in `dir`, with the final meta when it
+/// was already staged and the creation breadcrumb otherwise. Data written in the last seconds
+/// may still be recording, so that take waits for a later sweep.
+pub fn recover_unfinished(dir: &Path) -> Result<Recovery, SigmfError> {
+    let settled = SystemTime::now()
+        .checked_sub(SETTLED_AFTER)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    recover_settled_before(dir, settled)
+}
+
+fn recover_settled_before(dir: &Path, settled: SystemTime) -> Result<Recovery, SigmfError> {
+    let mut recovery = Recovery::default();
+    let collections = collection::unfinished_collections(dir)?;
+    for stem in &collections {
+        recovery.note(stem, collection::recover(stem, settled));
+    }
+    for stem in stems_ending(dir, TMP_META_SUFFIX)? {
+        let lane = collections
+            .iter()
+            .any(|collection| lane_of(collection, &stem).is_some());
+        if !lane && unfinished(&stem, settled) {
+            recovery.note(&stem, recover_take(&stem, true).map(|()| true));
+        }
+    }
+    Ok(recovery)
+}
+
+/// A take with its creation breadcrumb and data but no published meta, whose data last
+/// changed before `settled`.
+pub(crate) fn unfinished(stem: &Path, settled: SystemTime) -> bool {
+    tmp_meta_path(stem).is_file()
+        && !meta_path(stem).exists()
+        && fs::metadata(data_path(stem))
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified <= settled)
+}
+
+pub(crate) fn recover_take(stem: &Path, staged_first: bool) -> Result<(), SigmfError> {
+    let (staged, tmp) = (staged_meta_path(stem), tmp_meta_path(stem));
+    let from = if staged_first && readable_meta(&staged).is_ok() {
+        &staged
+    } else {
+        readable_meta(&tmp)?;
+        &tmp
+    };
+    fs::rename(from, meta_path(stem))?;
+    remove_if_present(&tmp)?;
+    remove_if_present(&staged)?;
+    Ok(())
+}
+
+pub(crate) fn readable_meta(path: &Path) -> Result<(), SigmfError> {
+    serde_json::from_str::<SigmfMeta>(&fs::read_to_string(path)?)?;
     Ok(())
 }
 
@@ -540,6 +833,24 @@ mod tests {
     }
 
     #[test]
+    fn take_files_name_every_file_a_take_leaves() {
+        let dir = TempDir::new().unwrap();
+        let stem = dir.path().join("abandoned");
+        drop(SigmfWriter::create(&stem, 48_000.0, 1e6, "hw").unwrap());
+        let published = dir.path().join("published");
+        SigmfWriter::create(&published, 48_000.0, 1e6, "hw")
+            .unwrap()
+            .finalize()
+            .unwrap();
+        for stem in [&stem, &published] {
+            for path in take_files(stem) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     #[ignore = "writes a 160 MB history window to measure capture startup"]
     fn large_history_dump_throughput() {
         let directory = TempDir::new().expect("directory");
@@ -606,18 +917,92 @@ mod tests {
     }
 
     #[test]
-    fn finalization_reports_buffer_flush_failure_without_publishing_metadata() {
+    fn a_failed_flush_still_publishes_the_samples_that_reached_the_disk() {
         let directory = TempDir::new().expect("directory");
         let stem = directory.path().join("flush-failure");
         let mut writer = SigmfWriter::create(&stem, 48_000.0, 100e6, "test").expect("writer");
+        writer.write_block(&samples(4)).expect("first samples");
+        writer.data.flush().expect("first samples reach the disk");
+        writer.add_capture(101e6);
         writer.data = BufWriter::new(File::open(data_path(&stem)).expect("read-only file"));
         writer
             .write_block(&samples(3))
             .expect("buffer accepts samples");
+
         assert!(matches!(writer.finalize(), Err(SigmfError::Io(_))));
-        assert!(!meta_path(&stem).exists());
-        assert!(tmp_meta_path(&stem).exists());
-        assert_eq!(fs::metadata(data_path(&stem)).expect("data").len(), 0);
+
+        assert!(!tmp_meta_path(&stem).exists());
+        assert_eq!(
+            scan_stems(directory.path()).expect("scan"),
+            vec![stem.clone()]
+        );
+        let mut reader = SigmfReader::open(&stem).expect("plays back");
+        assert_eq!(reader.meta().captures.len(), 1, "no capture past the end");
+        assert_bits_eq(&samples(4), &read_all(&mut reader));
+    }
+
+    #[test]
+    fn a_meta_that_cannot_be_written_publishes_the_creation_breadcrumb() {
+        let directory = TempDir::new().expect("directory");
+        let stem = directory.path().join("meta-failure");
+        let mut writer = SigmfWriter::create(&stem, 48_000.0, 100e6, "test").expect("writer");
+        writer.write_block(&samples(5)).expect("samples");
+        writer.set_rx_stream(1);
+        fs::create_dir(staged_meta_path(&stem)).expect("block the staged meta");
+
+        assert!(matches!(writer.finalize(), Err(SigmfError::Io(_))));
+
+        assert!(!tmp_meta_path(&stem).exists());
+        let mut reader = SigmfReader::open(&stem).expect("plays back");
+        assert_eq!(
+            reader.meta().global.rx_stream,
+            None,
+            "the breadcrumb as created"
+        );
+        assert_bits_eq(&samples(5), &read_all(&mut reader));
+    }
+
+    #[test]
+    fn a_meta_with_sdrmm_keys_declares_the_extension() {
+        let directory = TempDir::new().expect("directory");
+        let plain = directory.path().join("plain");
+        SigmfWriter::create(&plain, 48_000.0, 100e6, "test")
+            .expect("writer")
+            .finalize()
+            .expect("finalize");
+        let lane = directory.path().join("lane");
+        let mut writer = SigmfWriter::create(&lane, 48_000.0, 100e6, "test").expect("writer");
+        writer.set_rx_stream(2);
+        writer.finalize().expect("finalize");
+
+        let json = |stem: &Path| -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(meta_path(stem)).expect("meta")).expect("json")
+        };
+        assert!(json(&plain)["global"].get("core:extensions").is_none());
+        assert_eq!(
+            json(&lane)["global"]["core:extensions"],
+            serde_json::json!([{"name": "sdrmm", "version": "1.0.0", "optional": true}])
+        );
+        annotate(&lane, Some("again"), &[], None).expect("annotate");
+        let extensions = &json(&lane)["global"]["core:extensions"];
+        assert_eq!(extensions.as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn keys_this_build_does_not_model_survive_a_round_trip() {
+        let json = serde_json::json!({
+            "global": {
+                "core:datatype": "cf32_le",
+                "core:version": "1.2.6",
+                "core:author": "someone",
+                "other:key": {"nested": [1, 2]},
+            },
+            "captures": [{"core:sample_start": 0, "other:gain": 12.5}],
+            "annotations": [],
+        });
+        let meta: SigmfMeta = serde_json::from_value(json.clone()).expect("meta");
+        assert_eq!(meta.global.extra["core:author"], "someone");
+        assert_eq!(serde_json::to_value(&meta).expect("json"), json);
     }
 
     #[test]
@@ -637,7 +1022,7 @@ mod tests {
         assert_eq!(meta.global.datatype, DATATYPE_CF32_LE);
         assert_eq!(meta.global.version, SIGMF_VERSION);
         assert_eq!(meta.global.sample_rate, Some(2_400_000.0));
-        assert_eq!(meta.global.recorder.as_deref(), Some("SDR--"));
+        assert_eq!(meta.global.recorder.as_deref(), Some("SDRmm"));
         assert_eq!(meta.global.hw.as_deref(), Some("Signal Generator"));
         assert_eq!(meta.captures.len(), 1);
         assert_eq!(meta.captures[0].sample_start, 0);
@@ -756,6 +1141,39 @@ mod tests {
     }
 
     #[test]
+    fn a_skip_opens_a_capture_at_the_global_index_after_the_gap() {
+        let dir = TempDir::new().unwrap();
+        let stem = dir.path().join("gapped");
+        let tone = samples(300);
+
+        let mut writer = SigmfWriter::create(&stem, 48_000.0, 100_000_000.0, "hw").unwrap();
+        writer.write_block(&tone[..100]).unwrap();
+        writer.skip(50, "2026-11-12T10:00:01Z");
+        writer.write_block(&tone[100..200]).unwrap();
+        writer.skip(0, "2026-11-12T10:00:05Z");
+        writer.add_capture(101_000_000.0);
+        writer.write_block(&tone[200..]).unwrap();
+        let meta = writer.finalize().unwrap();
+
+        assert_eq!(meta.captures.len(), 3);
+        assert_eq!(meta.captures[0].global_index, None);
+        assert_eq!(meta.captures[1].sample_start, 100);
+        assert_eq!(meta.captures[1].global_index, Some(150));
+        assert_eq!(meta.captures[1].frequency, Some(100_000_000.0));
+        assert_eq!(
+            meta.captures[1].datetime.as_deref(),
+            Some("2026-11-12T10:00:01Z")
+        );
+        assert_eq!(meta.captures[2].sample_start, 200);
+        assert_eq!(meta.captures[2].global_index, Some(250));
+        assert_eq!(meta.captures[2].frequency, Some(101_000_000.0));
+        assert_eq!(
+            meta.captures[2].datetime.as_deref(),
+            Some("2026-11-12T10:00:05Z")
+        );
+    }
+
+    #[test]
     fn clearing_position_at_same_sample_clears_coordinates_and_preserves_timestamp() {
         let dir = TempDir::new().unwrap();
         let stem = dir.path().join("geotagged");
@@ -768,6 +1186,7 @@ mod tests {
             speed_mps: None,
             track_deg: None,
             time: "2026-08-14T12:00:00Z".to_owned(),
+            time_synced: false,
             attitude: sdrmm_wire::Attitude::default(),
         };
 
@@ -792,6 +1211,7 @@ mod tests {
             speed_mps: None,
             track_deg: None,
             time: "2026-08-14T12:00:00Z".to_owned(),
+            time_synced: false,
             attitude: sdrmm_wire::Attitude::default(),
         };
 
@@ -833,6 +1253,130 @@ mod tests {
         assert!(!tmp_meta_path(&stem).exists());
         assert!(meta_path(&stem).exists());
         assert_eq!(scan_stems(dir.path()).unwrap(), vec![stem]);
+    }
+
+    fn settled_now() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_take_a_crash_cut_off_is_published_from_its_breadcrumb() {
+        let dir = TempDir::new().unwrap();
+        let stem = dir.path().join("crashed");
+        let mut writer = SigmfWriter::create(&stem, 48_000.0, 1_000_000.0, "hw").unwrap();
+        writer.write_block(&samples(10)).unwrap();
+        drop(writer);
+        assert!(scan_stems(dir.path()).unwrap().is_empty());
+
+        let recovery = recover_settled_before(dir.path(), settled_now()).unwrap();
+
+        assert_eq!(recovery.recovered, vec![stem.clone()]);
+        assert!(recovery.failed.is_empty());
+        assert!(!tmp_meta_path(&stem).exists());
+        assert_eq!(scan_stems(dir.path()).unwrap(), vec![stem.clone()]);
+        let mut reader = SigmfReader::open(&stem).unwrap();
+        assert_eq!(reader.meta().captures[0].frequency, Some(1_000_000.0));
+        assert_bits_eq(&samples(10), &read_all(&mut reader));
+    }
+
+    #[test]
+    fn a_take_whose_data_still_changes_is_left_to_its_writer() {
+        let dir = TempDir::new().unwrap();
+        let stem = dir.path().join("live");
+        let mut writer = SigmfWriter::create(&stem, 48_000.0, 1_000_000.0, "hw").unwrap();
+        writer.write_block(&samples(10)).unwrap();
+
+        let recovery = recover_settled_before(dir.path(), SystemTime::UNIX_EPOCH).unwrap();
+        assert!(recovery.recovered.is_empty());
+        assert!(recover_unfinished(dir.path()).unwrap().recovered.is_empty());
+        assert!(tmp_meta_path(&stem).exists());
+
+        writer.finalize().unwrap();
+        assert_eq!(scan_stems(dir.path()).unwrap(), vec![stem]);
+    }
+
+    #[test]
+    fn a_staged_final_meta_wins_over_the_breadcrumb() {
+        let dir = TempDir::new().unwrap();
+        let stem = dir.path().join("staged");
+        let mut writer = SigmfWriter::create(&stem, 48_000.0, 1_000_000.0, "hw").unwrap();
+        writer.write_block(&samples(10)).unwrap();
+        writer.add_capture(2_000_000.0);
+        writer.write_block(&samples(10)).unwrap();
+        drop(writer.settle().stage());
+
+        let recovery = recover_settled_before(dir.path(), settled_now()).unwrap();
+
+        assert_eq!(recovery.recovered, vec![stem.clone()]);
+        assert!(!staged_meta_path(&stem).exists());
+        assert!(!tmp_meta_path(&stem).exists());
+        let reader = SigmfReader::open(&stem).unwrap();
+        assert_eq!(reader.meta().captures.len(), 2);
+        assert_eq!(reader.total_samples(), 20);
+    }
+
+    #[test]
+    fn a_breadcrumb_that_does_not_parse_is_reported_and_kept() {
+        let dir = TempDir::new().unwrap();
+        let stem = dir.path().join("torn-meta");
+        let mut writer = SigmfWriter::create(&stem, 48_000.0, 1_000_000.0, "hw").unwrap();
+        writer.write_block(&samples(10)).unwrap();
+        drop(writer);
+        fs::write(tmp_meta_path(&stem), "{").unwrap();
+
+        let recovery = recover_settled_before(dir.path(), settled_now()).unwrap();
+
+        assert!(recovery.recovered.is_empty());
+        assert_eq!(recovery.failed.len(), 1);
+        assert_eq!(recovery.failed[0].0, stem);
+        assert!(tmp_meta_path(&stem).exists());
+        assert!(!meta_path(&stem).exists());
+    }
+
+    #[test]
+    fn a_collection_a_crash_cut_off_is_published_with_its_lanes_lined_up() {
+        let dir = TempDir::new().unwrap();
+        let stem = dir.path().join("bank");
+        let lanes: Vec<LaneMeta> = (0..2)
+            .map(|stream| LaneMeta {
+                lane: sdrmm_wire::LaneKey {
+                    device: "virtual:kraken5".to_owned(),
+                    stream,
+                },
+                center_hz: 433_920_000.0,
+            })
+            .collect();
+        let array = CollectionArray {
+            node: "array".to_owned(),
+            tier: sdrmm_wire::Coherence::TimeSync,
+            geometry: sdrmm_wire::ArrayGeometry::default(),
+            noise_source: sdrmm_wire::NoiseSource::Isolated,
+            retune_keeps_phase: false,
+            dc_artifact: sdrmm_wire::DcArtifact::Managed,
+        };
+        let mut writer = CollectionWriter::create(&stem, &lanes, 48_000.0, array).unwrap();
+        let block = samples(10);
+        writer.write(&[block.as_slice(), block.as_slice()]).unwrap();
+        drop(writer);
+        let longer = data_path(&lane_stem(&stem, 1));
+        let mut bytes = fs::read(&longer).unwrap();
+        bytes.extend([0; 3 * BYTES_PER_SAMPLE as usize]);
+        fs::write(&longer, bytes).unwrap();
+        assert!(scan_library(dir.path()).unwrap().is_empty());
+
+        let recovery = recover_settled_before(dir.path(), settled_now()).unwrap();
+
+        assert_eq!(recovery.recovered, vec![stem.clone()]);
+        assert!(recovery.failed.is_empty());
+        assert_eq!(
+            scan_library(dir.path()).unwrap(),
+            vec![Stored::Collection(stem.clone())]
+        );
+        let mut reader = CollectionReader::open(&stem).unwrap();
+        assert_eq!(reader.total_samples(), 10);
+        let mut out = vec![Vec::new(); 2];
+        assert_eq!(reader.read(&mut out, 64).unwrap(), ReadChunk::Samples(10));
+        assert_bits_eq(&block, &out[1]);
     }
 
     #[test]
@@ -952,14 +1496,17 @@ mod tests {
             global: SigmfGlobal {
                 datatype: DATATYPE_CF32_LE.to_string(),
                 version: SIGMF_VERSION.to_string(),
+                extensions: Vec::new(),
                 sample_rate: Some(2_400_000.0),
-                recorder: Some("SDR--".to_string()),
+                recorder: Some("SDRmm".to_string()),
                 hw: None,
                 description: None,
                 name: None,
                 tags: Vec::new(),
                 rx_stream: None,
                 lane: None,
+                geolocation: None,
+                extra: serde_json::Map::new(),
             },
             captures: vec![SigmfCapture {
                 sample_start: 7,
@@ -972,7 +1519,7 @@ mod tests {
         assert_eq!(json["global"]["core:datatype"], "cf32_le");
         assert_eq!(json["global"]["core:version"], "1.2.6");
         assert_eq!(json["global"]["core:sample_rate"], 2_400_000.0);
-        assert_eq!(json["global"]["core:recorder"], "SDR--");
+        assert_eq!(json["global"]["core:recorder"], "SDRmm");
         assert!(json["global"].get("core:hw").is_none());
         assert!(json["global"].get("sdrmm:rx_stream").is_none());
         assert_eq!(json["captures"][0]["core:sample_start"], 7);

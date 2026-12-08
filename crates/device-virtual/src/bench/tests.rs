@@ -8,16 +8,16 @@ use num_complex::Complex;
 use sdrmm_device::{
     DeviceDriver, GapScope, LaneEvent, LaneMark, RxSink, SdrDevice, SinkItem, Uncertainty,
 };
-use sdrmm_dsp::manifold::{Direction, Geometry, LIGHT_SPEED_M_S, Winding, steer};
+use sdrmm_dsp::{
+    array::manifold::{Direction, Geometry, LIGHT_SPEED_M_S, Winding, steer},
+    scene::{LaneRenderer, LaneSetup},
+};
 use sdrmm_wire::{
     Coherence, DcArtifact, DeviceSettings, ExtraValue, GainKind, GainValue, NoiseSource,
     StreamScope,
 };
 
-use super::{
-    render::{LaneRenderer, LaneSetup},
-    *,
-};
+use super::*;
 use crate::VirtualDriver;
 
 type C32 = Complex<f32>;
@@ -79,11 +79,7 @@ fn bench_spec(key: &str, first_element: usize, lanes: Vec<LaneImpairments>) -> B
     }
 }
 
-fn setup<'a>(
-    position: [f64; 3],
-    center_hz: f64,
-    impairments: &'a LaneImpairments,
-) -> LaneSetup<'a> {
+fn setup(position: [f64; 3], center_hz: f64, impairments: &LaneImpairments) -> LaneSetup<'_> {
     LaneSetup {
         position,
         center_hz,
@@ -149,7 +145,7 @@ fn a_wide_noise_source_stays_inside_the_lane_band() {
     let len = 1 << 15;
     let mut out = vec![C32::new(0.0, 0.0); len];
     renderer.render(0, 0.0, 1.0 / RATE, true, &mut out);
-    sdrmm_dsp::fft::Transform::forward(len).process(&mut out);
+    sdrmm_dsp::math::fft::Transform::forward(len).process(&mut out);
     let band = |low: f64, high: f64| {
         let bins: Vec<f64> = out
             .iter()
@@ -185,7 +181,7 @@ fn noise_spectrum(ripple: Option<Ripple>, len: usize) -> Vec<f64> {
     renderer.configure(&wide, &setup);
     let mut out = vec![C32::new(0.0, 0.0); len];
     renderer.render(0, 0.0, 1.0 / RATE, true, &mut out);
-    sdrmm_dsp::fft::Transform::forward(len).process(&mut out);
+    sdrmm_dsp::math::fft::Transform::forward(len).process(&mut out);
     out.iter()
         .map(|value| f64::from(value.norm_sqr()))
         .collect()
@@ -692,7 +688,9 @@ fn the_noise_source_reaches_every_lane_through_its_response() {
         .iter()
         .map(|lanes| lanes.iter().map(|rx| collect(rx, needed)).collect())
         .collect();
-    devices.iter_mut().for_each(|device| device.rx_stop());
+    for device in &mut devices {
+        device.rx_stop();
+    }
 
     let mut switched = Vec::new();
     for (lane, seen) in lanes[0].iter().enumerate() {
@@ -1064,7 +1062,7 @@ fn the_default_shapes_carry_their_tiers_and_noise_sources() {
         .capabilities()
         .extra
         .iter()
-        .map(|e| e.name())
+        .map(sdrmm_wire::ExtraSetting::name)
         .collect();
     assert_eq!(names, [BEARING_SETTING, RADIUS_SETTING]);
     let dongle = open(&driver, "dongle1");
@@ -1072,7 +1070,7 @@ fn the_default_shapes_carry_their_tiers_and_noise_sources() {
         .capabilities()
         .extra
         .iter()
-        .map(|e| e.name())
+        .map(sdrmm_wire::ExtraSetting::name)
         .collect();
     assert_eq!(names, [BEARING_SETTING]);
 

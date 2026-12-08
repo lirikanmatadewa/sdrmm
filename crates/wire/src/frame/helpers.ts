@@ -1,4 +1,3 @@
-export type SymbolPlane = "complex" | "level";
 export function frameKind(buffer: ArrayBuffer): number | null {
   if (buffer.byteLength < HEADER_LEN) return null;
   const view = new DataView(buffer);
@@ -30,13 +29,21 @@ class FrameReader {
   f32(): number { const at = this.take(4); return at < 0 ? 0 : this.view.getFloat32(at, true); }
   f64(): number { const at = this.take(8); return at < 0 ? 0 : this.view.getFloat64(at, true); }
   plane(): SymbolPlane {
-    const plane = this.u8();
-    if (plane !== 0 && plane !== 1) this.valid = false;
-    return plane === 0 ? "complex" : "level";
+    const plane = SYMBOL_PLANES[this.u8()];
+    if (plane === undefined) this.valid = false;
+    return plane ?? "complex";
   }
   bytes(count = this.buffer.byteLength - this.at): Uint8Array {
     const at = this.take(count);
     return at < 0 ? new Uint8Array(0) : new Uint8Array(this.buffer, at, count);
+  }
+  scaled(scale: number, count = (this.buffer.byteLength - this.at) / 2): Float32Array {
+    const at = this.take(count * 2);
+    if (at < 0 || !Number.isSafeInteger(count)) { this.valid = false; return new Float32Array(0); }
+    const out = new Float32Array(count);
+    const step = scale / IQ_FULL_SCALE;
+    for (let index = 0; index < count; index++) out[index] = this.view.getInt16(at + index * 2, true) * step;
+    return out;
   }
   floats(count = (this.buffer.byteLength - this.at) / 4): Float32Array {
     const at = this.take(count * 4);

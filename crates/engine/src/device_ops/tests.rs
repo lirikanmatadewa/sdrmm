@@ -1,7 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sdrmm_channels::NfmParams;
 use sdrmm_device::{DeviceRegistry, RxSink, SdrDevice};
 use sdrmm_wire::{
-    Agc, ChannelParams, ChannelSettings, Coherence, DcArtifact, DeviceInfo, Duplex, GainKind,
-    GainStage, HeldLane, NfmParams, NoiseSource, Range, StreamSettings,
+    Agc, ChannelParams, ChannelSettings, Coherence, DcArtifact, DeviceBackend, DeviceInfo, Duplex,
+    GainKind, GainStage, HeldLane, NoiseSource, Range, StreamSettings,
 };
 
 use super::*;
@@ -90,6 +93,7 @@ fn capabilities(per_stream: StreamScope) -> Capabilities {
         retune_keeps_phase: false,
         rx_inputs: Vec::new(),
         clean_fraction: None,
+        bank: None,
     }
 }
 
@@ -99,7 +103,7 @@ fn engine() -> Arc<Engine> {
 
 fn open(engine: &Engine, per_stream: StreamScope) -> u32 {
     let info = DeviceInfo {
-        driver: "mock".to_owned(),
+        driver: DeviceBackend::RTLSDR,
         key: "lanes".to_owned(),
         label: "Mock lanes".to_owned(),
         serial: None,
@@ -115,7 +119,7 @@ fn open(engine: &Engine, per_stream: StreamScope) -> u32 {
         sinks: Vec::new(),
     };
     engine
-        .create_opened_set(info, Box::new(device))
+        .create_opened_set(info, Box::new(device), sdrmm_wire::RadioUse::Receive)
         .expect("the mock radio opens")
 }
 
@@ -156,8 +160,9 @@ fn far_decoder() -> ChannelSettings {
     ChannelSettings {
         frequency_hz: CENTER_HZ + 5e6,
         squelch: sdrmm_wire::Squelch::Off,
-        params: ChannelParams::Nfm(NfmParams::default()),
+        params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
         blanker: Default::default(),
+        if_filter: Default::default(),
     }
 }
 
@@ -311,12 +316,12 @@ fn per_stream_agc_is_a_front_end_change() {
     };
     assert_ne!(front_end(&with(true)), front_end(&with(false)));
     assert_ne!(
-        lane_setup(&with(true), 1, &LANE_AGC),
-        lane_setup(&with(false), 1, &LANE_AGC)
+        lane_setup(&with(true), 1, LANE_AGC),
+        lane_setup(&with(false), 1, LANE_AGC)
     );
     assert_eq!(
-        lane_setup(&with(true), 0, &LANE_AGC),
-        lane_setup(&with(false), 0, &LANE_AGC),
+        lane_setup(&with(true), 0, LANE_AGC),
+        lane_setup(&with(false), 0, LANE_AGC),
         "the other lane keeps its front end"
     );
     let retuned = DeviceSettings {
@@ -366,5 +371,103 @@ fn a_device_with_held_lanes_is_never_auto_centered() {
         Some(CENTER_HZ),
         "a free radio follows its decoders"
     );
+    engine.remove_device_set(ds).expect("closes");
+}
+
+struct Deaf {
+    capabilities: Capabilities,
+    settings: DeviceSettings,
+    dropped: Arc<AtomicBool>,
+}
+
+impl SdrDevice for Deaf {
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    fn settings(&self) -> &DeviceSettings {
+        &self.settings
+    }
+
+    fn apply(&mut self, settings: &DeviceSettings) -> Result<(), DeviceError> {
+        self.settings.merge_from(settings);
+        Ok(())
+    }
+
+    fn rx_start(&mut self, _sinks: Vec<RxSink>) -> Result<(), DeviceError> {
+        Err(DeviceError::Io("no receiver".to_owned()))
+    }
+
+    fn rx_stop(&mut self) {}
+}
+
+impl Drop for Deaf {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+fn open_deaf(engine: &Engine, dropped: &Arc<AtomicBool>) -> u32 {
+    let info = DeviceInfo {
+        driver: DeviceBackend::RTLSDR,
+        key: "deaf".to_owned(),
+        label: "Mock deaf".to_owned(),
+        serial: None,
+        profile: None,
+    };
+    let device = Deaf {
+        capabilities: Capabilities {
+            duplex: Duplex::Half,
+            ..capabilities(BANK)
+        },
+        settings: DeviceSettings {
+            center_hz: Some(CENTER_HZ),
+            sample_rate: Some(2_400_000.0),
+            ..DeviceSettings::default()
+        },
+        dropped: Arc::clone(dropped),
+    };
+    engine
+        .create_opened_set(info, Box::new(device), RadioUse::Send)
+        .expect("a radio set to send opens without receiving")
+}
+
+#[test]
+fn a_failed_lane_restart_faults_the_radio() {
+    let engine = engine();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ds = open_deaf(&engine, &dropped);
+    assert!(engine.set_radio_use(ds, RadioUse::Receive).is_err());
+    let set = &engine.snapshot().device_sets[0];
+    assert_eq!(set.status, DeviceSetStatus::Error);
+    assert!(
+        set.error
+            .as_deref()
+            .is_some_and(|error| error.contains("lane restart")),
+        "{:?}",
+        set.error
+    );
+    assert!(dropped.load(Ordering::SeqCst));
+    engine.remove_device_set(ds).expect("closes");
+}
+
+#[test]
+fn a_fault_while_opening_lets_go_of_the_radio() {
+    let engine = engine();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let id = engine.lock().next_ds_id;
+    engine
+        .lock()
+        .pending_faults
+        .insert(id, DeviceError::Io("pulled".to_owned()));
+    let ds = open_deaf(&engine, &dropped);
+    assert_eq!(ds, id);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "a reconnect could not reopen a radio the runtime still holds"
+    );
+    let set = &engine.snapshot().device_sets[0];
+    assert_eq!(set.status, DeviceSetStatus::Error);
+    assert_eq!(set.error.as_deref(), Some("device I/O error: pulled"));
     engine.remove_device_set(ds).expect("closes");
 }

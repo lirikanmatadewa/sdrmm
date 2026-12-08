@@ -1,3 +1,4 @@
+import { MAX_SCAN_TARGETS } from "../lib/limits";
 import type {
   BandChannel,
   BandPlan,
@@ -18,24 +19,43 @@ export interface ScanPreset {
   channels: BandChannel[];
 }
 
+export function rangeNeed(settings: ScanSettings): string | null {
+  const empty = (settings.ranges ?? []).length === 0 && (settings.frequencies ?? []).length === 0;
+  return empty ? "Add a range" : null;
+}
+
 export function rangeProblem(settings: ScanSettings): string | null {
   const ranges = settings.ranges ?? [];
-  if (ranges.length === 0 && (settings.frequencies ?? []).length === 0) {
-    return "add a range";
-  }
   const reversed = ranges.findIndex((range) => range.stop_hz < range.start_hz);
-  if (reversed < 0) {
-    return null;
+  if (reversed >= 0) {
+    return rangeSaid(ranges, reversed, "the stop frequency is below the start");
   }
-  const line = ranges.length > 1 ? `range ${reversed + 1}: ` : "";
-  return `${line}the stop frequency is below the start`;
+  const unstepped = ranges.findIndex((range) => !(range.step_hz > 0));
+  if (unstepped >= 0) {
+    return rangeSaid(ranges, unstepped, "the step has to be above zero");
+  }
+  if (targetCount(settings) > MAX_SCAN_TARGETS) {
+    return `Over ${MAX_SCAN_TARGETS} targets: widen the step or narrow the range`;
+  }
+  return null;
+}
+
+function rangeSaid(ranges: readonly ScanRange[], index: number, text: string): string {
+  return ranges.length > 1
+    ? `Range ${index + 1}: ${text}`
+    : `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+}
+
+function rangeTargets(range: ScanRange): number {
+  if (!(range.step_hz > 0)) {
+    return 0;
+  }
+  const steps = Math.floor((range.stop_hz - range.start_hz) / range.step_hz);
+  return Number.isFinite(steps) ? Math.max(0, steps + 1) : 0;
 }
 
 export function targetCount(settings: ScanSettings): number {
-  const swept = (settings.ranges ?? []).reduce(
-    (total, r) => total + Math.max(0, Math.floor((r.stop_hz - r.start_hz) / r.step_hz) + 1),
-    0,
-  );
+  const swept = (settings.ranges ?? []).reduce((total, r) => total + rangeTargets(r), 0);
   return swept + (settings.frequencies ?? []).length;
 }
 
@@ -140,6 +160,9 @@ export function liveStatus(
 }
 
 export function sweepKind(set: DeviceSet | null, status: ScannerStatus | null): string {
+  if (status?.live === true) {
+    return "none, all in view";
+  }
   if (status !== null) {
     return status.hardware_sweep === true ? "the radio's own" : "by retuning";
   }
@@ -148,6 +171,14 @@ export function sweepKind(set: DeviceSet | null, status: ScannerStatus | null): 
 
 export function formatMhz(hz: number | null | undefined): string {
   return hz == null || !Number.isFinite(hz) ? "-" : fixedWidthMhz(hz);
+}
+
+export function recentHeard(status: ScannerStatus, count = 3): number[] {
+  return (status.heard ?? []).slice(0, count).map((signal) => signal.hz);
+}
+
+export function formatRound(ms: number | null | undefined): string {
+  return ms == null || !Number.isFinite(ms) ? "-" : `${(ms / 1000).toFixed(2)} s`;
 }
 
 export function formatDb(db: number | null | undefined): string {

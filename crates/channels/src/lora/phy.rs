@@ -1,6 +1,7 @@
 mod align;
-mod chirp;
 pub(crate) mod code;
+mod detect;
+mod drift;
 mod filter;
 mod payload;
 mod receiver;
@@ -11,17 +12,21 @@ mod tests;
 
 use std::ops::RangeInclusive;
 
+use crate::lora::LoraCodingRate;
+use crate::lora::LoraImplicitHeader;
+use crate::lora::LoraIntegrity;
+use crate::lora::LoraIq;
 use num_complex::Complex;
-use sdrmm_wire::{LoraCodingRate, LoraImplicitHeader, LoraIntegrity, LoraIq};
 
 use self::{
-    filter::{HALF_TAPS, Prototype},
+    filter::HALF_TAPS,
     receiver::{Receiver, Settings},
     ring::Front,
 };
 
 const WIDE_SYMBOLS: usize = 16;
-const NARROW_SYMBOLS: usize = 4;
+/// Symbols the narrow stream keeps: enough to search again from an SFD whose header failed.
+const NARROW_SYMBOLS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Layout {
@@ -84,11 +89,18 @@ impl Decoder {
             front: Front::new(
                 WIDE_SYMBOLS * 2 * chips + 2 * chunk + 4 * HALF_TAPS,
                 NARROW_SYMBOLS * chips + chunk,
-                &Prototype::new(),
             ),
             receivers,
             chunk,
         }
+    }
+
+    /// The most frames a block of up to `block` samples can end, over every receiver.
+    pub(crate) fn most_frames(&self, block: usize) -> usize {
+        self.receivers
+            .iter()
+            .map(|receiver| receiver.most_frames(block))
+            .sum()
     }
 
     pub(crate) fn retune(&mut self, carrier_hz: f64) {

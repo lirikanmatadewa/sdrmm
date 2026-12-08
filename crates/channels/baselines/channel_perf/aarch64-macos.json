@@ -1,471 +1,632 @@
 [
   {
     "bench": "nfm",
-    "msamples_per_s": 274.08993576017133,
-    "realtime_factor": 5710.20699500357,
+    "msamples_per_s": 112.42323600916248,
+    "realtime_factor": 2342.150750190885,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "selcall",
-    "msamples_per_s": 24.809406900116294,
-    "realtime_factor": 516.8626437524229,
+    "msamples_per_s": 26.388429992869625,
+    "realtime_factor": 549.7589581847839,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "dtmf",
+    "msamples_per_s": 40.2607217237628,
+    "realtime_factor": 838.765035911725,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "mdc1200",
+    "msamples_per_s": 347.35413839891453,
+    "realtime_factor": 7236.544549977386,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "fleetsync",
+    "msamples_per_s": 168.1873607198419,
+    "realtime_factor": 3503.9033483300395,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "am",
-    "msamples_per_s": 127.12419901823041,
-    "realtime_factor": 2648.4208128798,
+    "msamples_per_s": 125.55174104953409,
+    "realtime_factor": 2615.661271865293,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ssb",
-    "msamples_per_s": 44.992077176409715,
-    "realtime_factor": 937.3349411752024,
+    "msamples_per_s": 46.62362399601368,
+    "realtime_factor": 971.3254999169517,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "wfm",
-    "msamples_per_s": 16.773295906519067,
-    "realtime_factor": 69.88873294382944,
+    "msamples_per_s": 98.32118622872498,
+    "realtime_factor": 409.6716092863541,
     "config": "noise including deferred decode slots, 240000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "pocsag",
-    "msamples_per_s": 17.555088232604916,
-    "realtime_factor": 731.4620096918716,
+    "msamples_per_s": 18.20567174946265,
+    "realtime_factor": 758.5696562276104,
     "config": "noise including deferred decode slots, 24000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "flex",
-    "msamples_per_s": 43.76567130157283,
-    "realtime_factor": 911.7848187827673,
+    "msamples_per_s": 45.47250192547626,
+    "realtime_factor": 947.3437901140887,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ermes",
-    "msamples_per_s": 173.72924297482373,
-    "realtime_factor": 3619.3592286421613,
+    "msamples_per_s": 113.39703254140468,
+    "realtime_factor": 2362.438177945931,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "eot",
-    "msamples_per_s": 283.95394030459977,
-    "realtime_factor": 5915.707089679162,
+    "msamples_per_s": 340.7783946497792,
+    "realtime_factor": 7099.549888537067,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "sarsat",
+    "msamples_per_s": 93.4836082335688,
+    "realtime_factor": 3895.150343065367,
+    "config": "noise including deferred decode slots, 24000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "tetrapol",
+    "msamples_per_s": 142.89265338261146,
+    "realtime_factor": 2976.930278804405,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "adsb",
-    "msamples_per_s": 232.76489882049296,
-    "realtime_factor": 96.98537450853873,
+    "msamples_per_s": 247.01046578197463,
+    "realtime_factor": 102.9210274091561,
     "config": "noise including deferred decode slots, 2400000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
+    "bench": "uat",
+    "msamples_per_s": 570.592987200118,
+    "realtime_factor": 273.8845462130019,
+    "config": "noise including deferred decode slots, 2083334 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
     "bench": "ais",
-    "msamples_per_s": 7.928587869772614,
-    "realtime_factor": 165.17891395359612,
+    "msamples_per_s": 8.738162065963657,
+    "realtime_factor": 182.04504304090952,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "aprs",
-    "msamples_per_s": 202.83504228899344,
-    "realtime_factor": 4225.730047687363,
+    "msamples_per_s": 212.60527836896316,
+    "realtime_factor": 4429.276632686732,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "bss",
+    "msamples_per_s": 229.02620918681382,
+    "realtime_factor": 4771.379358058621,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "rtty",
-    "msamples_per_s": 146.7884647775775,
-    "realtime_factor": 18348.558097197187,
+    "msamples_per_s": 158.45261121856868,
+    "realtime_factor": 19806.576402321087,
     "config": "noise including deferred decode slots, 8000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "morse",
-    "msamples_per_s": 118.55282199710564,
-    "realtime_factor": 14819.102749638205,
+    "msamples_per_s": 99.48774498492867,
+    "realtime_factor": 12435.968123116083,
     "config": "noise including deferred decode slots, 8000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "cw_skimmer",
-    "msamples_per_s": 23.037239217252207,
-    "realtime_factor": 479.9424836927543,
+    "msamples_per_s": 24.186946959788948,
+    "realtime_factor": 503.8947283289364,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "navtex",
-    "msamples_per_s": 115.78798586572438,
-    "realtime_factor": 14473.498233215549,
+    "msamples_per_s": 176.3928185384718,
+    "realtime_factor": 22049.102317308974,
     "config": "noise including deferred decode slots, 8000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "acars",
-    "msamples_per_s": 164.54810975358922,
-    "realtime_factor": 6856.171239732884,
+    "msamples_per_s": 171.8889883616831,
+    "realtime_factor": 7162.041181736796,
     "config": "noise including deferred decode slots, 24000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "atv",
-    "msamples_per_s": 408.61561947506993,
-    "realtime_factor": 25.53847621719187,
-    "config": "noise including deferred decode slots, 16000000 Hz, 2048 sample blocks",
+    "msamples_per_s": 111.64460173928333,
+    "realtime_factor": 5.582230086964167,
+    "config": "noise including deferred decode slots, 20000000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "sstv",
-    "msamples_per_s": 584.441527310085,
-    "realtime_factor": 36527.59545688031,
+    "msamples_per_s": 643.7721021611002,
+    "realtime_factor": 40235.75638506876,
     "config": "noise including deferred decode slots, 16000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "dab",
-    "msamples_per_s": 166.448243983217,
-    "realtime_factor": 81.27355663243017,
+    "msamples_per_s": 455.76944475353287,
+    "realtime_factor": 222.54367419606098,
     "config": "noise including deferred decode slots, 2048000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "dvbt",
-    "msamples_per_s": 118.31093877433342,
-    "realtime_factor": 12.940258928442717,
+    "msamples_per_s": 124.57963392199255,
+    "realtime_factor": 13.625897460217935,
     "config": "noise including deferred decode slots, 9142857 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "datv",
-    "msamples_per_s": 28.601110804221193,
-    "realtime_factor": 14.300555402110597,
+    "msamples_per_s": 32.66658332332375,
+    "realtime_factor": 16.333291661661875,
     "config": "noise including deferred decode slots, 2000000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "drm",
-    "msamples_per_s": 113.34538611961776,
-    "realtime_factor": 590.3405527063425,
+    "msamples_per_s": 102.20352394556704,
+    "realtime_factor": 532.3100205498283,
     "config": "noise including deferred decode slots, 192000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
+    "bench": "hd_radio",
+    "msamples_per_s": 11.2557584954745,
+    "realtime_factor": 20.166527916641975,
+    "config": "noise including deferred decode slots, 558141 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
     "bench": "dmr",
-    "msamples_per_s": 115.06183375003295,
-    "realtime_factor": 2397.12153645902,
+    "msamples_per_s": 83.8366442985842,
+    "realtime_factor": 1746.5967562205044,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "dstar",
-    "msamples_per_s": 24.093863669390025,
-    "realtime_factor": 501.95549311229223,
+    "msamples_per_s": 18.980618218506855,
+    "realtime_factor": 395.42954621889277,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ysf",
-    "msamples_per_s": 120.12508023979967,
-    "realtime_factor": 2502.60583832916,
+    "msamples_per_s": 86.72086720867209,
+    "realtime_factor": 1806.684733514002,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "nxdn",
-    "msamples_per_s": 93.2453459887989,
-    "realtime_factor": 1942.6113747666438,
+    "msamples_per_s": 71.31141695785496,
+    "realtime_factor": 1485.6545199553116,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "p25",
-    "msamples_per_s": 120.23807138133503,
-    "realtime_factor": 2504.95982044448,
+    "msamples_per_s": 86.68829057915002,
+    "realtime_factor": 1806.006053732292,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "p25p2",
+    "msamples_per_s": 82.99408062010411,
+    "realtime_factor": 1729.0433462521692,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "edacs",
+    "msamples_per_s": 33.82961853581182,
+    "realtime_factor": 704.7837194960796,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "ltr",
+    "msamples_per_s": 94.52698597751242,
+    "realtime_factor": 1969.312207864842,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "dpmr",
-    "msamples_per_s": 93.10219420535823,
-    "realtime_factor": 1939.6290459449633,
+    "msamples_per_s": 73.52096496266513,
+    "realtime_factor": 1531.6867700555235,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "m17",
-    "msamples_per_s": 101.88378880339611,
-    "realtime_factor": 2122.578933404086,
+    "msamples_per_s": 72.1510482194474,
+    "realtime_factor": 1503.1468379051541,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "tetra",
-    "msamples_per_s": 54.2454764694248,
-    "realtime_factor": 753.4093954086777,
+    "msamples_per_s": 80.35902627182111,
+    "realtime_factor": 1116.0975871086266,
     "config": "noise including deferred decode slots, 72000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
+    "bench": "mpt1327",
+    "msamples_per_s": 336.34997214601793,
+    "realtime_factor": 7007.291086375373,
+    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
     "bench": "freedv",
-    "msamples_per_s": 17.583481829901277,
-    "realtime_factor": 2197.9352287376596,
+    "msamples_per_s": 19.682844786160498,
+    "realtime_factor": 2460.3555982700623,
     "config": "noise including deferred decode slots, 8000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ft8",
-    "msamples_per_s": 4747.211013529551,
-    "realtime_factor": 395600.91779412923,
+    "msamples_per_s": 5522.448429284077,
+    "realtime_factor": 460204.03577367304,
     "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ft4",
-    "msamples_per_s": 4655.252676770289,
-    "realtime_factor": 387937.72306419077,
+    "msamples_per_s": 6106.141920095409,
+    "realtime_factor": 508845.1600079507,
     "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "psk",
-    "msamples_per_s": 13.874163773393175,
-    "realtime_factor": 1734.2704716741468,
+    "msamples_per_s": 14.026196387295608,
+    "realtime_factor": 1753.274548411951,
     "config": "noise including deferred decode slots, 8000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "wspr",
-    "msamples_per_s": 4704.606266927598,
-    "realtime_factor": 392050.5222439665,
+    "msamples_per_s": 5682.574916759157,
+    "realtime_factor": 473547.9097299297,
+    "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "msk144",
+    "msamples_per_s": 3885.4107380003798,
+    "realtime_factor": 323784.2281666983,
+    "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "q65",
+    "msamples_per_s": 2970.0529330722934,
+    "realtime_factor": 247504.41108935777,
+    "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "jt65",
+    "msamples_per_s": 6143.692815359232,
+    "realtime_factor": 511974.401279936,
+    "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "jt9",
+    "msamples_per_s": 6182.641509433962,
+    "realtime_factor": 515220.1257861635,
+    "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "js8",
+    "msamples_per_s": 6030.624263839812,
+    "realtime_factor": 502552.02198665094,
+    "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "fst4",
+    "msamples_per_s": 6031.512295685466,
+    "realtime_factor": 502626.0246404555,
+    "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "fst4w",
+    "msamples_per_s": 6030.624263839812,
+    "realtime_factor": 502552.02198665094,
     "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ident",
-    "msamples_per_s": 189.53917498335608,
-    "realtime_factor": 789.7465624306503,
+    "msamples_per_s": 238.4106354984496,
+    "realtime_factor": 993.3776479102066,
     "config": "noise including deferred decode slots, 240000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "radio_clock",
-    "msamples_per_s": 147.7590834319356,
-    "realtime_factor": 73879.5417159678,
+    "msamples_per_s": 114.00229897214236,
+    "realtime_factor": 57001.149486071175,
     "config": "noise including deferred decode slots, 2000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "gnss",
-    "msamples_per_s": 20.29267325996891,
-    "realtime_factor": 9.908531865219194,
+    "msamples_per_s": 42.625632391218055,
+    "realtime_factor": 20.81329706602444,
     "config": "noise including deferred decode slots, 2048000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "vor",
-    "msamples_per_s": 42.28143580709095,
-    "realtime_factor": 880.8632459810615,
+    "msamples_per_s": 42.51941720052157,
+    "realtime_factor": 885.8211916775327,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ils",
-    "msamples_per_s": 88.5608856088561,
-    "realtime_factor": 1845.018450184502,
+    "msamples_per_s": 89.07793205580734,
+    "realtime_factor": 1855.7902511626528,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "dsc",
-    "msamples_per_s": 46.73350379196288,
-    "realtime_factor": 5841.68797399536,
+    "msamples_per_s": 54.96142234149614,
+    "realtime_factor": 6870.177792687017,
     "config": "noise including deferred decode slots, 8000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "inmarsat_stdc",
-    "msamples_per_s": 9.223926812104153,
-    "realtime_factor": 768.660567675346,
+    "msamples_per_s": 9.600001500000234,
+    "realtime_factor": 800.0001250000196,
     "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "inmarsat_aero",
-    "msamples_per_s": 5.975367295246258,
-    "realtime_factor": 124.48681865096371,
+    "msamples_per_s": 6.455499217875923,
+    "realtime_factor": 134.48956703908172,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "vdl2",
-    "msamples_per_s": 160.83104618183077,
-    "realtime_factor": 1608.3104618183077,
+    "msamples_per_s": 172.54394478593767,
+    "realtime_factor": 1725.4394478593767,
     "config": "noise including deferred decode slots, 100000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "hfdl",
-    "msamples_per_s": 3.334939195574562,
-    "realtime_factor": 277.9115996312135,
+    "msamples_per_s": 3.4986992628814657,
+    "realtime_factor": 291.55827190678883,
     "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "iridium",
-    "msamples_per_s": 1269.170825316404,
-    "realtime_factor": 5076.683301265616,
+    "msamples_per_s": 1272.264631043257,
+    "realtime_factor": 5089.058524173028,
     "config": "noise including deferred decode slots, 250000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "dect",
-    "msamples_per_s": 253.97234126563322,
-    "realtime_factor": 110.2310508965422,
+    "msamples_per_s": 271.5726709726179,
+    "realtime_factor": 117.87008288742098,
     "config": "noise including deferred decode slots, 2304000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "gsm",
-    "msamples_per_s": 65.2,
-    "realtime_factor": 120.36923076923078,
+    "msamples_per_s": 227.7716488929005,
+    "realtime_factor": 420.5015056484317,
     "config": "noise including deferred decode slots, 541667 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "apt",
-    "msamples_per_s": 57.98151839101287,
-    "realtime_factor": 966.3586398502144,
+    "msamples_per_s": 60.726194193260106,
+    "realtime_factor": 1012.103236554335,
     "config": "noise including deferred decode slots, 60000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "lrpt",
-    "msamples_per_s": 32.156240024447676,
-    "realtime_factor": 111.65361119599888,
+    "msamples_per_s": 32.97757250256722,
+    "realtime_factor": 114.50546007835841,
     "config": "noise including deferred decode slots, 288000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
+    "bench": "wenet",
+    "msamples_per_s": 109.64951034599258,
+    "realtime_factor": 119.00109217334253,
+    "config": "noise including deferred decode slots, 921416 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "hrpt",
+    "msamples_per_s": 71.00006144749081,
+    "realtime_factor": 26.67570688589225,
+    "config": "noise including deferred decode slots, 2661600 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "goes_hrit",
+    "msamples_per_s": 26.159268476798214,
+    "realtime_factor": 14.10963779762579,
+    "config": "noise including deferred decode slots, 1854000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "gk2a_lrit",
+    "msamples_per_s": 26.18842108628241,
+    "realtime_factor": 102.29851986829067,
+    "config": "noise including deferred decode slots, 256000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
     "bench": "wefax",
-    "msamples_per_s": 139.2998279157399,
-    "realtime_factor": 11608.318992978328,
+    "msamples_per_s": 145.11957484499555,
+    "realtime_factor": 12093.29790374963,
     "config": "noise including deferred decode slots, 12000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
+    "bench": "same",
+    "msamples_per_s": 334.44816053511704,
+    "realtime_factor": 6688.963210702341,
+    "config": "noise including deferred decode slots, 50000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
     "bench": "radiosonde",
-    "msamples_per_s": 35.511705175905014,
-    "realtime_factor": 739.8271911646877,
+    "msamples_per_s": 43.449550319784166,
+    "realtime_factor": 905.1989649955034,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
+    "bench": "horus",
+    "msamples_per_s": 45.14533358610018,
+    "realtime_factor": 5643.166698262522,
+    "config": "noise including deferred decode slots, 8000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
     "bench": "lora",
-    "msamples_per_s": 41.27910063076943,
-    "realtime_factor": 165.1164025230777,
+    "msamples_per_s": 129.933409127822,
+    "realtime_factor": 519.733636511288,
     "config": "noise including deferred decode slots, 250000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "remote_id",
-    "msamples_per_s": 174.43128261088222,
-    "realtime_factor": 43.607820652720555,
+    "msamples_per_s": 192.19623235323266,
+    "realtime_factor": 48.049058088308165,
     "config": "noise including deferred decode slots, 4000000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
+    "bench": "ble",
+    "msamples_per_s": 192.41774045386725,
+    "realtime_factor": 48.10443511346681,
+    "config": "noise including deferred decode slots, 4000000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
+    "bench": "wifi_occupancy",
+    "msamples_per_s": 642.0378280662824,
+    "realtime_factor": 32.10189140331412,
+    "config": "noise including deferred decode slots, 20000000 Hz, 2048 sample blocks",
+    "host": "aarch64-macos"
+  },
+  {
     "bench": "ism_survey",
-    "msamples_per_s": 466.47,
-    "realtime_factor": 23.3235,
+    "msamples_per_s": 494.4984451856262,
+    "realtime_factor": 24.72492225928131,
     "config": "noise including deferred decode slots, 20000000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "ism",
-    "msamples_per_s": 361.47,
-    "realtime_factor": 1445.88,
+    "msamples_per_s": 178.36439846606615,
+    "realtime_factor": 713.4575938642646,
     "config": "noise including deferred decode slots, 250000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "wmbus",
-    "msamples_per_s": 20.24,
-    "realtime_factor": 50.6,
+    "msamples_per_s": 20.84817354103048,
+    "realtime_factor": 52.120433852576205,
     "config": "noise including deferred decode slots, 400000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
-    "bench": "wifi_occupancy",
-    "msamples_per_s": 588.52,
-    "realtime_factor": 29.426,
-    "config": "noise including deferred decode slots, 20000000 Hz, 2048 sample blocks",
-    "host": "aarch64-macos"
-  },
-  {
-    "bench": "ble",
-    "msamples_per_s": 175.1,
-    "realtime_factor": 43.775,
-    "config": "noise including deferred decode slots, 4000000 Hz, 2048 sample blocks",
-    "host": "aarch64-macos"
-  },
-  {
     "bench": "noise_figure",
-    "msamples_per_s": 545.32,
-    "realtime_factor": 1090.64,
+    "msamples_per_s": 805.0719533058268,
+    "realtime_factor": 1610.1439066116536,
     "config": "noise including deferred decode slots, 500000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "per",
-    "msamples_per_s": 137.68,
-    "realtime_factor": 1434.1666666666667,
+    "msamples_per_s": 145.33530444339985,
+    "realtime_factor": 1513.909421285415,
     "config": "noise including deferred decode slots, 96000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
-    "bench": "sarsat",
-    "msamples_per_s": 75.63,
-    "realtime_factor": 3151.25,
-    "config": "noise including deferred decode slots, 24000 Hz, 2048 sample blocks",
-    "host": "aarch64-macos"
-  },
-  {
     "bench": "sid",
-    "msamples_per_s": 522.21,
-    "realtime_factor": 10879.375000000002,
+    "msamples_per_s": 925.301204819277,
+    "realtime_factor": 19277.10843373494,
     "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "stanag",
-    "msamples_per_s": 110.0,
-    "realtime_factor": 11458.333333333334,
+    "msamples_per_s": 118.38150289017341,
+    "realtime_factor": 12331.40655105973,
     "config": "noise including deferred decode slots, 9600 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   },
   {
     "bench": "__calibration",
-    "msamples_per_s": 1993.8866181589308,
+    "msamples_per_s": 2017.7864072438767,
     "realtime_factor": 0.0,
     "config": "fixed reference kernel, scales the gate to the host's current speed",
-    "host": "aarch64-macos"
-  },
-  {
-    "bench": "tetrapol",
-    "msamples_per_s": 110.09946002036604,
-    "realtime_factor": 2293.7387504242924,
-    "config": "noise including deferred decode slots, 48000 Hz, 2048 sample blocks",
     "host": "aarch64-macos"
   }
 ]

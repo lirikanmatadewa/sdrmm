@@ -9,7 +9,7 @@ pub(crate) const PHONE_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/api/missions/{node}/actions"),
     (Method::GET, "/api/survey/{node}"),
     (Method::GET, "/api/fusion/{node}"),
-    (Method::GET, "/api/radar/{node}"),
+    (Method::GET, "/api/processors/{node}"),
     (Method::GET, "/api/phones/self"),
     (Method::DELETE, "/api/phones/self"),
     (Method::GET, "/api/ws"),
@@ -27,6 +27,7 @@ pub(crate) fn phone_event(event: &ServerEvent) -> bool {
     matches!(
         event,
         ServerEvent::Hello { .. }
+            | ServerEvent::ClockSync(_)
             | ServerEvent::StateChanged { .. }
             | ServerEvent::Error { .. }
             | ServerEvent::PositionChanged { .. }
@@ -45,6 +46,7 @@ pub(crate) fn phone_command(command: &ClientCommand) -> bool {
     matches!(
         command,
         ClientCommand::PublishPose { .. }
+            | ClientCommand::SyncClock { .. }
             | ClientCommand::SubscribeSurface { .. }
             | ClientCommand::UnsubscribeSurface { .. }
     )

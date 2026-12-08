@@ -6,13 +6,13 @@ use std::{
 use axum::http::StatusCode;
 use sdrmm_engine::SpectrumSnapshot;
 use sdrmm_wire::{
-    ApiError, DeviceRef, GpsNode, NodeBody, PatchEdge, PatchNode, PortRef, Position, PositionFix,
-    PositionSource, SignalMapNode, SurveyCell, SurveyGrid, SurveyStop, WorkspaceSnapshot,
-    survey::MAX_SURVEY_CELLS,
+    ApiError, DeviceBackend, DeviceRef, GpsNode, NodeBody, PatchEdge, PatchNode, PortRef, Position,
+    PositionFix, PositionSource, SignalMapNode, WorkspaceSnapshot, survey::MAX_SURVEY_CELLS,
+    survey::SurveyCell, survey::SurveyGrid, survey::SurveyStop, survey::cell_key,
 };
 
 use super::{
-    measure::{Merged, cell_key, measure_dbfs, merge},
+    measure::{Merged, measure_dbfs, merge},
     *,
 };
 use crate::{
@@ -42,6 +42,7 @@ fn fix(time: &str, latitude: f64) -> PositionFix {
         speed_mps: None,
         track_deg: None,
         time: time.to_owned(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude::default(),
     }
 }
@@ -52,6 +53,7 @@ fn recording() -> SurveySession {
             settings: SignalMapNode {
                 offset_hz: OFFSET_HZ,
                 bandwidth_hz: 12_500,
+                recording: false,
             },
             iq_wired: true,
             radio: Some(Radio {
@@ -258,7 +260,7 @@ fn surveyed(with_position: bool) -> WorkspaceSnapshot {
     for patch in &mut snapshot.graph.nodes {
         if let NodeBody::Device(device) = &mut patch.body {
             device.device = Some(DeviceRef {
-                backend: "virtual".to_owned(),
+                backend: DeviceBackend::VIRTUAL,
                 serial: None,
                 key: Some("band".to_owned()),
             });
@@ -308,7 +310,27 @@ async fn survey_bench(with_position: bool) -> (axum::Router, AppState) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    wait_for_radio(&state).await;
     (app, state)
+}
+
+async fn wait_for_radio(state: &AppState) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let wired = state
+            .survey
+            .lock()
+            .get("map")
+            .is_some_and(|session| session.wiring.radio.is_some());
+        if wired {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the survey never saw its radio"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn act(app: &axum::Router, action: &str) -> (StatusCode, axum::body::Bytes) {
@@ -398,6 +420,80 @@ async fn next_survey_update(
 }
 
 #[tokio::test]
+async fn a_survey_left_recording_records_again_once_wired() {
+    let state = state_over(Arc::new(Store::open(None).expect("store")));
+    let mut events = state.engine.subscribe_events();
+    let device_set = state
+        .engine
+        .create_device_set("virtual:band")
+        .expect("radio");
+    let mut wanted = recording().wiring;
+    wanted.settings.recording = true;
+    wanted.radio = Some(Radio {
+        device_set,
+        stream: 0,
+    });
+    state.survey.apply(
+        &state,
+        HashMap::from([("map".to_owned(), wanted)]),
+        &mut Refusals::default(),
+    );
+    let update = next_survey_update(&mut events).await;
+    assert!(update.recording);
+    assert!(state.survey.recording("map"));
+    state.engine.remove_device_set(device_set).expect("close");
+}
+
+#[tokio::test]
+async fn a_survey_that_cannot_hear_its_radio_says_why_on_its_node() {
+    let state = state_over(Arc::new(Store::open(None).expect("store")));
+    let settle = |wiring: Wiring| {
+        FOLLOWER.part.pass(&state, |refusals| {
+            let wanted = HashMap::from([("map".to_owned(), wiring)]);
+            state.survey.apply(&state, wanted, refusals);
+        });
+    };
+    let mut wanted = recording().wiring;
+    wanted.settings.recording = true;
+    wanted.radio = Some(Radio {
+        device_set: 77,
+        stream: 0,
+    });
+    settle(wanted.clone());
+    let told = state.problems.from(ProblemSource::Survey);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, "map");
+    assert!(
+        !state.survey.recording("map"),
+        "it records nothing it cannot hear"
+    );
+
+    let device_set = state
+        .engine
+        .create_device_set("virtual:band")
+        .expect("radio");
+    wanted.radio = Some(Radio {
+        device_set,
+        stream: 0,
+    });
+    settle(wanted);
+    assert!(
+        state.problems.of("map").is_empty(),
+        "a survey that hears its radio still says it cannot"
+    );
+    assert!(state.survey.recording("map"));
+    state.engine.remove_device_set(device_set).expect("close");
+}
+
+#[test]
+fn only_a_retune_or_lost_target_ends_the_run() {
+    assert!(SurveyStop::Retuned.ends_the_run());
+    assert!(SurveyStop::OutOfSpan.ends_the_run());
+    assert!(!SurveyStop::Unwired.ends_the_run());
+    assert!(!SurveyStop::RadioGone.ends_the_run());
+}
+
+#[tokio::test]
 async fn unwiring_keeps_the_cells_and_says_why_it_stopped() {
     let state = state_over(Arc::new(Store::open(None).expect("store")));
     let mut events = state.engine.subscribe_events();
@@ -410,9 +506,11 @@ async fn unwiring_keeps_the_cells_and_says_why_it_stopped() {
         position_node: None,
         ..recording().wiring
     };
-    state
-        .survey
-        .apply(&state, HashMap::from([("map".to_owned(), unwired)]));
+    state.survey.apply(
+        &state,
+        HashMap::from([("map".to_owned(), unwired)]),
+        &mut Refusals::default(),
+    );
     let update = next_survey_update(&mut events).await;
     assert_eq!(update.stopped, Some(SurveyStop::Unwired));
     assert!(!update.recording);
@@ -429,12 +527,47 @@ async fn unwiring_keeps_the_cells_and_says_why_it_stopped() {
         .get_mut("map")
         .expect("session")
         .recording = true;
-    state
-        .survey
-        .apply(&state, HashMap::from([("map".to_owned(), radioless)]));
+    state.survey.apply(
+        &state,
+        HashMap::from([("map".to_owned(), radioless)]),
+        &mut Refusals::default(),
+    );
     let update = next_survey_update(&mut events).await;
     assert_eq!(update.stopped, Some(SurveyStop::RadioGone));
 
-    state.survey.apply(&state, HashMap::new());
+    state
+        .survey
+        .apply(&state, HashMap::new(), &mut Refusals::default());
     assert!(state.survey.grid("map").is_none());
+}
+
+#[tokio::test]
+async fn a_survey_that_crashes_listens_again() {
+    let state = state_over(Arc::new(Store::open(None).expect("store")));
+    let device_set = state
+        .engine
+        .create_device_set("virtual:band")
+        .expect("radio");
+    let mut wanted = recording().wiring;
+    wanted.settings.recording = true;
+    wanted.radio = Some(Radio {
+        device_set,
+        stream: 0,
+    });
+    state.survey.apply(
+        &state,
+        HashMap::from([("map".to_owned(), wanted)]),
+        &mut Refusals::default(),
+    );
+
+    state.supervisor.crash("survey");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.supervisor.runs("survey") < 2 {
+        assert!(Instant::now() < deadline, "it stays down");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(state.survey.recording("map"));
+    assert!(state.survey.lock()["map"].listening());
+    state.engine.remove_device_set(device_set).expect("close");
 }

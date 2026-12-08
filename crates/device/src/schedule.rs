@@ -10,6 +10,8 @@ pub enum Latency {
     Critical,
     /// Feeds a listener but tolerates a few frames of jitter.
     Interactive,
+    /// Housekeeping that can wait its turn: the thread keeps the class it was born with.
+    Ordinary,
 }
 
 #[cfg(target_os = "macos")]
@@ -17,6 +19,7 @@ pub fn claim(latency: Latency) {
     let class = match latency {
         Latency::Critical => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
         Latency::Interactive => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+        Latency::Ordinary => return,
     };
     let code = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
     if code != 0 {
@@ -29,6 +32,8 @@ pub fn claim(latency: Latency) {
     }
 }
 
+/// Raises this thread's Windows scheduling class. The pseudo handle from `GetCurrentThread`
+/// names this thread, needs no closing, and both calls take it by value.
 #[cfg(target_os = "windows")]
 pub fn claim(latency: Latency) {
     use windows_sys::Win32::System::Threading::{
@@ -38,9 +43,8 @@ pub fn claim(latency: Latency) {
     let priority = match latency {
         Latency::Critical => THREAD_PRIORITY_HIGHEST,
         Latency::Interactive => THREAD_PRIORITY_ABOVE_NORMAL,
+        Latency::Ordinary => return,
     };
-    // SAFETY: the pseudo handle from GetCurrentThread names this thread, needs no closing, and
-    // both calls take it by value.
     if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
         tracing::warn!(
             ?latency,
@@ -57,6 +61,7 @@ pub fn claim(latency: Latency) {
     let wanted = match latency {
         Latency::Critical => -10,
         Latency::Interactive => -5,
+        Latency::Ordinary => return,
     };
     let tid = Some(thread::gettid());
     let current = process::getpriority_process(tid).unwrap_or(0);

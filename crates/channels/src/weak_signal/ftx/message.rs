@@ -4,12 +4,14 @@ use std::collections::HashMap;
 mod pack;
 #[cfg(any(test, feature = "synth"))]
 pub(crate) use pack::pack;
+#[cfg(any(test, feature = "synth"))]
+pub(crate) use pack::pack28;
 
 pub(crate) const PAYLOAD_BITS: u32 = 77;
 
-const NTOKENS: u32 = 2_063_592;
+pub(crate) const NTOKENS: u32 = 2_063_592;
 const MAX22: u32 = 4_194_304;
-const MAXGRID4: u32 = 32_400;
+pub(crate) const MAXGRID4: u32 = 32_400;
 const CQ_LETTERS_END: u32 = 1_003 + 27 * 27 * 27 * 27;
 const HASH_PRIME: u64 = 47_055_833_459;
 const BOOK_LIMIT: usize = 4_096;
@@ -84,7 +86,7 @@ pub(crate) fn hash22(call: &str) -> Option<u32> {
     let mut n = 0u64;
     for index in 0..11 {
         let byte = bytes.get(index).copied().unwrap_or(b' ');
-        n = 38 * n + index_of(A38, byte)? as u64;
+        n = 38 * n + u64::from(index_of(A38, byte)?);
     }
     Some((HASH_PRIME.wrapping_mul(n) >> (64 - 22)) as u32)
 }
@@ -116,6 +118,55 @@ impl Reader {
 
     fn take32(&mut self, count: u32) -> u32 {
         self.take(count) as u32
+    }
+}
+
+/// The fields of a standard (`i3` 1 or 2) message, each call kept with its suffix flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Standard {
+    pub(crate) first: u32,
+    pub(crate) second: u32,
+    pub(crate) roger: bool,
+    pub(crate) extra: u32,
+    pub(crate) i3: u8,
+}
+
+pub(crate) const EXTRA_RRR: u32 = MAXGRID4 + 2;
+pub(crate) const EXTRA_RR73: u32 = MAXGRID4 + 3;
+pub(crate) const EXTRA_73: u32 = MAXGRID4 + 4;
+
+/// The extra field carrying a signal report, as WSJT-X packs `-30` to `+30`.
+pub(crate) fn report_extra(snr_db: i32) -> u32 {
+    MAXGRID4 + (snr_db + 35).unsigned_abs()
+}
+
+impl Standard {
+    pub(crate) fn parse(bits: u128) -> Option<Self> {
+        let i3 = (bits & 7) as u8;
+        if !matches!(i3, 1 | 2) {
+            return None;
+        }
+        let mut reader = Reader::new(bits);
+        Some(Self {
+            first: reader.take32(29),
+            second: reader.take32(29),
+            roger: reader.take(1) == 1,
+            extra: reader.take32(15),
+            i3,
+        })
+    }
+
+    pub(crate) fn bits(self) -> u128 {
+        (u128::from(self.first) << 48)
+            | (u128::from(self.second) << 19)
+            | (u128::from(self.roger) << 18)
+            | (u128::from(self.extra) << 3)
+            | u128::from(self.i3)
+    }
+
+    /// Whether the first call is CQ, QRZ or DE rather than a station.
+    pub(crate) fn opens_with_token(self) -> bool {
+        self.first >> 1 < NTOKENS
     }
 }
 
@@ -316,7 +367,7 @@ fn extra_field(value: u32, roger: bool) -> Option<String> {
     })
 }
 
-fn grid4(mut value: u32) -> String {
+pub(crate) fn grid4(mut value: u32) -> String {
     let mut grid = [0u8; 4];
     grid[3] = b'0' + (value % 10) as u8;
     value /= 10;
@@ -339,7 +390,7 @@ fn grid6(mut value: u32) -> Option<String> {
     (value == 0).then(|| String::from_utf8_lossy(&grid).into_owned())
 }
 
-fn call28(value: u32, book: &mut CallBook) -> Option<String> {
+pub(crate) fn call28(value: u32, book: &mut CallBook) -> Option<String> {
     match value {
         0 => Some("DE".to_owned()),
         1 => Some("QRZ".to_owned()),

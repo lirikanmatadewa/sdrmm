@@ -1,13 +1,22 @@
 use num_complex::Complex;
-use sdrmm_dsp::{ConvCode, DAB_DISPERSAL, Prbs, Soft};
+use sdrmm_dsp::{Prbs, PrbsSpec, Soft};
 
-use super::coding::{LevelDecoder, MOTHER, Plan, Qam, encode_level, permutation};
+#[cfg(any(test, feature = "synth"))]
+use super::coding::Qam;
+use super::coding::{LevelDecoder, LevelEncoder, Plan, permutation};
+
+/// Energy dispersal: x^9 + x^5 + 1 from all ones.
+const DISPERSAL: PrbsSpec = PrbsSpec {
+    stages: 9,
+    taps: 0x110,
+    seed: 0x1FF,
+};
 
 const TARGET_SOFT: f32 = 24.0;
 const MAX_SOFT: f32 = 127.0;
 
 pub fn disperse(bits: &mut [bool]) {
-    Prbs::new(DAB_DISPERSAL).apply_bits(bits);
+    Prbs::new(DISPERSAL).apply_bits(bits);
 }
 
 fn metric(x: f32, levels: usize, level: usize, known: u8) -> f32 {
@@ -28,7 +37,7 @@ fn metric(x: f32, levels: usize, level: usize, known: u8) -> f32 {
 
 pub struct MlcDecoder {
     level: LevelDecoder,
-    code: ConvCode,
+    encoder: LevelEncoder,
     llr: Vec<f32>,
     soft: Vec<Soft>,
     coded: Vec<Soft>,
@@ -40,21 +49,29 @@ pub struct MlcDecoder {
 
 impl Default for MlcDecoder {
     fn default() -> Self {
-        Self {
-            level: LevelDecoder::default(),
-            code: ConvCode::new(&MOTHER),
-            llr: Vec::new(),
-            soft: Vec::new(),
-            coded: Vec::new(),
-            order: Vec::new(),
-            known: Vec::new(),
-            decoded: Vec::new(),
-            encoded: Vec::new(),
-        }
+        Self::holding(0)
     }
 }
 
 impl MlcDecoder {
+    /// A decoder with room for plans of up to `cells` cells, so decoding one costs the DSP
+    /// thread no allocation.
+    #[must_use]
+    pub fn holding(cells: usize) -> Self {
+        let coded = 2 * cells;
+        Self {
+            level: LevelDecoder::holding(coded),
+            encoder: LevelEncoder::holding(coded),
+            llr: Vec::with_capacity(coded),
+            soft: Vec::with_capacity(coded),
+            coded: Vec::with_capacity(coded),
+            order: Vec::with_capacity(coded),
+            known: Vec::with_capacity(coded),
+            decoded: Vec::with_capacity(coded),
+            encoded: Vec::with_capacity(coded),
+        }
+    }
+
     fn parts(plan: &Plan) -> [(usize, usize); 2] {
         [
             (0, 2 * plan.higher_cells),
@@ -103,12 +120,8 @@ impl MlcDecoder {
     }
 
     fn remember(&mut self, plan: &Plan, level: usize) {
-        encode_level(
-            &plan.levels[level],
-            &self.decoded,
-            &self.code,
-            &mut self.encoded,
-        );
+        self.encoder
+            .encode(&plan.levels()[level], &self.decoded, &mut self.encoded);
         let interleaver = plan.qam.interleaver(level);
         for (start, length) in Self::parts(plan) {
             match interleaver {
@@ -146,7 +159,7 @@ impl MlcDecoder {
             self.soft_level(plan, level, cells, weights);
             self.deinterleave(plan, level);
             self.level
-                .decode(&plan.levels[level], &self.coded, &mut self.decoded)?;
+                .decode(&plan.levels()[level], &self.coded, &mut self.decoded)?;
             plan.merge(level, &self.decoded, out);
             if level + 1 < plan.qam.levels() {
                 self.remember(plan, level);
@@ -157,6 +170,7 @@ impl MlcDecoder {
     }
 }
 
+#[cfg(any(test, feature = "synth"))]
 #[must_use]
 pub fn point(qam: Qam, bits: &[u8]) -> f32 {
     let levels = qam.levels();
@@ -171,7 +185,7 @@ pub fn point(qam: Qam, bits: &[u8]) -> f32 {
 
 #[cfg(any(test, feature = "synth"))]
 pub fn encode(plan: &Plan, payload: &[bool]) -> Vec<Complex<f32>> {
-    let code = ConvCode::new(&MOTHER);
+    let mut encoder = LevelEncoder::default();
     let mut bits = payload.to_vec();
     bits.resize(plan.bits(), false);
     disperse(&mut bits);
@@ -182,20 +196,17 @@ pub fn encode(plan: &Plan, payload: &[bool]) -> Vec<Complex<f32>> {
     let mut order = Vec::new();
     for level in 0..plan.qam.levels() {
         plan.split(&bits, level, &mut level_bits);
-        encode_level(&plan.levels[level], &level_bits, &code, &mut coded);
+        encoder.encode(&plan.levels()[level], &level_bits, &mut coded);
         for (start, length) in MlcDecoder::parts(plan) {
-            match plan.qam.interleaver(level) {
-                Some(t) => {
-                    permutation(length, t, &mut order);
-                    for (index, &source) in order.iter().enumerate() {
-                        dimensions[start + index][level] = u8::from(coded[start + source]);
-                    }
+            if let Some(t) = plan.qam.interleaver(level) {
+                permutation(length, t, &mut order);
+                for (index, &source) in order.iter().enumerate() {
+                    dimensions[start + index][level] = u8::from(coded[start + source]);
                 }
-                None => {
-                    let span = start..start + length;
-                    for (dimension, &bit) in dimensions[span.clone()].iter_mut().zip(&coded[span]) {
-                        dimension[level] = u8::from(bit);
-                    }
+            } else {
+                let span = start..start + length;
+                for (dimension, &bit) in dimensions[span.clone()].iter_mut().zip(&coded[span]) {
+                    dimension[level] = u8::from(bit);
                 }
             }
         }
@@ -253,6 +264,27 @@ mod tests {
             .iter()
             .map(|&cell| cell + Complex::new(next(), next()) * sigma)
             .collect()
+    }
+
+    #[test]
+    fn the_largest_frames_decode_in_the_room_held() {
+        for (qam, plus, protection, cells) in
+            [(Qam::Q64, false, 0, 6118), (Qam::Q16, true, 3, 7460)]
+        {
+            let rates = rates_for(qam, plus, protection).expect("rates");
+            let plan = Plan::eep(qam, cells, &rates[..qam.levels()]).expect("plan");
+            let payload: Vec<bool> = (0..plan.bits()).map(|i| i % 3 == 0).collect();
+            let sent = encode(&plan, &payload);
+            let weights = vec![1.0; cells];
+            let mut decoder = MlcDecoder::holding(cells);
+            let mut out = Vec::with_capacity(plan.bits());
+            sdrmm_test_support::assert_no_alloc("an MSC frame", || {
+                decoder
+                    .decode(&plan, &sent, &weights, &mut out)
+                    .expect("decodable");
+            });
+            assert_eq!(out, payload, "{qam:?}");
+        }
     }
 
     #[test]

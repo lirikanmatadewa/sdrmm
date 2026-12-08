@@ -1,46 +1,62 @@
 use std::{
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use sdrmm_device::SweepPlan;
+use sdrmm_device::{Latency, Stop, Supervised, SweepPlan};
 use sdrmm_wire::{
-    PRIORITY_INTERVAL_MS, ScanMode, ScanSettings, ScanState, ScannerStatus, ServerEvent, StateScope,
+    HeardSignal, PRIORITY_INTERVAL_MS, ScanMode, ScanSettings, ScanState, ScannerStatus,
+    ServerEvent, StateScope,
 };
 use tokio::sync::broadcast::error::TryRecvError;
 
-use crate::{Engine, EngineError, runtime::SpectrumSnapshot};
+use crate::{
+    Engine, EngineError,
+    reattach::{AWAITING_RADIO, Outage},
+    runtime::SpectrumSnapshot,
+};
 
 mod close_call;
 mod floor;
 mod hold;
+mod live;
 mod plan;
 pub(crate) mod session;
+mod settle;
 pub(crate) mod sweep;
+mod window;
 
 use close_call::CloseCall;
 use floor::NoiseFloor;
 pub(crate) use plan::ScanPlan;
+use settle::Settle;
+use window::tile_end;
+pub(crate) use window::{ScanLane, Window};
 
 const USABLE_SPAN_FRACTION: f64 = 0.8;
-const RETUNE_SETTLE: Duration = Duration::from_millis(30);
+/// How long past its in-flight samples a radio may take to show a frame at its new tuning
+/// before the target it was moved for counts as out of reach.
 const WINDOW_WAIT: Duration = Duration::from_millis(500);
-const MIN_DWELL: Duration = Duration::from_millis(40);
 const SPECTRUM_TIMEOUT: Duration = Duration::from_secs(2);
 const HOLD_POLL: Duration = Duration::from_millis(120);
 const POLL: Duration = Duration::from_millis(4);
 const UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 const PRIORITY_INTERVAL: Duration = Duration::from_millis(PRIORITY_INTERVAL_MS as u64);
+/// How long a frequency the operator jumped to stays held while quiet, so a reply is not missed.
+const JUMP_LINGER: Duration = Duration::from_secs(10);
 
 pub(crate) struct ScannerState {
-    stop: Arc<AtomicBool>,
+    /// The plan's lowest and highest target.
+    edges: (f64, f64),
+    window: Arc<Window>,
     release: Arc<AtomicBool>,
+    /// The bits of the frequency to jump to, or zero for none.
+    jump: Arc<AtomicU64>,
     status: Arc<Mutex<ScannerStatus>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<Supervised>,
 }
 
 impl ScannerState {
@@ -63,14 +79,40 @@ impl ScannerState {
         Ok(status.clone())
     }
 
+    pub(crate) fn jump(&self, hz: f64) -> Result<ScannerStatus, EngineError> {
+        let status = lock_status(&self.status);
+        if status.state == ScanState::Done {
+            return Err(EngineError::Scan("the scan is done".to_string()));
+        }
+        let (low, high) = self.edges;
+        if !(hz.is_finite() && hz > 0.0 && hz >= low - 1.0 && hz <= high + 1.0) {
+            return Err(EngineError::Scan(format!("{hz} Hz is outside the scan")));
+        }
+        self.jump.store(hz.to_bits(), Ordering::Release);
+        Ok(status.clone())
+    }
+
+    /// Shows at once that the scan waits for its radio; the scan takes it back when it runs
+    /// again. A scan that ended keeps what it said.
+    pub(crate) fn radio_down(&self) {
+        let mut status = lock_status(&self.status);
+        if status.state != ScanState::Done {
+            status
+                .error
+                .get_or_insert_with(|| AWAITING_RADIO.to_owned());
+        }
+    }
+
     pub(crate) fn stop_and_join(mut self) -> ScannerStatus {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("scanner thread panicked");
+        if let Some(mut thread) = self.thread.take() {
+            thread.stop_and_join();
         }
         self.status()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn thread(&self) -> Option<&Supervised> {
+        self.thread.as_ref()
     }
 }
 
@@ -78,6 +120,25 @@ fn lock_status(status: &Mutex<ScannerStatus>) -> std::sync::MutexGuard<'_, Scann
     status
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Shows that `error` stopped the scan, whether it failed or its thread panicked.
+fn failed(engine: &Weak<Engine>, ds: u32, status: &Mutex<ScannerStatus>, error: String) {
+    tracing::warn!(ds, %error, "scan stopped");
+    let shown = {
+        let mut status = lock_status(status);
+        status.error = Some(error);
+        status.clone()
+    };
+    if let Some(engine) = engine.upgrade() {
+        engine.emit(ServerEvent::ScannerUpdate {
+            device_set: ds,
+            status: Box::new(shown),
+        });
+        engine.emit(ServerEvent::StateChanged {
+            scope: StateScope::DeviceSet(ds),
+        });
+    }
 }
 
 pub(crate) fn spawn(
@@ -89,6 +150,7 @@ pub(crate) fn spawn(
     stream: u32,
 ) -> Result<ScannerState, EngineError> {
     let hardware = settings.hardware_sweep && engine.sweeps_in_firmware(ds);
+    let window = Arc::new(Window::default());
     let bw_hz = settings
         .measure_bw_hz
         .ok_or_else(|| EngineError::Scan("a scan needs a measurement bandwidth".to_string()))?;
@@ -96,15 +158,29 @@ pub(crate) fn spawn(
     scan.decoder = decoder;
     scan.stream = stream;
     scan.hardware = hardware;
+    scan.window = window.clone();
     lock_status(&scan.status).hardware_sweep = hardware;
-    let (stop, release, status) = (scan.stop.clone(), scan.release.clone(), scan.status.clone());
-    let thread = std::thread::Builder::new()
-        .name(format!("sdrmm-scan-{ds}"))
-        .spawn(move || scan.run())
-        .map_err(|e| EngineError::Scan(format!("spawn scanner thread: {e}")))?;
+    let edges = (
+        scan.plan.targets.first().copied().unwrap_or_default(),
+        scan.plan.targets.last().copied().unwrap_or_default(),
+    );
+    let (release, status, jump) = (scan.release.clone(), scan.status.clone(), scan.jump.clone());
+    let (weak, shown) = (Arc::downgrade(engine), status.clone());
+    let thread = Supervised::spawn(
+        format!("sdrmm-scan-{ds}"),
+        Latency::Ordinary,
+        move |fault| failed(&weak, ds, &shown, fault),
+        move |stop| {
+            scan.stop = stop;
+            scan.run();
+        },
+    )
+    .map_err(|e| EngineError::Scan(format!("spawn scanner thread: {e}")))?;
     Ok(ScannerState {
-        stop,
+        edges,
+        window,
         release,
+        jump,
         status,
         thread: Some(thread),
     })
@@ -120,10 +196,15 @@ struct Scan {
     followed: Option<f64>,
     last_follow: Option<Instant>,
     bw_hz: f64,
-    stop: Arc<AtomicBool>,
+    lane: ScanLane,
+    settle: Settle,
+    window: Arc<Window>,
+    stop: Stop,
     release: Arc<AtomicBool>,
+    jump: Arc<AtomicU64>,
     status: Arc<Mutex<ScannerStatus>>,
     last_update: Option<Instant>,
+    round_started: Option<Instant>,
     hardware: bool,
     in_sweep: bool,
     close_call: CloseCall,
@@ -133,10 +214,13 @@ struct Scan {
     last_visit: Option<f64>,
     last_priority: Option<Instant>,
     done: bool,
+    outage: Outage,
 }
 
 enum Halt {
     Stopped,
+    /// The lane showed no spectrum for [`SPECTRUM_TIMEOUT`].
+    Silent(String),
     Failed(String),
 }
 
@@ -164,7 +248,10 @@ impl Scan {
             current_snr_db: None,
             sweeps: 0,
             hits: 0,
+            round_ms: None,
             hardware_sweep: false,
+            live: false,
+            heard: Vec::new(),
             error: None,
         };
         Self {
@@ -177,10 +264,15 @@ impl Scan {
             followed: None,
             last_follow: None,
             bw_hz,
-            stop: Arc::new(AtomicBool::new(false)),
+            lane: ScanLane::new(0.0, None, 0),
+            settle: Settle::new(0),
+            window: Arc::default(),
+            stop: Stop::default(),
             release: Arc::new(AtomicBool::new(false)),
+            jump: Arc::new(AtomicU64::new(0)),
             status: Arc::new(Mutex::new(status)),
             last_update: None,
+            round_started: None,
             hardware: false,
             in_sweep: false,
             close_call: CloseCall::default(),
@@ -190,18 +282,14 @@ impl Scan {
             last_visit: None,
             last_priority: None,
             done: false,
+            outage: Outage::default(),
         }
     }
 
     fn run(mut self) {
-        let outcome = self.sweep_forever();
-        if self.in_sweep
-            && let Some(engine) = self.engine.upgrade()
-            && let Err(e) = sweep::leave(&engine, self.ds)
-            && !matches!(e, EngineError::DeviceSetNotFound(_))
-        {
-            tracing::error!(ds = self.ds, error = %e, "could not put the receive stream back");
-        }
+        self.sweep_forever();
+        self.window.clear();
+        self.receive_again();
         if let Some(engine) = self.engine.upgrade()
             && let Err(Halt::Failed(error)) = self.follow(&engine, true)
         {
@@ -215,44 +303,123 @@ impl Scan {
                 scope: StateScope::DeviceSet(self.ds),
             });
         }
-        match outcome {
-            Ok(()) | Err(Halt::Stopped) => {}
-            Err(Halt::Failed(error)) => {
-                tracing::warn!(ds = self.ds, %error, "scan stopped");
-                lock_status(&self.status).error = Some(error);
-                if let Some(engine) = self.engine.upgrade() {
-                    self.push_update(&engine, true);
-                    engine.emit(ServerEvent::StateChanged {
-                        scope: StateScope::DeviceSet(self.ds),
-                    });
+    }
+
+    /// Puts the receive stream back if the scan left the radio sweeping in firmware.
+    fn receive_again(&mut self) {
+        if std::mem::take(&mut self.in_sweep)
+            && let Some(engine) = self.engine.upgrade()
+            && let Err(e) = sweep::leave(&engine, self.ds)
+            && !matches!(e, EngineError::DeviceSetNotFound(_))
+        {
+            tracing::error!(ds = self.ds, error = %e, "could not put the receive stream back");
+        }
+    }
+
+    fn sweep_forever(&mut self) {
+        self.round_started = Some(Instant::now());
+        loop {
+            match self.round() {
+                Err(halt) => {
+                    if !self.outlast(halt) {
+                        return;
+                    }
                 }
+                Ok(()) if self.done => return self.finish(),
+                Ok(()) => {}
             }
         }
     }
 
-    fn sweep_forever(&mut self) -> Result<(), Halt> {
-        loop {
-            let engine = self.engine.upgrade().ok_or(Halt::Stopped)?;
-            let rate = engine.scan_sample_rate(self.ds).ok_or(Halt::Stopped)?;
-            if self.hardware {
-                self.firmware_pass(&engine, rate)?;
-            } else {
-                if rate * USABLE_SPAN_FRACTION <= self.bw_hz {
-                    return Err(Halt::Failed(format!(
-                        "a {} Hz measurement bandwidth does not fit in a {rate} Hz device passband",
-                        self.bw_hz
-                    )));
-                }
-                self.pass(&engine)?;
-                lock_status(&self.status).sweeps += 1;
-                if self.settings.mode == ScanMode::All && !std::mem::take(&mut self.found_new) {
-                    self.done = true;
+    /// Holds the engine only per round, so a scan that waits never keeps it alive.
+    fn round(&mut self) -> Result<(), Halt> {
+        let engine = self.engine.upgrade().ok_or(Halt::Stopped)?;
+        self.lane = engine.scan_lane(self.ds).ok_or(Halt::Stopped)?;
+        self.settle.set_in_flight(self.lane.in_flight);
+        self.watch_live(&engine, self.lane.rate)?;
+        if self.hardware {
+            return self.firmware_pass(&engine, self.lane.rate);
+        }
+        if self.lane.clean_hz <= self.bw_hz {
+            return Err(Halt::Failed(format!(
+                "a {} Hz measurement bandwidth does not fit in a {} Hz device passband",
+                self.bw_hz, self.lane.rate
+            )));
+        }
+        self.pass(&engine)?;
+        self.round_done();
+        if self.settings.mode == ScanMode::All && !std::mem::take(&mut self.found_new) {
+            self.done = true;
+        }
+        Ok(())
+    }
+
+    /// Carries the scan over a radio that went down or restarted under it: shows that it waits,
+    /// waits for the radio and lets the scan go round again on the runtime that took over. A
+    /// scan that failed on a radio that runs shows why until its lane speaks again: at once
+    /// after a silence, else after the next outage. False when the scan is to end.
+    fn outlast(&mut self, halt: Halt) -> bool {
+        let (gave_up, quiet) = (
+            !matches!(halt, Halt::Stopped),
+            matches!(halt, Halt::Silent(_)),
+        );
+        let waits = !quiet && lock_status(&self.status).error.as_deref() == Some(AWAITING_RADIO);
+        let caused = self
+            .outage
+            .caused(&self.engine, self.ds, &self.stop, gave_up, waits);
+        match (caused, halt) {
+            (None, _) => return false,
+            (Some(false), Halt::Silent(error) | Halt::Failed(error)) => {
+                self.window.clear();
+                self.receive_again();
+                failed(&self.engine, self.ds, &self.status, error);
+                let lane = (self.ds, self.stream);
+                if !self.outage.speaks(&self.engine, lane, &self.stop, quiet) {
+                    return false;
                 }
             }
-            if self.done {
-                self.finish();
-                return Ok(());
-            }
+            (Some(_), _) => {}
+        }
+        {
+            let mut status = lock_status(&self.status);
+            status.error = Some(AWAITING_RADIO.to_owned());
+            status.state = ScanState::Scanning;
+            status.current_snr_db = None;
+        }
+        self.window.clear();
+        self.in_sweep = false;
+        self.followed = None;
+        if let Some(engine) = self.engine.upgrade() {
+            self.push_update(&engine, true);
+        }
+        self.outage.wait(&self.engine, self.ds, &self.stop)
+    }
+
+    /// Reads the spectrum of `stream`. That it can says the scan runs again, if it waited.
+    pub(super) fn subscribe(
+        &mut self,
+        engine: &Engine,
+        stream: u32,
+    ) -> Result<tokio::sync::broadcast::Receiver<SpectrumSnapshot>, Halt> {
+        let rx = engine
+            .subscribe_spectrum(self.ds, stream)
+            .map_err(|e| Halt::Failed(e.to_string()))?;
+        self.runs_again(engine);
+        Ok(rx)
+    }
+
+    /// Takes back that the scan waits for its radio, now that it reads it again.
+    fn runs_again(&mut self, engine: &Engine) {
+        self.outage.over();
+        let waited = lock_status(&self.status)
+            .error
+            .take_if(|error| error == AWAITING_RADIO)
+            .is_some();
+        if waited {
+            self.push_update(engine, true);
+            engine.emit(ServerEvent::StateChanged {
+                scope: StateScope::DeviceSet(self.ds),
+            });
         }
     }
 
@@ -265,45 +432,65 @@ impl Scan {
         }
     }
 
+    /// One round over every target, a window at a time. Each window opens at the first target
+    /// not yet read and spans as much of the radio's clean passband as the plan fills.
     fn pass(&mut self, engine: &Arc<Engine>) -> Result<(), Halt> {
-        let mut rx = engine
-            .subscribe_spectrum(self.ds, self.stream)
+        let mut rx = self.subscribe(engine, self.stream)?;
+        let _pace = engine
+            .claim_scan_pace(self.ds, self.stream)
             .map_err(|e| Halt::Failed(e.to_string()))?;
         let mut from = 0;
         while from < self.plan.targets.len() {
             self.check_stop()?;
+            if let Some(hz) = self.take_jump() {
+                self.jump_to(engine, &mut rx, hz)?;
+            }
             if self.priority_due() {
                 self.check_priority(engine, &mut rx)?;
             }
-            let Some(window) = self.park(engine, &mut rx, self.plan.targets[from])? else {
+            let end = tile_end(&self.plan.targets, from, self.lane.clean_hz, self.bw_hz);
+            self.window
+                .set(self.plan.targets[from], self.plan.targets[end]);
+            let Some(frame) = self.park(engine, &mut rx, self.plan.targets[from])? else {
                 from += 1;
                 continue;
             };
-            let reach = leading_within(&self.plan.targets[from..], &window, self.bw_hz);
-            from += self.examine(engine, &mut rx, from, reach)?;
+            let reach = leading_within(&self.plan.targets[from..=end], &frame, self.bw_hz);
+            from += self.examine(engine, &mut rx, (from, reach), &frame)?;
         }
+        self.window.clear();
         Ok(())
     }
 
-    fn dwell(&self) -> Duration {
-        Duration::from_millis(u64::from(self.settings.dwell_ms)).max(MIN_DWELL)
+    fn round_done(&mut self) {
+        let now = Instant::now();
+        let mut status = lock_status(&self.status);
+        status.sweeps += 1;
+        if let Some(started) = self.round_started {
+            status.round_ms = Some(millis(now.duration_since(started)));
+        }
+        self.round_started = Some(now);
     }
 
     fn examine(
         &mut self,
         engine: &Arc<Engine>,
         rx: &mut tokio::sync::broadcast::Receiver<SpectrumSnapshot>,
-        from: usize,
-        reach: usize,
+        (from, reach): (usize, usize),
+        frame: &SpectrumSnapshot,
     ) -> Result<usize, Halt> {
-        let dwell = self.dwell();
         if self.settings.mode == ScanMode::CloseCall {
-            self.watch(engine, rx, self.plan.targets[from], dwell)?;
+            self.report(engine, self.plan.targets[from], f32::NEG_INFINITY)?;
+            if let Some(call) = self.call_in(frame)
+                && self.confirmed(rx, call)?
+            {
+                self.take(engine, rx, call)?;
+            }
             return Ok(reach);
         }
         let targets: Vec<f64> = self.plan.targets[from..from + reach].to_vec();
         let mut snrs = vec![f32::NEG_INFINITY; targets.len()];
-        self.listen(rx, &targets, &mut snrs, dwell)?;
+        self.measure_into(frame, &targets, &mut snrs);
         if self.settings.mode == ScanMode::All {
             self.report_all(engine, &targets, &snrs)?;
             for call in self.fresh_calls(&targets, &snrs) {
@@ -317,11 +504,27 @@ impl Scan {
         }
         match self.first_call(engine, &targets, &snrs)? {
             Some((index, call)) => {
-                self.take(engine, rx, call)?;
+                if self.confirmed(rx, call)? {
+                    self.take(engine, rx, call)?;
+                }
                 Ok(index + 1)
             }
             None => Ok(reach),
         }
+    }
+
+    /// Reads `call` again on the next clean frame, so one noisy frame never costs a hold.
+    fn confirmed(
+        &mut self,
+        rx: &mut tokio::sync::broadcast::Receiver<SpectrumSnapshot>,
+        call: Call,
+    ) -> Result<bool, Halt> {
+        let Some(frame) = self.fresh_frame(rx, call.hz)? else {
+            return Ok(false);
+        };
+        let mut snr = [f32::NEG_INFINITY];
+        self.measure_into(&frame, &[call.hz], &mut snr);
+        Ok(snr[0] >= self.settings.margin_db)
     }
 
     fn park(
@@ -330,42 +533,58 @@ impl Scan {
         rx: &mut tokio::sync::broadcast::Receiver<SpectrumSnapshot>,
         hz: f64,
     ) -> Result<Option<SpectrumSnapshot>, Halt> {
-        let halt = |e: EngineError| match e {
-            EngineError::DeviceSetNotFound(_) => Halt::Stopped,
-            other => Halt::Failed(format!("the decoder could not follow the scan: {other}")),
-        };
         if !engine
             .scan_reaches(self.ds, self.decoder, hz)
-            .map_err(halt)?
+            .map_err(follow_failed)?
         {
             return Ok(None);
         }
-        lock_status(&self.status).current_hz = hz;
-        let moved = engine
-            .scan_tune_channel(self.ds, self.decoder, hz)
-            .map_err(halt)?;
-        self.followed = Some(hz);
-        if moved {
-            std::thread::sleep(RETUNE_SETTLE);
+        if !self.window.holds(hz) {
+            self.window.clear();
         }
-        drain(rx);
-        self.window_over(rx, hz)
+        self.steer(engine, rx, hz)?;
+        lock_status(&self.status).current_hz = hz;
+        self.fresh_frame(rx, hz)
     }
 
-    fn window_over(
-        &self,
+    /// Moves the decoder to `hz`. When the radio had to follow, frames from where it was stop
+    /// counting.
+    fn steer(
+        &mut self,
+        engine: &Engine,
+        rx: &mut tokio::sync::broadcast::Receiver<SpectrumSnapshot>,
+        hz: f64,
+    ) -> Result<(), Halt> {
+        let moved = engine
+            .scan_tune_channel(self.ds, self.decoder, hz)
+            .map_err(follow_failed)?;
+        self.followed = Some(hz);
+        if moved {
+            self.settle.moved();
+        }
+        drain(rx);
+        Ok(())
+    }
+
+    /// The first frame taken wholly at the radio's present tuning, or `None` once such a frame
+    /// shows the radio does not hear `hz`.
+    fn fresh_frame(
+        &mut self,
         rx: &mut tokio::sync::broadcast::Receiver<SpectrumSnapshot>,
         hz: f64,
     ) -> Result<Option<SpectrumSnapshot>, Halt> {
         let start = Instant::now();
+        let give_up = self.settle_time() + WINDOW_WAIT;
         let mut frames = 0usize;
         loop {
             self.check_stop()?;
             match rx.try_recv() {
                 Ok(snapshot) => {
                     frames += 1;
-                    if leading_within(std::slice::from_ref(&hz), &snapshot, self.bw_hz) == 1 {
-                        return Ok(Some(snapshot));
+                    if self.settle.clean(&snapshot) {
+                        let heard =
+                            leading_within(std::slice::from_ref(&hz), &snapshot, self.bw_hz) == 1;
+                        return Ok(heard.then_some(snapshot));
                     }
                 }
                 Err(TryRecvError::Empty) => std::thread::sleep(POLL),
@@ -373,13 +592,21 @@ impl Scan {
                 Err(TryRecvError::Closed) => return Err(Halt::Stopped),
             }
             if frames == 0 && start.elapsed() >= SPECTRUM_TIMEOUT {
-                return Err(Halt::Failed(format!(
+                return Err(Halt::Silent(format!(
                     "the device produced no spectrum within {SPECTRUM_TIMEOUT:?}"
                 )));
             }
-            if frames > 0 && start.elapsed() >= WINDOW_WAIT {
+            if frames > 0 && start.elapsed() >= give_up {
                 return Ok(None);
             }
+        }
+    }
+
+    fn settle_time(&self) -> Duration {
+        if self.lane.rate > 0.0 {
+            Duration::from_secs_f64(self.lane.in_flight as f64 / self.lane.rate)
+        } else {
+            Duration::ZERO
         }
     }
 
@@ -395,9 +622,7 @@ impl Scan {
             }
             self.in_sweep = true;
         }
-        let mut rx = engine
-            .subscribe_spectrum(self.ds, 0)
-            .map_err(|e| Halt::Failed(e.to_string()))?;
+        let mut rx = self.subscribe(engine, 0)?;
         let mut heard = Instant::now();
         let mut first_center = None;
         loop {
@@ -408,13 +633,17 @@ impl Scan {
                     match first_center {
                         None => first_center = Some(snapshot.center_hz),
                         Some(start) if (snapshot.center_hz - start).abs() < 1.0 => {
-                            lock_status(&self.status).sweeps += 1;
+                            self.round_done();
                             if self.settings.mode == ScanMode::All {
                                 self.done = true;
                                 return Ok(());
                             }
                         }
                         Some(_) => {}
+                    }
+                    if let Some(hz) = self.take_jump() {
+                        let mut rx = self.leave_sweep(engine)?;
+                        return self.jump_to(engine, &mut rx, hz);
                     }
                     if let Some(call) = self.read_block(engine, &snapshot) {
                         return self.hit(engine, call);
@@ -423,7 +652,7 @@ impl Scan {
                 }
                 Err(TryRecvError::Empty) => {
                     if heard.elapsed() >= SPECTRUM_TIMEOUT {
-                        return Err(Halt::Failed(format!(
+                        return Err(Halt::Silent(format!(
                             "the firmware sweep went quiet for {SPECTRUM_TIMEOUT:?}"
                         )));
                     }
@@ -527,14 +756,29 @@ impl Scan {
         status.current_hz = call.hz;
         status.current_snr_db = Some(call.snr_db);
         status.hits += 1;
+        status.note_heard(HeardSignal {
+            hz: call.hz,
+            snr_db: call.snr_db,
+            at_ms: crate::hunt::unix_ms(),
+        });
+    }
+
+    fn leave_sweep(
+        &mut self,
+        engine: &Arc<Engine>,
+    ) -> Result<tokio::sync::broadcast::Receiver<SpectrumSnapshot>, Halt> {
+        sweep::leave(engine, self.ds).map_err(|e| Halt::Failed(e.to_string()))?;
+        self.in_sweep = false;
+        self.subscribe(engine, self.stream)
+    }
+
+    fn take_jump(&self) -> Option<f64> {
+        let bits = self.jump.swap(0, Ordering::AcqRel);
+        (bits != 0).then(|| f64::from_bits(bits))
     }
 
     fn hit(&mut self, engine: &Arc<Engine>, call: Call) -> Result<(), Halt> {
-        sweep::leave(engine, self.ds).map_err(|e| Halt::Failed(e.to_string()))?;
-        self.in_sweep = false;
-        let mut rx = engine
-            .subscribe_spectrum(self.ds, self.stream)
-            .map_err(|e| Halt::Failed(e.to_string()))?;
+        let mut rx = self.leave_sweep(engine)?;
         if self.park(engine, &mut rx, call.hz)?.is_none() {
             self.visited.push(call.hz);
             return Ok(());
@@ -576,46 +820,8 @@ impl Scan {
         Ok(None)
     }
 
-    fn watch(
-        &mut self,
-        engine: &Arc<Engine>,
-        rx: &mut tokio::sync::broadcast::Receiver<SpectrumSnapshot>,
-        center_hz: f64,
-        dwell: Duration,
-    ) -> Result<(), Halt> {
-        let deadline = Instant::now() + dwell;
-        let mut heard = Instant::now();
-        loop {
-            self.check_stop()?;
-            match rx.try_recv() {
-                Ok(snapshot) => {
-                    heard = Instant::now();
-                    if let Some(call) = self.call_in(&snapshot) {
-                        return self.take(engine, rx, call);
-                    }
-                    lock_status(&self.status).current_hz = center_hz;
-                    self.push_update(engine, false);
-                    self.follow(engine, false)?;
-                    if Instant::now() >= deadline {
-                        return Ok(());
-                    }
-                }
-                Err(TryRecvError::Empty) => {
-                    if heard.elapsed() >= SPECTRUM_TIMEOUT {
-                        return Err(Halt::Failed(format!(
-                            "the device produced no spectrum within {SPECTRUM_TIMEOUT:?}"
-                        )));
-                    }
-                    std::thread::sleep(POLL);
-                }
-                Err(TryRecvError::Lagged(_)) => {}
-                Err(TryRecvError::Closed) => return Err(Halt::Stopped),
-            }
-        }
-    }
-
     fn check_stop(&self) -> Result<(), Halt> {
-        if self.stop.load(Ordering::Acquire) {
+        if self.stop.requested() {
             return Err(Halt::Stopped);
         }
         Ok(())
@@ -627,16 +833,18 @@ impl Scan {
             return Ok(());
         }
         let hz = lock_status(&self.status).current_hz;
+        self.tune(engine, hz)
+    }
+
+    /// Moves the decoder to `hz` unless it is there.
+    fn tune(&mut self, engine: &Engine, hz: f64) -> Result<(), Halt> {
         if self.followed == Some(hz) {
             return Ok(());
         }
-        self.last_follow = Some(now);
+        self.last_follow = Some(Instant::now());
         engine
             .scan_tune_channel(self.ds, self.decoder, hz)
-            .map_err(|e| match e {
-                EngineError::DeviceSetNotFound(_) => Halt::Stopped,
-                other => Halt::Failed(format!("the decoder could not follow the scan: {other}")),
-            })?;
+            .map_err(follow_failed)?;
         self.followed = Some(hz);
         Ok(())
     }
@@ -651,6 +859,17 @@ impl Scan {
             device_set: self.ds,
             status: Box::new(lock_status(&self.status).clone()),
         });
+    }
+}
+
+fn millis(elapsed: Duration) -> u32 {
+    u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX)
+}
+
+fn follow_failed(e: EngineError) -> Halt {
+    match e {
+        EngineError::DeviceSetNotFound(_) => Halt::Stopped,
+        other => Halt::Failed(format!("the decoder could not follow the scan: {other}")),
     }
 }
 
@@ -753,7 +972,7 @@ mod tests {
             timestamp: 0,
             center_hz,
             span_hz,
-            db: Arc::from(db.as_slice()),
+            db: Arc::from(db),
         }
     }
 
@@ -823,8 +1042,10 @@ mod tests {
     fn skipping_is_only_offered_while_holding() {
         let scan = listener();
         let state = ScannerState {
-            stop: scan.stop.clone(),
+            edges: (100_000_000.0, 100_000_000.0),
+            window: Arc::default(),
             release: scan.release.clone(),
+            jump: scan.jump.clone(),
             status: scan.status.clone(),
             thread: None,
         };
@@ -837,6 +1058,30 @@ mod tests {
         assert!(scan.release.load(Ordering::Acquire), "the hold is released");
         let again = state.skip().expect("skipping twice is harmless");
         assert_eq!(again.settings.lockouts.len(), 1, "no duplicate entries");
+    }
+
+    #[test]
+    fn a_jump_is_taken_only_inside_the_scan_and_only_once() {
+        let scan = listener();
+        let state = ScannerState {
+            edges: (100_000_000.0, 100_100_000.0),
+            window: Arc::default(),
+            release: scan.release.clone(),
+            jump: scan.jump.clone(),
+            status: scan.status.clone(),
+            thread: None,
+        };
+        assert!(state.jump(99_000_000.0).is_err(), "below the scan");
+        assert!(state.jump(f64::NAN).is_err());
+        assert_eq!(scan.take_jump(), None);
+        state.jump(100_050_000.0).expect("inside the scan");
+        assert_eq!(scan.take_jump(), Some(100_050_000.0));
+        assert_eq!(scan.take_jump(), None, "a jump is taken once");
+        lock_status(&scan.status).state = ScanState::Done;
+        assert!(
+            state.jump(100_050_000.0).is_err(),
+            "a finished scan does not move"
+        );
     }
 
     #[test]
@@ -892,7 +1137,7 @@ mod tests {
     #[test]
     fn a_window_waits_past_its_deadline_for_the_first_frame() {
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
-        let feeder = tx.clone();
+        let feeder = tx;
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             let _ = feeder.send(carrier_at_125_khz());
@@ -927,7 +1172,7 @@ mod tests {
             std::slice::from_mut(&mut peak),
             Duration::from_millis(20),
         );
-        let Err(Halt::Failed(error)) = listened else {
+        let Err(Halt::Silent(error)) = listened else {
             panic!("a silent tap must fail the scan");
         };
         assert!(error.contains("no spectrum"), "unhelpful error: {error}");
@@ -938,7 +1183,7 @@ mod tests {
     fn a_stop_beats_the_wait_for_a_frame() {
         let (_tx, mut rx) = tokio::sync::broadcast::channel::<SpectrumSnapshot>(8);
         let mut scan = listener();
-        scan.stop.store(true, Ordering::Release);
+        scan.stop.request();
         let started = Instant::now();
         let mut peak = f32::NEG_INFINITY;
         let listened = scan.listen(

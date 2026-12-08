@@ -1,7 +1,7 @@
 use super::*;
 
 fn crc(mut bytes: Vec<u8>) -> Vec<u8> {
-    bytes.extend_from_slice(&(!crc16_msb(0x1021, 0xffff, &bytes)).to_be_bytes());
+    sdrmm_dsp::push_crc16_genibus(&mut bytes);
     bytes
 }
 
@@ -29,7 +29,7 @@ fn labels_reassemble_out_of_order_check_crc_and_remove() {
     }
     assert!(matches!(&events[..], [Event::Label(text)] if text == "Hello world"));
     events.clear();
-    let mut damaged = first.clone();
+    let mut damaged = first;
     damaged[2] ^= 1;
     pad.process(&xpad(2, &damaged), [0x20, 2], true, &mut events);
     assert!(matches!(
@@ -173,7 +173,7 @@ fn malformed_pad_lengths_and_mot_crc_are_rejected() {
     group[9] ^= 1;
     assert_eq!(
         mot::Mot::default().push(&group),
-        Err("MOT data-group CRC failure")
+        Err("DAB data-group CRC failure")
     );
 }
 

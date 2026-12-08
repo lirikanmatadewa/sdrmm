@@ -5,15 +5,18 @@ use std::hint::black_box;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use num_complex::Complex;
 use sdrmm_channels::{
-    ChannelCtx, ChannelOutputs, ChannelRx, Dvbs2Rate,
+    AdsbParams, Dvbs2Rate, DvbtChannel, DvbtParams, WfmChannel, WfmParams,
     synth::{
-        add_noise,
         adsb::{me_identification, squitter, transmission},
         datv::{Ldpc, LdpcFrame},
+        dvbt as dvbt_synth, rds as rds_synth,
     },
 };
+use sdrmm_decoder::NativeChannel;
+use sdrmm_decoder::{Channel, ChannelCtx, ChannelOutputs};
+use sdrmm_modem::synth::add_noise;
 use sdrmm_modem_test_support::ber::rng::Rng;
-use sdrmm_wire::{AdsbParams, ChannelParams, ChannelSettings, Squelch};
+use sdrmm_wire::{ChannelParams, ChannelSettings, Squelch};
 
 const EB_N0_DB: f64 = 2.0;
 const WORDS: usize = 4;
@@ -27,7 +30,7 @@ fn noisy_words(code: &Ldpc, rate: f64, seed: u64) -> Vec<Vec<f32>> {
         .map(|_| {
             let message: Vec<bool> = (0..information).map(|_| rng.next_u64() & 1 == 1).collect();
             let mut codeword = Vec::new();
-            code.encode(&message, &mut codeword);
+            code.encode(&message, &mut codeword).expect("a full block");
             codeword
                 .iter()
                 .map(|&bit| {
@@ -78,12 +81,11 @@ fn adsb_decode(c: &mut Criterion) {
     let settings = ChannelSettings {
         frequency_hz: 0.0,
         squelch: Squelch::Off,
-        params: ChannelParams::Adsb(AdsbParams::default()),
+        params: ChannelParams::of(&AdsbParams::default()).expect("adsb settings"),
         blanker: Default::default(),
+        if_filter: Default::default(),
     };
-    let ctx = ChannelCtx {
-        input_rate: ADSB_RATE,
-    };
+    let ctx = ChannelCtx::at(ADSB_RATE);
     let iq = adsb_sky();
     let mut out = ChannelOutputs::default();
     let mut group = c.benchmark_group("adsb");
@@ -105,5 +107,83 @@ fn adsb_decode(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, ldpc_normal_half, adsb_decode);
+fn wfm_stereo_rds(c: &mut Criterion) {
+    const RATE: f64 = 240_000.0;
+    let station = rds_synth::Station {
+        pi: 0xD3C2,
+        ps: "SDRMM   ".to_owned(),
+        radiotext: "benchmark".to_owned(),
+        pty: 10,
+        tp: true,
+        ta: false,
+        music: true,
+        alt_freqs_hz: vec![89_800_000.0],
+    };
+    let iq = rds_synth::transmission(&station, 0.25, Some(1_000.0), RATE);
+    let settings = ChannelSettings {
+        frequency_hz: 0.0,
+        squelch: Squelch::Off,
+        params: ChannelParams::of(&WfmParams::default()).expect("wfm settings"),
+        blanker: Default::default(),
+        if_filter: Default::default(),
+    };
+    let ctx = ChannelCtx::at(RATE);
+    let mut channel = WfmChannel::new(ctx, settings).expect("wfm channel");
+    let mut out = ChannelOutputs::default();
+    let mut group = c.benchmark_group("wfm_stereo_rds");
+    group.throughput(Throughput::Elements(iq.len() as u64));
+    group.bench_function("quarter_second_240k", |b| {
+        b.iter(|| {
+            let mut audio = 0;
+            for block in iq.chunks(4_800) {
+                out.reset();
+                channel.process(black_box(block), &mut out);
+                audio += out.audio_pcm.len();
+            }
+            black_box(audio)
+        });
+    });
+    group.finish();
+}
+
+fn dvbt_8k(c: &mut Criterion) {
+    let mut params = dvbt_synth::defaults();
+    params.fft = 8192;
+    params.guard = 1024;
+    let iq = dvbt_synth::waveform(params, 80);
+    let dvbt_params = DvbtParams::default();
+    let settings = ChannelSettings {
+        frequency_hz: 0.0,
+        squelch: Squelch::Off,
+        params: ChannelParams::of(&dvbt_params).expect("dvbt settings"),
+        blanker: Default::default(),
+        if_filter: Default::default(),
+    };
+    let ctx = ChannelCtx::at(dvbt_params.sample_rate_hz());
+    let mut out = ChannelOutputs::default();
+    let mut group = c.benchmark_group("dvbt_8k");
+    group.throughput(Throughput::Elements(iq.len() as u64));
+    group.sample_size(20);
+    group.bench_function("80_symbols", |b| {
+        b.iter(|| {
+            let mut channel = DvbtChannel::new(ctx, settings.clone()).expect("dvbt channel");
+            let mut events = 0;
+            for block in iq.chunks(8_192) {
+                out.reset();
+                channel.process(black_box(block), &mut out);
+                events += out.events.len();
+            }
+            black_box(events)
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    ldpc_normal_half,
+    adsb_decode,
+    wfm_stereo_rds,
+    dvbt_8k
+);
 criterion_main!(benches);

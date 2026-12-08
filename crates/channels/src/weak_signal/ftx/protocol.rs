@@ -1,4 +1,6 @@
-use super::ldpc;
+use sdrmm_modem::framesync::ToneArray;
+
+use super::ldpc::{self, Code};
 
 pub(crate) const SAMPLE_RATE: f32 = 12_000.0;
 pub(crate) const MAX_SYMBOLS: usize = 103;
@@ -10,7 +12,7 @@ pub(crate) struct Protocol {
     pub(crate) tones: usize,
     pub(crate) bits_per_symbol: usize,
     pub(crate) symbols: usize,
-    pub(crate) sync: &'static [(usize, &'static [u8])],
+    pub(crate) sync: ToneArray,
     pub(crate) gray: &'static [u8],
     pub(crate) scramble: u128,
     pub(crate) bt: f32,
@@ -28,6 +30,7 @@ pub(crate) struct Protocol {
     pub(crate) osd_min_presence: f32,
     pub(crate) osd_max_snr_db: f32,
     pub(crate) assume_cq: bool,
+    pub(crate) code: &'static dyn Code,
 }
 
 const FT8_COSTAS: &[u8] = &[3, 1, 4, 0, 6, 5, 2];
@@ -38,7 +41,7 @@ pub(crate) const FT8: Protocol = Protocol {
     tones: 8,
     bits_per_symbol: 3,
     symbols: 79,
-    sync: &[(0, FT8_COSTAS), (36, FT8_COSTAS), (72, FT8_COSTAS)],
+    sync: ToneArray::new(&[(0, FT8_COSTAS), (36, FT8_COSTAS), (72, FT8_COSTAS)]),
     gray: &[0, 1, 3, 2, 5, 6, 4, 7],
     scramble: 0,
     bt: 2.0,
@@ -56,6 +59,7 @@ pub(crate) const FT8: Protocol = Protocol {
     osd_min_presence: 0.0,
     osd_max_snr_db: -14.0,
     assume_cq: true,
+    code: &ldpc::Ft,
 };
 
 pub(crate) const FT4: Protocol = Protocol {
@@ -63,12 +67,12 @@ pub(crate) const FT4: Protocol = Protocol {
     tones: 4,
     bits_per_symbol: 2,
     symbols: 103,
-    sync: &[
+    sync: ToneArray::new(&[
         (0, FT4_COSTAS[0]),
         (33, FT4_COSTAS[1]),
         (66, FT4_COSTAS[2]),
         (99, FT4_COSTAS[3]),
-    ],
+    ]),
     gray: &[0, 1, 3, 2],
     scramble: 0x4A5E_89B4_B08A_7955_BE28 >> 3,
     bt: 1.0,
@@ -86,6 +90,7 @@ pub(crate) const FT4: Protocol = Protocol {
     osd_min_presence: 1.16,
     osd_max_snr_db: f32::INFINITY,
     assume_cq: false,
+    code: &ldpc::Ft,
 };
 
 impl Protocol {
@@ -106,18 +111,11 @@ impl Protocol {
     }
 
     pub(crate) fn sync_tone(&self, symbol: usize) -> Option<u8> {
-        self.sync.iter().find_map(|&(start, pattern)| {
-            symbol
-                .checked_sub(start)
-                .and_then(|offset| pattern.get(offset).copied())
-        })
+        self.sync.tone(symbol)
     }
 
     pub(crate) fn data_blocks(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.sync.windows(2).map(|pair| {
-            let start = pair[0].0 + pair[0].1.len();
-            (start, pair[1].0 - start)
-        })
+        self.sync.data_blocks()
     }
 
     pub(crate) fn inverse_gray(&self, tone: usize) -> usize {
@@ -128,18 +126,17 @@ impl Protocol {
     }
 
     pub(crate) fn tones_for(&self, payload: u128) -> [u8; MAX_SYMBOLS] {
-        let codeword = ldpc::encode(payload ^ self.scramble);
+        let codeword = self.code.encode(payload ^ self.scramble);
         let mut tones = [0u8; MAX_SYMBOLS];
         let mut bits = codeword.chunks_exact(self.bits_per_symbol);
         for (symbol, tone) in tones.iter_mut().take(self.symbols).enumerate() {
-            *tone = match self.sync_tone(symbol) {
-                Some(sync) => sync,
-                None => {
-                    let value = bits.next().map_or(0, |chunk| {
-                        chunk.iter().fold(0, |acc, &bit| (acc << 1) | bit)
-                    });
-                    self.gray[usize::from(value)]
-                }
+            *tone = if let Some(sync) = self.sync_tone(symbol) {
+                sync
+            } else {
+                let value = bits.next().map_or(0, |chunk| {
+                    chunk.iter().fold(0, |acc, &bit| (acc << 1) | bit)
+                });
+                self.gray[usize::from(value)]
             };
         }
         tones
@@ -155,7 +152,7 @@ mod tests {
         for protocol in [&FT8, &FT4] {
             let symbols: usize = protocol.data_blocks().map(|(_, length)| length).sum();
             assert_eq!(symbols * protocol.bits_per_symbol, ldpc::N);
-            let sync: usize = protocol.sync.iter().map(|(_, pattern)| pattern.len()).sum();
+            let sync = protocol.sync.sync_symbols();
             assert_eq!(symbols + sync, protocol.symbols);
         }
     }

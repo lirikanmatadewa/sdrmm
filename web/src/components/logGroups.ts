@@ -1,5 +1,5 @@
 import type { DecoderLogGroup, LogGroupKey } from "../lib/types";
-import { type LogRow, storedRow } from "./decoderLog";
+import { type LogRow, NO_NAMES, type NodeNames, stationOf, storedRow } from "./decoderLog";
 import { formatMhz } from "./format";
 import { formatDuration } from "./recordings";
 
@@ -19,7 +19,8 @@ export function groupOf(view: LogView): LogGroupKey | null {
   return view === "list" ? null : view;
 }
 
-export type GroupSort = "key" | "count" | "last";
+export const GROUP_SORTS = ["key", "count", "last"] as const;
+export type GroupSort = (typeof GROUP_SORTS)[number];
 
 export interface GroupRow {
   key: string;
@@ -32,12 +33,16 @@ export interface GroupRow {
   latest: LogRow;
 }
 
-export function groupRows(groups: readonly DecoderLogGroup[], by: LogGroupKey): GroupRow[] {
+export function groupRows(
+  groups: readonly DecoderLogGroup[],
+  by: LogGroupKey,
+  names: NodeNames = NO_NAMES,
+): GroupRow[] {
   return groups.map((group) => {
     const latest = storedRow(group.latest);
     return {
       key: groupKey(latest, by),
-      label: by === "frequency" ? formatMhz(latest.freqHz) : (latest.station ?? "-"),
+      label: by === "frequency" ? formatMhz(latest.freqHz) : (stationOf(latest, names) ?? "-"),
       kind: latest.kind,
       count: group.count,
       airtimeMs: group.airtime_ms ?? null,
@@ -51,7 +56,7 @@ export function groupRows(groups: readonly DecoderLogGroup[], by: LogGroupKey): 
 function groupKey(latest: LogRow, by: LogGroupKey): string {
   return by === "frequency"
     ? `frequency:${Math.round(latest.freqHz / 100)}`
-    : `station:${latest.kind}:${latest.station ?? ""}`;
+    : `station:${latest.kind}:${latest.station ?? `@${latest.source}`}`;
 }
 
 export function sortGroups(

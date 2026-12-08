@@ -40,6 +40,7 @@ function diagnostics(overrides: Partial<DiagnosticsReport> = {}): DiagnosticsRep
       },
     ],
     dropped: 0,
+    faults: [],
     ...overrides,
   };
 }
@@ -86,13 +87,29 @@ describe("buildBundle", () => {
       workspace: { nodes: 3, edges: 1, kinds: [{ kind: "device", count: 1 }] },
     });
 
-    expect(bundle).toContain("| SDR-- | 0.4.0 |");
+    expect(bundle).toContain("| SDRmm | 0.4.0 |");
     expect(bundle).toContain("| Platform | macos/aarch64 |");
     expect(bundle).toContain("**WARN** Device backends");
     expect(bundle).toContain("hint: rebuild with --features soapy");
     expect(bundle).toContain("3 nodes, 1 edges: device ×1");
     expect(bundle).toContain("device open failed");
     expect(bundle).toContain("[engine] boom");
+  });
+
+  it("lists every server part that crashed, and nothing when none did", () => {
+    const input = {
+      version: "0.4.0",
+      userAgent: "Test",
+      events: [],
+      droppedEvents: 0,
+      workspace: null,
+    };
+    const crashed = buildBundle({
+      ...input,
+      diagnostics: diagnostics({ faults: [{ part: "calls", count: 2, last: "bad frame" }] }),
+    });
+    expect(crashed).toContain("### Crashes\n\n- **calls** ×2: bad frame");
+    expect(buildBundle({ ...input, diagnostics: diagnostics() })).not.toContain("### Crashes");
   });
 
   it("leaves out the workspace when it is not offered", () => {

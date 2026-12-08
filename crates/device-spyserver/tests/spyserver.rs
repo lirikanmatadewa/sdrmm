@@ -14,7 +14,7 @@ use sdrmm_device::{
 use sdrmm_device_spyserver::SpyServerDriver;
 use sdrmm_wire::{DeviceSettings, GainKind, GainUnit, GainValue};
 
-const PROTOCOL_VERSION: u32 = (2 << 24) | 1700;
+const PROTOCOL_VERSION: u32 = (2 << 24) | 0x6a4;
 const MSG_DEVICE_INFO: u16 = 0;
 const MSG_CLIENT_SYNC: u16 = 1;
 const MSG_INT16_IQ: u16 = 101;
@@ -29,18 +29,18 @@ const SETTING_IQ_DIGITAL_GAIN: u32 = 103;
 
 type Observed = Arc<Mutex<HashMap<usize, Vec<(u32, u32)>>>>;
 
-const CAPTURING: usize = 1;
-const RECONNECTED: usize = 2;
+const HANDSHOOK: usize = 0;
+const RECONNECTED: usize = 1;
 
 const SENT: i16 = 16_384;
 const EXPECTED: f32 = 0.5;
 
-fn message(kind: u16, flags: u16, stream_type: u32, body: &[u8]) -> Vec<u8> {
+fn message(kind: u16, flags: u16, stream_type: u32, sequence: u32, body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(20 + body.len());
     bytes.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
     bytes.extend_from_slice(&(u32::from(kind) | (u32::from(flags) << 16)).to_le_bytes());
     bytes.extend_from_slice(&stream_type.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
     bytes.extend_from_slice(body);
     bytes
@@ -86,6 +86,7 @@ struct Behaviour {
     can_control: bool,
     drop_capture: bool,
     split_messages: bool,
+    skip_a_message: bool,
 }
 
 impl Default for Behaviour {
@@ -94,9 +95,12 @@ impl Default for Behaviour {
             can_control: true,
             drop_capture: false,
             split_messages: false,
+            skip_a_message: false,
         }
     }
 }
+
+const SKIPPED_AT: u32 = 2;
 
 fn fake_spyserver(behaviour: Behaviour) -> (FakeServer, Observed) {
     let observed: Observed = Arc::new(Mutex::new(HashMap::new()));
@@ -116,6 +120,7 @@ fn fake_spyserver(behaviour: Behaviour) -> (FakeServer, Observed) {
                 MSG_DEVICE_INFO,
                 0,
                 STREAM_TYPE_STATUS,
+                0,
                 &device_info(),
             ))
             .is_err()
@@ -127,6 +132,7 @@ fn fake_spyserver(behaviour: Behaviour) -> (FakeServer, Observed) {
                 MSG_CLIENT_SYNC,
                 0,
                 STREAM_TYPE_STATUS,
+                0,
                 &client_sync(behaviour.can_control),
             ))
             .is_err()
@@ -156,10 +162,15 @@ fn fake_spyserver(behaviour: Behaviour) -> (FakeServer, Observed) {
         let body: Vec<u8> = std::iter::repeat_n(SENT.to_le_bytes(), 128)
             .flatten()
             .collect();
-        let iq = message(MSG_INT16_IQ, 0, STREAM_TYPE_IQ, &body);
         let started = std::time::Instant::now();
+        let mut sequence = 0u32;
         loop {
             if *lock(&streaming) {
+                if behaviour.skip_a_message && sequence == SKIPPED_AT {
+                    sequence += 1;
+                }
+                let iq = message(MSG_INT16_IQ, 0, STREAM_TYPE_IQ, sequence, &body);
+                sequence = sequence.wrapping_add(1);
                 let written = if behaviour.split_messages {
                     let (head, tail) = iq.split_at(30);
                     stream.write_all(head).and_then(|()| {
@@ -173,7 +184,7 @@ fn fake_spyserver(behaviour: Behaviour) -> (FakeServer, Observed) {
                     return;
                 }
                 if behaviour.drop_capture
-                    && nth == CAPTURING
+                    && nth == HANDSHOOK
                     && started.elapsed() > Duration::from_millis(100)
                 {
                     return;
@@ -195,6 +206,16 @@ fn blocking_sink() -> (RxSink, mpsc::Receiver<Vec<Sample>>) {
     (
         RxSink::new(move |samples: &[Sample], _| {
             let _ = tx.send(samples.to_vec());
+        }),
+        rx,
+    )
+}
+
+fn indexed_sink() -> (RxSink, mpsc::Receiver<(u64, usize)>) {
+    let (tx, rx) = mpsc::channel();
+    (
+        RxSink::new(move |samples: &[Sample], index| {
+            let _ = tx.send((index, samples.len()));
         }),
         rx,
     )
@@ -229,7 +250,7 @@ fn opening_reads_the_capability_set_off_the_handshake() {
     assert_eq!(device.settings().gain("TUNER"), Some(12.0));
 
     assert_eq!(device.settings().center_hz, Some(100_000_000.0));
-    assert_eq!(server.connections(), 1, "the handshake hangs up");
+    assert_eq!(server.connections(), 1);
 }
 
 #[test]
@@ -269,7 +290,7 @@ fn capturing_configures_the_stream_before_enabling_it_and_samples_arrive() {
     assert!((block[0].im - EXPECTED).abs() < 1e-6, "{:?}", block[0]);
 
     assert_eq!(
-        settings(&observed, CAPTURING),
+        settings(&observed, HANDSHOOK),
         vec![
             (SETTING_IQ_FORMAT, 2),
             (SETTING_IQ_DECIMATION, 1),
@@ -280,6 +301,11 @@ fn capturing_configures_the_stream_before_enabling_it_and_samples_arrive() {
             (SETTING_STREAMING_ENABLED, 1),
         ],
         "the stream is set up, then turned on"
+    );
+    assert_eq!(
+        server.connections(),
+        1,
+        "the handshake connection is the one that streams"
     );
     device.rx_stop();
 }
@@ -304,6 +330,28 @@ fn a_message_split_across_reads_is_still_one_block() {
 }
 
 #[test]
+fn a_message_the_server_skipped_is_booked_as_lost_samples() {
+    let (server, _) = fake_spyserver(Behaviour {
+        skip_a_message: true,
+        ..Behaviour::default()
+    });
+    let driver = SpyServerDriver::new();
+    let mut device = open(&driver, &server.endpoint()).expect("opens");
+    let (sink, blocks) = indexed_sink();
+    device.rx_start(vec![sink]).expect("streams");
+
+    let starts: Vec<u64> = (0..4)
+        .map(|_| blocks.recv_timeout(DEADLINE).expect("samples arrive").0)
+        .collect();
+    assert_eq!(
+        starts,
+        vec![0, 64, 192, 256],
+        "the skipped message's 64 samples are a gap in the timeline"
+    );
+    device.rx_stop();
+}
+
+#[test]
 fn a_retune_while_streaming_reaches_the_server() {
     let (server, observed) = fake_spyserver(Behaviour::default());
     let driver = SpyServerDriver::new();
@@ -320,11 +368,11 @@ fn a_retune_while_streaming_reaches_the_server() {
         })
         .expect("retunes");
     eventually("the retune", || {
-        (settings(&observed, CAPTURING).contains(&(SETTING_IQ_FREQUENCY, 144_800_000)))
+        (settings(&observed, HANDSHOOK).contains(&(SETTING_IQ_FREQUENCY, 144_800_000)))
             .then_some(())
     });
     eventually("the gain", || {
-        (settings(&observed, CAPTURING).contains(&(SETTING_GAIN, 20))).then_some(())
+        (settings(&observed, HANDSHOOK).contains(&(SETTING_GAIN, 20))).then_some(())
     });
     assert_eq!(device.settings().center_hz, Some(144_800_000.0));
     assert_eq!(device.settings().gain("TUNER"), Some(20.0));
@@ -373,6 +421,26 @@ fn a_dropped_connection_reconnects_and_replays_the_stream_setup() {
 }
 
 #[test]
+fn a_second_stream_dials_again_once_the_handshake_connection_is_spent() {
+    let (server, observed) = fake_spyserver(Behaviour::default());
+    let driver = SpyServerDriver::new();
+    let mut device = open(&driver, &server.endpoint()).expect("opens");
+    let (sink, blocks) = blocking_sink();
+    device.rx_start(vec![sink]).expect("streams");
+    blocks.recv_timeout(DEADLINE).expect("samples arrive");
+    device.rx_stop();
+
+    let (sink, blocks) = blocking_sink();
+    device.rx_start(vec![sink]).expect("streams again");
+    blocks.recv_timeout(DEADLINE).expect("samples arrive again");
+    assert_eq!(server.connections(), 2);
+    eventually("the replayed setup", || {
+        (settings(&observed, RECONNECTED).contains(&(SETTING_STREAMING_ENABLED, 1))).then_some(())
+    });
+    device.rx_stop();
+}
+
+#[test]
 fn stopping_asks_the_server_to_stop_streaming() {
     let (server, observed) = fake_spyserver(Behaviour::default());
     let driver = SpyServerDriver::new();
@@ -382,6 +450,6 @@ fn stopping_asks_the_server_to_stop_streaming() {
     blocks.recv_timeout(DEADLINE).expect("samples arrive");
     device.rx_stop();
     eventually("the streaming-off setting", || {
-        (settings(&observed, CAPTURING).contains(&(SETTING_STREAMING_ENABLED, 0))).then_some(())
+        (settings(&observed, HANDSHOOK).contains(&(SETTING_STREAMING_ENABLED, 0))).then_some(())
     });
 }

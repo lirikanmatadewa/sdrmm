@@ -1,7 +1,7 @@
 # --- web UI ------------------------------------------------------------------------------
-FROM node:26-slim AS web
+FROM node:26-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS web
 WORKDIR /web
-RUN npm install -g pnpm@12.8.0
+RUN npm install -g pnpm@12.25.1
 
 # Manifests first: the install layer then survives every UI source edit.
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
@@ -13,7 +13,7 @@ RUN test -f dist/index.html
 
 
 # --- workspace skeleton ------------------------------------------------------------------
-FROM debian:trixie-slim AS planner
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS planner
 WORKDIR /plan
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo .cargo
@@ -25,10 +25,11 @@ COPY xtask xtask
 # crates/* are all libraries, apps/* and xtask are all binaries; if that ever stops holding,
 # cargo fails loudly with "no targets specified in the manifest". A declared [[bench]] must
 # also exist for its manifest to parse; the stubs assume the default benches/<name>.rs path,
-# so a bench that sets `path =` fails loudly here too.
-RUN find crates apps xtask -type f ! -name Cargo.toml -delete \
+# so a bench that sets `path =` fails loudly here too. crates/libopus-sys keeps its source: it
+# is a [patch] that crates.io dependencies compile against in this layer.
+RUN find crates apps xtask -type f ! -name Cargo.toml ! -path 'crates/libopus-sys/*' -delete \
     && find crates apps xtask -mindepth 1 -type d -empty -delete \
-    && for dir in crates/*/; do mkdir -p "$dir/src" && : > "$dir/src/lib.rs"; done \
+    && for dir in crates/*/; do mkdir -p "$dir/src" && { [ -f "$dir/src/lib.rs" ] || : > "$dir/src/lib.rs"; }; done \
     && for dir in apps/*/ xtask/ xtask/release/; do mkdir -p "$dir/src" && echo 'fn main() {}' > "$dir/src/main.rs"; done \
     && : > xtask/release/src/lib.rs \
     && for m in crates/*/Cargo.toml apps/*/Cargo.toml xtask/Cargo.toml xtask/release/Cargo.toml; do \
@@ -41,7 +42,7 @@ RUN find crates apps xtask -type f ! -name Cargo.toml -delete \
 
 
 # --- server binary -----------------------------------------------------------------------
-FROM debian:trixie-slim AS builder
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 # cc + cmake: opusic-sys builds vendored libopus through the cmake crate. Nothing here needs
 # SoapySDR: the backend opens it at runtime and links nothing at build time.
 RUN apt-get update \
@@ -63,7 +64,7 @@ RUN python3 scripts/build-media.py --prefix /opt/sdrmm-media
 ENV FFMPEG_DIR=/opt/sdrmm-media
 RUN rustup show
 
-ARG FEATURES=soapy,sdrplay,rtlsdr,hackrf,airspy,airspyhf,funcube,espsdr,ad936x,net-client,gpu-fft
+ARG FEATURES=soapy,sdrplay,aaronia,tektronix,signalhound,rtlsdr,hackrf,airspy,airspyhf,funcube,espsdr,ad936x,net-client,gpu-fft
 # `ci` (Cargo.toml) drops LTO to answer a broken Dockerfile faster on a pull request. Releases
 # must never pass this: the published image is built from the default.
 ARG PROFILE=release
@@ -88,10 +89,10 @@ RUN test -f web/dist/index.html \
 
 
 # --- runtime -----------------------------------------------------------------------------
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 LABEL org.opencontainers.image.url="https://sdrmm.com" \
       org.opencontainers.image.source="https://github.com/newspicel/sdrmm" \
-      org.opencontainers.image.description="SDR--: headless SDR server with embedded web UI" \
+      org.opencontainers.image.description="SDRmm: headless SDR server with embedded web UI" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 # SoapySDR comes from Debian, as it would on the host: the modules named here are the ones no
@@ -100,6 +101,7 @@ LABEL org.opencontainers.image.url="https://sdrmm.com" \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates curl \
+       libasound2t64 \
        libsoapysdr0.8 \
        soapysdr-module-bladerf \
        soapysdr-module-lms7 \
@@ -124,10 +126,12 @@ VOLUME ["/data"]
 USER sdrmm
 
 EXPOSE 8080
+EXPOSE 8080/udp
 # `/` is the SPA fallback, which auth::require_token is deliberately not layered over, so this
 # keeps working when --token is set. It serves 503 until the UI is embedded, so an image built
-# without web assets never reports healthy either. The HTTPS retry covers --tls-*: `-k` because
-# the certificate is the operator's business and this probe only asks whether the app answers.
+# without web assets never reports healthy either. The HTTP try covers --no-tls, the HTTPS one
+# the default: `-k` because the certificate is the operator's business and this probe only asks
+# whether the app answers.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fs -o /dev/null http://127.0.0.1:8080/ \
         || curl -fsSk -o /dev/null https://127.0.0.1:8080/ \

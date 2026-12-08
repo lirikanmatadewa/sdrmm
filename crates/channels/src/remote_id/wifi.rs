@@ -1,14 +1,18 @@
 mod dji;
 mod french;
 
-use sdrmm_modem::wifi::{self as phy, WifiPhy};
-use sdrmm_wire::{DecoderEvent, RemoteIdFrame, RemoteIdPhy, RemoteIdTransport};
+use crate::remote_id::RemoteIdFrame;
+use crate::remote_id::RemoteIdPhy;
+use crate::remote_id::RemoteIdTransport;
+use sdrmm_decoder::SymbolTap;
+use sdrmm_modem::wifi::{self as phy, Grids, WifiPhy};
+use sdrmm_wire::DecoderEvent;
 
 use super::{
     odid::APP_CODE,
     tracker::{Heard, Tracker},
 };
-use crate::wifi::mac::{
+use sdrmm_modem::wifi::mac::{
     ACTION, BEACON, SSID, TYPE_MASK, VENDOR, WFA_OUI, address_text, element, management, text,
 };
 
@@ -65,7 +69,10 @@ pub(crate) fn frame(mpdu: &Mpdu<'_>, tracker: &mut Tracker) -> Option<RemoteIdFr
             if let Some(drone_id) =
                 element(elements, |id, data| id == VENDOR && dji::is_drone_id(data))
             {
-                let messages = dji::messages(drone_id)?;
+                let Some(messages) = dji::messages(drone_id) else {
+                    tracker.refuse();
+                    return None;
+                };
                 return Some(tracker.direct(
                     heard(RemoteIdTransport::WifiBeaconDji, None, ssid, &[]),
                     messages,
@@ -74,7 +81,10 @@ pub(crate) fn frame(mpdu: &Mpdu<'_>, tracker: &mut Tracker) -> Option<RemoteIdFr
             let french = element(elements, |id, data| {
                 id == VENDOR && data.starts_with(&french::OUI) && data.get(3) == Some(&french::TYPE)
             })?;
-            let messages = french::messages(french.get(4..)?)?;
+            let Some(messages) = french.get(4..).and_then(french::messages) else {
+                tracker.refuse();
+                return None;
+            };
             Some(tracker.direct(
                 heard(RemoteIdTransport::WifiBeaconFrench, None, ssid, &[]),
                 messages,
@@ -149,8 +159,10 @@ fn wire_phy(phy: WifiPhy) -> RemoteIdPhy {
 
 pub(crate) struct Events<'a> {
     pub tracker: &'a mut Tracker,
-    pub events: &'a mut Vec<DecoderEvent>,
+    pub out: &'a mut Vec<DecoderEvent>,
     pub channel: Option<u8>,
+    pub tap: &'a mut SymbolTap,
+    pub grids: &'a Grids,
 }
 
 impl phy::Sink for Events<'_> {
@@ -166,7 +178,18 @@ impl phy::Sink for Events<'_> {
             level_dbfs: frame.level_dbfs,
         };
         if let Some(event) = self::frame(&mpdu, self.tracker) {
-            self.events.push(DecoderEvent::RemoteId(event));
+            self.out.push(DecoderEvent::of(&event));
+        }
+    }
+
+    fn points(&mut self, points: phy::Points<'_>) {
+        let table = self.grids.table(points.grid);
+        if points.multicarrier {
+            self.tap
+                .carriers(points.symbols, table, points.rate_hz, points.offset_hz);
+        } else {
+            self.tap
+                .linear(points.symbols, table, points.rate_hz, points.offset_hz);
         }
     }
 }

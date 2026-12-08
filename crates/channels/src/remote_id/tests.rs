@@ -1,19 +1,23 @@
+use crate::remote_id::HeightReference;
+use crate::remote_id::RemoteIdFrame;
+use crate::remote_id::RemoteIdLink;
+use crate::remote_id::RemoteIdLocation;
+use crate::remote_id::RemoteIdMessage;
+use crate::remote_id::RemoteIdParams;
+use crate::remote_id::RemoteIdPhy;
+use crate::remote_id::RemoteIdTransport;
+use crate::remote_id::UaStatus;
+use crate::remote_id::UaType;
+use crate::remote_id::UasIdType;
 use num_complex::Complex;
-use sdrmm_wire::{
-    ChannelParams, ChannelSettings, DecoderEvent, HeightReference, RemoteIdFrame, RemoteIdLink,
-    RemoteIdLocation, RemoteIdMessage, RemoteIdParams, RemoteIdPhy, RemoteIdTransport, UaStatus,
-    UaType, UasIdType,
-};
+use sdrmm_decoder::NativeChannel;
+use sdrmm_wire::{ChannelParams, ChannelSettings};
 
 use super::{RemoteIdChannel, input_rate};
-use crate::{
-    ChannelCtx, ChannelError, ChannelOutputs, ChannelRx, channel_filter,
-    synth::{
-        self,
-        remote_id::{self as tx, BlePhy, WifiPhy},
-    },
-    testutil::{complex_noise, settings},
-};
+use crate::synth::remote_id::{self as tx, BlePhy, WifiPhy};
+use sdrmm_decoder::{Channel, ChannelCtx, ChannelError, ChannelOutputs, channel_filter};
+use sdrmm_decoder_test_support::{complex_noise, settings};
+use sdrmm_modem::wifi::Grid;
 
 const ADDRESS: [u8; 6] = [0xC2, 0x11, 0x22, 0x33, 0x44, 0x55];
 const WIFI_ADDRESS: [u8; 6] = [0x60, 0x60, 0x1F, 0x12, 0x34, 0x56];
@@ -32,15 +36,14 @@ pub(crate) fn decode(
 
 fn run(link: RemoteIdLink, frequency_hz: f64, iq: &[Complex<f32>]) -> (Vec<RemoteIdFrame>, u32) {
     let params = RemoteIdParams { link };
-    let channel_params = ChannelParams::RemoteId(params);
-    let ctx = ChannelCtx {
-        input_rate: input_rate(&params),
-    };
+    let channel_params = ChannelParams::new("remote_id", &params).expect("remote_id settings");
+    let ctx = ChannelCtx::at(input_rate(params));
     let tuned = ChannelSettings {
         frequency_hz,
         ..settings(channel_params.clone())
     };
-    let mut channel = RemoteIdChannel::new(ctx, tuned).expect("builds");
+    let mut channel =
+        sdrmm_decoder_test_support::Tallied::new(RemoteIdChannel::new(ctx, tuned).expect("builds"));
     let mut filter = channel_filter(&channel_params).expect("filter");
     let mut filtered = Vec::new();
     let mut out = ChannelOutputs::default();
@@ -49,12 +52,13 @@ fn run(link: RemoteIdLink, frequency_hz: f64, iq: &[Complex<f32>]) -> (Vec<Remot
         filter.process(block, &mut filtered);
         out.reset();
         channel.process(&filtered, &mut out);
-        found.extend(out.events.drain(..).filter_map(|event| match event {
-            DecoderEvent::RemoteId(frame) => Some(frame),
-            _ => None,
-        }));
+        found.extend(
+            out.events
+                .drain(..)
+                .filter_map(|event| event.read::<RemoteIdFrame>()),
+        );
     }
-    (found, channel.rejected())
+    (found, channel.losses().rejected())
 }
 
 fn location() -> RemoteIdLocation {
@@ -108,12 +112,12 @@ fn on_air(
     noise: f32,
 ) -> Vec<Complex<f32>> {
     let gap = (300e-6 * rate) as usize;
-    let mut iq = synth::silence(gap);
-    synth::scale(&mut signal, 0.3);
+    let mut iq = sdrmm_modem::synth::silence(gap);
+    sdrmm_modem::synth::scale(&mut signal, 0.3);
     iq.append(&mut signal);
-    iq.extend(synth::silence(gap));
-    synth::shift(&mut iq, offset_hz, rate);
-    synth::add_noise(&mut iq, 7, noise);
+    iq.extend(sdrmm_modem::synth::silence(gap));
+    sdrmm_modem::synth::shift(&mut iq, offset_hz, rate);
+    sdrmm_modem::synth::add_noise(&mut iq, 7, noise);
     iq
 }
 
@@ -127,7 +131,7 @@ fn a_legacy_bluetooth_location_carries_the_remembered_id() {
     {
         let pdu = tx::legacy_pdu(ADDRESS, counter as u8, message);
         iq.extend(on_air(
-            tx::bluetooth(&pdu, 0, BlePhy::Le1m, rate),
+            sdrmm_modem::ble::transmit::rf_packet(&pdu, 0, BlePhy::Le1m, rate),
             rate,
             40e3,
             0.05,
@@ -148,16 +152,54 @@ fn a_legacy_bluetooth_location_carries_the_remembered_id() {
 
 fn try_channel(link: RemoteIdLink, frequency_hz: f64) -> Result<RemoteIdChannel, ChannelError> {
     let params = RemoteIdParams { link };
-    let ctx = ChannelCtx {
-        input_rate: input_rate(&params),
-    };
+    let ctx = ChannelCtx::at(input_rate(params));
     RemoteIdChannel::new(
         ctx,
         ChannelSettings {
             frequency_hz,
-            ..settings(ChannelParams::RemoteId(params))
+            ..settings(ChannelParams::of(&params).expect("settings"))
         },
     )
+}
+
+#[test]
+fn the_scope_reads_a_bluetooth_pack_as_two_tight_levels() {
+    let rate = RemoteIdLink::Bluetooth.input_rate_hz();
+    let pdu = tx::legacy_pdu(ADDRESS, 0, &basic_id());
+    let iq = on_air(
+        sdrmm_modem::ble::transmit::rf_packet(&pdu, 0, BlePhy::Le1m, rate),
+        rate,
+        40e3,
+        0.01,
+    );
+    let params = RemoteIdParams {
+        link: RemoteIdLink::Bluetooth,
+    };
+    let channel_params = ChannelParams::new("remote_id", &params).expect("remote_id settings");
+    let tuned = ChannelSettings {
+        frequency_hz: CHANNEL_37_HZ,
+        ..settings(channel_params.clone())
+    };
+    let mut channel = RemoteIdChannel::new(ChannelCtx::at(rate), tuned).expect("builds");
+    let mut filtered = Vec::new();
+    channel_filter(&channel_params)
+        .expect("filter")
+        .process(&iq, &mut filtered);
+    let mut out = ChannelOutputs::default();
+    out.symbols.set_wanted(true);
+    channel.process(&filtered, &mut out);
+    let tap = &out.symbols;
+    assert_eq!(out.events.len(), 1);
+    assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Level));
+    assert_eq!(tap.reference.len(), 2);
+    assert_eq!(tap.symbols.len(), (pdu.len() + 3) * 8);
+    assert_eq!(tap.symbol_rate, sdrmm_modem::ble::SYMBOL_RATE_HZ);
+    assert!(tap.evm < 0.15, "EVM {}", tap.evm);
+    assert!(
+        (tap.freq_error_hz - 40e3).abs() < 5e3,
+        "{} Hz",
+        tap.freq_error_hz
+    );
 }
 
 #[test]
@@ -179,7 +221,12 @@ fn long_range_packs_decode_on_a_data_channel_at_both_coding_rates() {
         (BlePhy::CodedS2, RemoteIdPhy::LeCodedS2),
     ] {
         let pdu = tx::aux_adv_pdu(ADDRESS, 9, &pack());
-        let iq = on_air(tx::bluetooth(&pdu, 9, phy, rate), rate, -60e3, 0.1);
+        let iq = on_air(
+            sdrmm_modem::ble::transmit::rf_packet(&pdu, 9, phy, rate),
+            rate,
+            -60e3,
+            0.1,
+        );
         let frames = decode(RemoteIdLink::Bluetooth, DATA_8_HZ, &iq);
         assert_eq!(frames.len(), 1, "{phy:?} {frames:?}");
         assert_eq!(frames[0].transport, RemoteIdTransport::BluetoothExtended);
@@ -190,11 +237,59 @@ fn long_range_packs_decode_on_a_data_channel_at_both_coding_rates() {
 }
 
 #[test]
+fn the_scope_reads_a_long_range_pack_as_its_coded_bits() {
+    let rate = RemoteIdLink::Bluetooth.input_rate_hz();
+    let pdu = tx::aux_adv_pdu(ADDRESS, 9, &pack());
+    let iq = on_air(
+        sdrmm_modem::ble::transmit::rf_packet(&pdu, 9, BlePhy::CodedS8, rate),
+        rate,
+        -60e3,
+        0.01,
+    );
+    let (frames, tap) = scope(RemoteIdLink::Bluetooth, DATA_8_HZ, &iq);
+    assert_eq!(frames, 1);
+    assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Level));
+    assert_eq!(tap.reference.len(), 2);
+    assert_eq!(tap.symbols.len(), 2 * ((pdu.len() + 3) * 8 + 3));
+    assert_eq!(tap.symbol_rate, BlePhy::CodedS8.soft_rate_hz());
+    assert!(tap.evm < 0.15, "EVM {}", tap.evm);
+    assert!(
+        (tap.freq_error_hz + 60e3).abs() < 5e3,
+        "{} Hz",
+        tap.freq_error_hz
+    );
+}
+
+/// The frames heard and the scope's last fill, as a watched channel sees them.
+fn scope(
+    link: RemoteIdLink,
+    frequency_hz: f64,
+    iq: &[Complex<f32>],
+) -> (usize, sdrmm_decoder::SymbolTap) {
+    let params = RemoteIdParams { link };
+    let channel_params = ChannelParams::new("remote_id", &params).expect("remote_id settings");
+    let tuned = ChannelSettings {
+        frequency_hz,
+        ..settings(channel_params.clone())
+    };
+    let ctx = ChannelCtx::at(input_rate(params));
+    let mut channel = RemoteIdChannel::new(ctx, tuned).expect("builds");
+    let mut filtered = Vec::new();
+    channel_filter(&channel_params)
+        .expect("filter")
+        .process(iq, &mut filtered);
+    let mut out = ChannelOutputs::default();
+    out.symbols.set_wanted(true);
+    channel.process(&filtered, &mut out);
+    (out.events.len(), out.symbols)
+}
+
+#[test]
 fn a_primary_channel_pointer_carries_no_pack() {
     let rate = RemoteIdLink::Bluetooth.input_rate_hz();
     let pdu = tx::ext_adv_pdu(8, BlePhy::CodedS8);
     let iq = on_air(
-        tx::bluetooth(&pdu, 12, BlePhy::CodedS8, rate),
+        sdrmm_modem::ble::transmit::rf_packet(&pdu, 12, BlePhy::CodedS8, rate),
         rate,
         0.0,
         0.05,
@@ -205,19 +300,19 @@ fn a_primary_channel_pointer_carries_no_pack() {
 #[test]
 fn a_twenty_megahertz_window_hears_every_bluetooth_channel_in_it() {
     let rate = RemoteIdLink::BluetoothBand.input_rate_hz();
-    let mut first = tx::bluetooth(
+    let mut first = sdrmm_modem::ble::transmit::rf_packet(
         &tx::legacy_pdu(ADDRESS, 1, &basic_id()),
         12,
         BlePhy::Le1m,
         rate,
     );
-    let mut second = tx::bluetooth(
+    let mut second = sdrmm_modem::ble::transmit::rf_packet(
         &tx::aux_adv_pdu([0xD0, 1, 2, 3, 4, 5], 2, &pack()),
         9,
         BlePhy::CodedS8,
         rate,
     );
-    synth::shift(&mut second, DATA_8_HZ - CHANNEL_38_HZ, rate);
+    sdrmm_modem::synth::shift(&mut second, DATA_8_HZ - CHANNEL_38_HZ, rate);
     first.resize(second.len(), Complex::new(0.0, 0.0));
     let mixed: Vec<Complex<f32>> = first.iter().zip(&second).map(|(a, b)| a + b).collect();
     let frames = decode(
@@ -236,7 +331,12 @@ fn other_bluetooth_adverts_are_ignored() {
     let mut pdu = vec![0x42, 20];
     pdu.extend(ADDRESS);
     pdu.extend([13, 0xFF, 0x4C, 0x00, 0x02, 0x15, 1, 2, 3, 4, 5, 6, 7, 8]);
-    let iq = on_air(tx::bluetooth(&pdu, 39, BlePhy::Le1m, rate), rate, 0.0, 0.05);
+    let iq = on_air(
+        sdrmm_modem::ble::transmit::rf_packet(&pdu, 39, BlePhy::Le1m, rate),
+        rate,
+        0.0,
+        0.05,
+    );
     assert!(decode(RemoteIdLink::Bluetooth, 2_480e6, &iq).is_empty());
 }
 
@@ -282,6 +382,37 @@ fn wifi_beacons_decode_at_every_rate() {
         assert_eq!(frame.counter, Some(17));
         assert_eq!(frame.messages, pack(), "{phy:?}");
         assert_eq!(frame.phy, wire);
+    }
+}
+
+#[test]
+fn the_scope_reads_wifi_beacons_on_their_own_grid() {
+    use sdrmm_wire::SymbolPlane::{Carriers, Complex};
+    let beacon = tx::build::beacon(
+        WIFI_ADDRESS,
+        "RID-1581F5FJD",
+        17,
+        &tx::encode::pack(&pack()),
+    );
+    for (phy, grid, rate_hz, plane) in [
+        (WifiPhy::Dsss1m, Grid::Bpsk, 1e6, Complex),
+        (WifiPhy::Ofdm { mbps: 6 }, Grid::Bpsk, 12e6, Carriers),
+        (WifiPhy::Ofdm { mbps: 12 }, Grid::Qpsk, 12e6, Carriers),
+    ] {
+        let iq = wifi(phy, false, &beacon);
+        let (frames, tap) = scope(RemoteIdLink::Wifi, WIFI_6_HZ, &iq);
+        assert_eq!(frames, 1, "{phy:?}");
+        let table = grid.table().expect("table");
+        assert_eq!(tap.plane, Some(plane), "{phy:?}");
+        assert_eq!(tap.reference.len(), table.len() * 2, "{phy:?}");
+        assert_eq!(tap.symbol_rate, rate_hz, "{phy:?}");
+        assert!(!tap.symbols.is_empty(), "{phy:?}");
+        assert!(tap.evm < 0.2, "{phy:?} EVM {}", tap.evm);
+        assert!(
+            (tap.freq_error_hz - 35e3).abs() < 5e3,
+            "{phy:?} at {} Hz",
+            tap.freq_error_hz
+        );
     }
 }
 

@@ -10,8 +10,8 @@ use sdrmm_device::{
     net::{Adopted, Endpoint},
 };
 use sdrmm_wire::{
-    AgcGain, Capabilities, DeviceInfo, DeviceSettings, Duplex, GainKind, Readout, ReadoutValue,
-    StreamSettings,
+    AgcGain, Capabilities, DeviceBackend, DeviceInfo, DeviceSettings, Duplex, GainKind, Readout,
+    ReadoutValue, StreamSettings,
 };
 
 use crate::{
@@ -45,7 +45,7 @@ mod source;
 mod tone;
 mod tx;
 
-const DRIVER_ID: &str = "ad936x";
+const DRIVER_ID: DeviceBackend = DeviceBackend::AD936X;
 
 const SINK_BLOCK_SAMPLES: usize = 32_768;
 
@@ -68,7 +68,11 @@ impl Default for Ad936xDriver {
 impl Ad936xDriver {
     #[must_use]
     pub fn new() -> Self {
-        Self::searching(discovery::WELL_KNOWN.iter().map(|host| host.to_string()))
+        Self::searching(
+            discovery::WELL_KNOWN
+                .iter()
+                .map(std::string::ToString::to_string),
+        )
     }
 
     #[must_use]
@@ -122,7 +126,7 @@ impl Ad936xDriver {
 fn net_info(endpoint: &Endpoint, identity: Identity) -> DeviceInfo {
     let name = identity.name.as_deref().unwrap_or("AD936x");
     DeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key: endpoint.to_string(),
         label: format!("{name} {endpoint}"),
         serial: identity.serial,
@@ -132,7 +136,7 @@ fn net_info(endpoint: &Endpoint, identity: Identity) -> DeviceInfo {
 
 fn usb_info(radio: &discovery::UsbRadio) -> DeviceInfo {
     DeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key: radio.key.clone(),
         label: radio.label.clone(),
         serial: radio.serial.clone(),
@@ -141,8 +145,23 @@ fn usb_info(radio: &discovery::UsbRadio) -> DeviceInfo {
 }
 
 impl DeviceDriver for Ad936xDriver {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         DRIVER_ID
+    }
+
+    fn spec(&self) -> sdrmm_wire::BackendSpec {
+        sdrmm_wire::BackendSpec::new(
+            DRIVER_ID,
+            "AntSDR / Pluto",
+            sdrmm_wire::BackendReach::Network,
+        )
+        .soapy_module("plutosdr")
+        .address_hint("192.168.1.10:30431")
+        .usb([sdrmm_wire::UsbIdentity::new(
+            0x0456,
+            Some(0xb673),
+            "AD936x board",
+        )])
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -193,6 +212,14 @@ impl DeviceDriver for Ad936xDriver {
             .cloned()
             .unwrap_or_default();
         Some(net_info(&endpoint, identity))
+    }
+
+    fn adopted(&self) -> Vec<String> {
+        self.adopted.keys()
+    }
+
+    fn forget(&self, key: &str) -> bool {
+        self.adopted.forget(key)
     }
 }
 
@@ -285,7 +312,7 @@ pub struct Ad936xDevice {
 
 impl Ad936xDevice {
     fn open(source: Source) -> Result<Self, DeviceError> {
-        let client = Client::new(source.open()?);
+        let client = Client::open(&source)?;
         match client.version() {
             Ok(version) => tracing::debug!(%version, "iiod answered"),
             Err(e) => tracing::debug!("iiod version: {e}"),
@@ -409,7 +436,7 @@ impl Ad936xDevice {
             return;
         };
         if self.front.rx_port_locked {
-            self.follow_port(port.clone());
+            self.follow_port(&port);
         }
         let range = self
             .client
@@ -432,10 +459,10 @@ impl Ad936xDevice {
         }
     }
 
-    fn follow_port(&mut self, port: String) {
+    fn follow_port(&mut self, port: &str) {
         let Some(picked) = self
             .client
-            .read_channel_attr(&self.layout.phy, Way::In, &port, RF_PORT_SELECT)
+            .read_channel_attr(&self.layout.phy, Way::In, port, RF_PORT_SELECT)
             .inspect_err(|e| tracing::debug!("{port} input: {e}"))
             .ok()
             .map(|picked| picked.trim().to_string())
@@ -582,7 +609,7 @@ impl SdrDevice for Ad936xDevice {
             fan_out(sinks, SINK_BLOCK_SAMPLES),
             CaptureConfig {
                 block_samples: SINK_BLOCK_SAMPLES * lanes,
-                ..CaptureConfig::new("sdrmm-ad936x-rx", DRIVER_ID)
+                ..CaptureConfig::new("sdrmm-ad936x-rx", DRIVER_ID.as_str())
                     .with_sample_rate(self.settings.sample_rate.map(|rate| rate * lanes as f64))
             },
         );

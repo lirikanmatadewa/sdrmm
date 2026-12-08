@@ -5,6 +5,7 @@ import {
   type DialDigit,
   dialDigits,
   dialPlaces,
+  digitDirection,
   parseFrequency,
   type Range,
   setDialDigit,
@@ -43,6 +44,11 @@ export function FrequencyDial({
   const [draft, setDraft] = useState<string | null>(null);
   const [entryHeight, setEntryHeight] = useState(0);
   const dialRef = useRef<HTMLDivElement>(null);
+  const requested = useRef(hz);
+
+  useEffect(() => {
+    requested.current = hz;
+  }, [hz]);
 
   const index = Math.min(active, places.length - 1);
   const place = places[index] ?? 6;
@@ -61,11 +67,13 @@ export function FrequencyDial({
       event.preventDefault();
       event.stopPropagation();
       setActive(places.indexOf(wheelPlace));
-      onTune(stepDial(hz, wheelPlace, event.deltaY < 0 ? 1 : -1, range));
+      const next = stepDial(requested.current, wheelPlace, event.deltaY < 0 ? 1 : -1, range);
+      requested.current = next;
+      onTune(next);
     };
     dial.addEventListener("wheel", onWheel, { passive: false });
     return () => dial.removeEventListener("wheel", onWheel);
-  }, [hz, places, range, onTune, draft, disabled, wheelTunes]);
+  }, [places, range, onTune, draft, disabled, wheelTunes]);
 
   if (draft !== null) {
     return (
@@ -122,7 +130,7 @@ export function FrequencyDial({
       aria-valuemin={range.min}
       aria-valuemax={range.max}
       aria-valuetext={`${(hz / 1e6).toFixed(6)} megahertz`}
-      className="flex items-baseline rounded-control border border-line bg-well px-1.5 py-0.5 font-mono leading-none shadow-[inset_0_1px_3px_oklch(0_0_0/0.35)] select-none [text-shadow:0_0_14px_var(--color-vfo-glow)]"
+      className="flex items-baseline rounded-control border border-line bg-well px-1.5 py-0.5 font-mono leading-none inset-shadow-well select-none text-shadow-glow text-shadow-vfo-glow"
       onKeyDown={disabled ? undefined : onKeyDown}
     >
       {digits.map((digit, i) => (
@@ -163,7 +171,7 @@ function Digit({
         disabled={disabled}
         data-place={digit.place}
         aria-label={`${10 ** digit.place} hertz digit`}
-        className={`relative min-h-7 overflow-hidden rounded-inset px-[2px] tabular-nums transition-colors duration-100 pointer-coarse:min-h-10 ${DIGIT_SIZE} ${
+        className={`relative min-h-7 overflow-hidden rounded-inset px-0.5 tabular-nums transition-colors duration-100 touch:min-h-10 ${DIGIT_SIZE} ${
           armed === null ? "" : armed > 0 ? "cursor-n-resize" : "cursor-s-resize"
         } ${
           armed !== null || active
@@ -171,10 +179,14 @@ function Digit({
             : digit.leading
               ? "text-ink-faint/60"
               : "text-vfo"
-        } ${active ? "bg-accent/10 shadow-[inset_0_-2px_0_var(--color-accent)]" : ""}`}
+        } ${active ? "bg-accent/10 inset-shadow-rule-under inset-shadow-accent" : ""}`}
         onPointerDown={(event) => {
+          const direction = digitDirection(event, event.currentTarget.getBoundingClientRect());
+          if (direction === null) {
+            return;
+          }
           onSelect();
-          onStep(halfAt(event.currentTarget, event.clientY));
+          onStep(direction);
         }}
         onPointerMove={(event) => {
           const half = halfAt(event.currentTarget, event.clientY);

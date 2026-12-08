@@ -7,10 +7,8 @@ use std::{
     },
 };
 
-use sdrmm_channels::{
-    neural::Net,
-    neural_denoise::{DenoiseNets, NeuralDenoiseError},
-};
+use sdrmm_decoder::DenoiseNets;
+use sdrmm_dsp::{audio::noise::NeuralDenoiseError, math::neural::Net};
 use sdrmm_wire::DenoiseModel;
 
 use crate::EngineError;
@@ -100,8 +98,7 @@ impl DenoiseNets for DenoiseModels {
             return Ok(Arc::clone(net));
         }
         let net = self.load(model)?;
-        self.cache().insert(model, Arc::clone(&net));
-        Ok(net)
+        Ok(Arc::clone(self.cache().entry(model).or_insert(net)))
     }
 }
 

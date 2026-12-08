@@ -6,7 +6,7 @@ use sdrmm_device::{
     Capture, CaptureConfig, CaptureRadio, DeviceDriver, DeviceError, Direction, DuplexState,
     RxSink, SdrDevice, lock, single_rx_sink,
 };
-use sdrmm_wire::{Capabilities, DeviceInfo, DeviceSettings};
+use sdrmm_wire::{Capabilities, DeviceBackend, DeviceInfo, DeviceSettings};
 
 use crate::{
     caps::Writes, convert::FunCubeConverter, error::Error, protocol::SAMPLE_RATE_HZ, radio::FunCube,
@@ -36,9 +36,10 @@ use macos as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
-const DRIVER_ID: &str = "funcube";
+const DRIVER_ID: DeviceBackend = DeviceBackend::FUNCUBE;
 const LABEL: &str = "FUNcube Dongle Pro+";
 
+#[expect(clippy::needless_pass_by_value, reason = "used as a map_err fn")]
 fn map_err(err: Error) -> DeviceError {
     let text = err.to_string();
     if err.is_disconnected() {
@@ -61,7 +62,7 @@ fn map_err(err: Error) -> DeviceError {
 
 fn device_info(key: String) -> DeviceInfo {
     DeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key,
         label: LABEL.to_string(),
         serial: None,
@@ -86,8 +87,18 @@ impl FunCubeDriver {
 }
 
 impl DeviceDriver for FunCubeDriver {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         DRIVER_ID
+    }
+
+    fn spec(&self) -> sdrmm_wire::BackendSpec {
+        sdrmm_wire::BackendSpec::new(DRIVER_ID, "FUNcube Dongle", sdrmm_wire::BackendReach::Local)
+            .soapy_module("fcdpp")
+            .usb([sdrmm_wire::UsbIdentity::new(
+                0x04d8,
+                Some(0xfb31),
+                "FUNcube Dongle Pro+",
+            )])
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -212,7 +223,7 @@ impl SdrDevice for FunCubeDevice {
             self.radio.clone(),
             FunCubeConverter::new(platform::FORMAT, platform::BLOCK_SAMPLES),
             sink,
-            CaptureConfig::new("sdrmm-funcube-rx", DRIVER_ID)
+            CaptureConfig::new("sdrmm-funcube-rx", DRIVER_ID.as_str())
                 .with_sample_rate(Some(f64::from(SAMPLE_RATE_HZ))),
         );
         if started.is_err() {
@@ -234,7 +245,7 @@ mod tests {
     #[test]
     fn a_dongle_is_named_by_the_port_it_is_plugged_into() {
         let info = device_info("1-4".to_string());
-        assert_eq!(info.driver, "funcube");
+        assert_eq!(info.driver, DeviceBackend::FUNCUBE);
         assert_eq!(info.key, "1-4");
         assert_eq!(info.label, "FUNcube Dongle Pro+");
         assert_eq!(info.serial, None);

@@ -1,4 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
+import { WORKSPACE_SNAPSHOT_VERSION } from "../src/lib/limits";
 import type { DeviceRef, WorkspaceSnapshot } from "../src/lib/types";
 import {
   deleteWire,
@@ -15,7 +16,9 @@ import {
 const KRAKEN: DeviceRef = { backend: "virtual", key: "kraken5" };
 const LANES = 5;
 const TRACK_MS = 60_000;
-const QUIET_MS = 10_000;
+const QUIET_POLL_MS = 500;
+const QUIET_SAMPLES = 10;
+const STEADY_MS = 20_000;
 
 test.describe.configure({ timeout: 180_000 });
 test.afterEach(({ request }) => unstage(request));
@@ -30,7 +33,7 @@ function fixed(id: string, lat: number, lon: number, x: number, y: number) {
 
 function radarBench(): WorkspaceSnapshot {
   return {
-    version: 4,
+    version: WORKSPACE_SNAPSHOT_VERSION,
     graph: {
       nodes: [
         node(
@@ -41,7 +44,11 @@ function radarBench(): WorkspaceSnapshot {
         node("arr", { kind: "array", data: {} }, { x: 440, y: 0, w: 460, h: 620 }),
         fixed("rx", 52.0, 13.0, -400, 0),
         fixed("tx", 52.1, 13.2, 440, 720),
-        node("radar", { kind: "passive_radar", data: {} }, { x: 960, y: 0, w: 640, h: 760 }),
+        node(
+          "radar",
+          { kind: "processor", data: { processor_type: "passive_radar", settings: {} } },
+          { x: 960, y: 0, w: 640, h: 760 },
+        ),
         node("map", { kind: "map" }, { x: 1660, y: 0, w: 720, h: 560 }),
       ],
       edges: [
@@ -67,6 +74,18 @@ function countSubscribes(page: Page): () => number {
   return () => subscribes;
 }
 
+function steadyCount(count: () => number): () => number | null {
+  const seen: number[] = [];
+  return () => {
+    seen.push(count());
+    const recent = seen.slice(-QUIET_SAMPLES);
+    if (recent.length < QUIET_SAMPLES || new Set(recent).size > 1) {
+      return null;
+    }
+    return recent[0] ?? null;
+  };
+}
+
 test("draws range and Doppler with axes, tracks and echoes on the map", async ({ page }) => {
   const subscribes = countSubscribes(page);
   await stage(page, "Radar bench", radarBench());
@@ -80,11 +99,12 @@ test("draws range and Doppler with axes, tracks and echoes on the map", async ({
   await expect
     .poll(() => radar.locator("table tbody tr").count(), { timeout: TRACK_MS })
     .toBeGreaterThan(0);
-  await page.waitForTimeout(QUIET_MS);
-  expect(subscribes()).toBe(1);
+  await expect
+    .poll(steadyCount(subscribes), { timeout: STEADY_MS, intervals: [QUIET_POLL_MS] })
+    .toBe(1);
   await expect(map.getByText(/ · Sites$/)).toBeVisible();
 
   await deleteWire(page, edgeKey(["tx", "position"], ["radar", "tx"]));
-  await expect(radar.locator("header")).toContainText("no tx");
+  await expect(radar.locator("header")).toContainText("No transmitter");
   await expect(map.getByText(/ · Sites$/)).toHaveCount(0);
 });

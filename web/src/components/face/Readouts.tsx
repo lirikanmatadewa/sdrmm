@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { BLANK } from "../../lib/blank";
 import { InfoTip } from "../InfoTip";
 import { GroupLine } from "../Settings";
 import { WithUnit } from "../Unit";
@@ -45,7 +46,7 @@ export function Readouts({
         .join(" ")}
     >
       {label !== undefined && <GroupLine label={label} />}
-      <dl className={`grid ${COLUMNS[columns]} gap-x-3 gap-y-0.5`}>{children}</dl>
+      <dl className={`grid ${COLUMNS[columns]} gap-x-4 gap-y-0.5`}>{children}</dl>
     </div>
   );
 }
@@ -55,6 +56,7 @@ export function Readout({
   title,
   hint,
   tone,
+  faint = false,
   wide = false,
   children,
 }: {
@@ -62,9 +64,12 @@ export function Readout({
   title?: string;
   hint?: string;
   tone?: ChipTone;
+  /** Shows a value that is no longer current, such as the last call of an idle receiver. */
+  faint?: boolean;
   wide?: boolean;
   children: ReactNode;
 }) {
+  const ink = faint ? "text-ink-faint" : tone === undefined ? "text-ink" : TONE[tone];
   return (
     <div
       className={`flex min-w-0 items-baseline justify-between gap-2 ${wide ? "col-span-full" : ""}`}
@@ -74,11 +79,18 @@ export function Readout({
         {label}
         {hint !== undefined && <InfoTip text={hint} />}
       </dt>
-      <dd
-        className={`min-w-0 truncate text-right font-mono text-xs tabular-nums ${tone === undefined ? "text-ink" : TONE[tone]}`}
-      >
-        <WithUnit>{children}</WithUnit>
+      <dd className={`min-w-0 truncate text-right font-mono text-xs tabular-nums ${ink}`}>
+        {isBlank(children) ? (
+          <span className="text-ink-faint">{BLANK}</span>
+        ) : (
+          <WithUnit>{children}</WithUnit>
+        )}
       </dd>
     </div>
   );
+}
+
+/** An empty value still shows a placeholder, so a readout never reads as a bare label. */
+export function isBlank(value: ReactNode): boolean {
+  return value === null || value === undefined || value === "" || value === false;
 }

@@ -1,8 +1,8 @@
 use sdrmm_device::DeviceRegistry;
 use sdrmm_engine::Engine;
 use sdrmm_wire::{
-    ChannelNode, ChannelParams, ChannelSettings, DeviceRef, NodeBody, PatchEdge, PatchNode,
-    PortRef, Position, UpdateWorkspaceRequest, WorkspaceSnapshot,
+    ChannelNode, ChannelParams, ChannelSettings, DeviceBackend, DeviceRef, NodeBody, PatchEdge,
+    PatchNode, PortRef, Position, UpdateWorkspaceRequest, WorkspaceSnapshot,
 };
 
 use super::*;
@@ -29,6 +29,7 @@ fn channel_node(id: &str, channel_type: &str) -> PatchNode {
         body: NodeBody::Channel(ChannelNode {
             channel_type: channel_type.to_owned(),
             tuning_locked: false,
+            audio: Default::default(),
         }),
         position: Position { x: 0.0, y: 0.0 },
         size: None,
@@ -59,6 +60,7 @@ fn live_channel_workspace(
                 params: ChannelParams::default_for(&channel.channel_type)
                     .expect("a known channel type"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
             Some(&node.id),
         )
@@ -106,7 +108,7 @@ fn live_channel_workspace(
         panic!("the starter's radio is a device node");
     };
     device.device = Some(DeviceRef {
-        backend: "virtual".to_owned(),
+        backend: DeviceBackend::VIRTUAL,
         serial: None,
         key: Some("band".to_owned()),
     });
@@ -268,7 +270,7 @@ fn a_trunk_binds_each_follower_its_wire_asks_calls_of() {
     };
     let graph = sdrmm_wire::PatchGraph {
         nodes: vec![
-            at("trunk", NodeBody::DmrTrunk(Default::default())),
+            at("trunk", NodeBody::Trunk(Default::default())),
             at("log", NodeBody::DecoderLog(Default::default())),
         ],
         edges: vec![PatchEdge {

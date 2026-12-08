@@ -1,5 +1,12 @@
+use crate::wmbus::WmbusFormat;
+use crate::wmbus::WmbusKey;
+use crate::wmbus::WmbusMessage;
+use crate::wmbus::WmbusMode;
+use crate::wmbus::WmbusQuantity;
+use crate::wmbus::WmbusSecurity;
 use num_complex::Complex;
-use sdrmm_wire::{WmbusFormat, WmbusKey, WmbusMessage, WmbusMode, WmbusQuantity, WmbusSecurity};
+use sdrmm_decoder_test_support::Tallied;
+use sdrmm_wire::ChannelParams;
 
 use super::*;
 use crate::synth::{self, wmbus::WATER_METER};
@@ -31,36 +38,33 @@ fn cf32(bytes: &[u8]) -> Vec<Complex<f32>> {
             )
         })
         .collect();
-    iq.extend(synth::silence(TAIL));
+    iq.extend(sdrmm_modem::synth::silence(TAIL));
     iq
 }
 
-fn receiver(params: WmbusParams) -> WmbusChannel {
+fn receiver() -> Tallied<WmbusChannel> {
     let settings = ChannelSettings {
-        params: ChannelParams::Wmbus(params),
-        ..ChannelSettings::default_for("wmbus").unwrap()
+        params: ChannelParams::new("wmbus", &WmbusParams::default()).expect("wmbus settings"),
+        ..sdrmm_decoder::default_settings("wmbus").unwrap()
     };
-    WmbusChannel::new(ChannelCtx { input_rate: RATE }, settings).unwrap()
+    Tallied::new(WmbusChannel::new(ChannelCtx::at(RATE), settings).unwrap())
 }
 
-fn feed(rx: &mut WmbusChannel, iq: &[Complex<f32>]) -> Vec<WmbusMessage> {
+fn feed(rx: &mut impl Channel, iq: &[Complex<f32>]) -> Vec<WmbusMessage> {
     let mut out = ChannelOutputs::default();
     for block in iq.chunks(2_048) {
         rx.process(block, &mut out);
     }
     out.events
         .into_iter()
-        .filter_map(|event| match event {
-            DecoderEvent::Wmbus(message) => Some(message),
-            _ => None,
-        })
+        .filter_map(|event| event.read::<WmbusMessage>())
         .collect()
 }
 
 fn decode(iq: &[Complex<f32>]) -> Vec<WmbusMessage> {
-    let mut rx = receiver(WmbusParams::default());
+    let mut rx = receiver();
     let messages = feed(&mut rx, iq);
-    assert_eq!(rx.rejected(), 0);
+    assert_eq!(rx.losses().rejected(), 0);
     messages
 }
 
@@ -71,7 +75,7 @@ fn only(iq: &[Complex<f32>]) -> WmbusMessage {
 }
 
 fn bytes(text: &str) -> Vec<u8> {
-    crate::crypto::hex(text).unwrap()
+    sdrmm_crypto::hex(text).unwrap()
 }
 
 fn volume(message: &WmbusMessage) -> Option<f64> {
@@ -188,17 +192,34 @@ fn a_techem_allocator_decodes_off_air() {
     assert!(message.snr_db > 6.0, "{}", message.snr_db);
 }
 
-pub(crate) fn fixture() -> crate::fixtures::Fixture {
-    crate::fixtures::Fixture::new(
-        ChannelParams::Wmbus(WmbusParams::default()),
+pub(crate) fn fixture() -> crate::builtin::fixtures::Fixture {
+    crate::builtin::fixtures::Fixture::new(
+        ChannelParams::new("wmbus", &WmbusParams::default()).expect("wmbus settings"),
         synthetic(WmbusMode::T, WmbusFormat::A, &WATER_METER),
     )
 }
 
 fn synthetic(mode: WmbusMode, format: WmbusFormat, payload: &[u8]) -> Vec<Complex<f32>> {
     let mut iq = synth::wmbus::telegram(mode, format, payload, RATE);
-    iq.extend(synth::silence(TAIL));
+    iq.extend(sdrmm_modem::synth::silence(TAIL));
     iq
+}
+
+#[test]
+fn the_scope_reads_each_mode_as_two_tight_levels_at_its_chip_rate() {
+    for (mode, chip_rate) in [(WmbusMode::S, 32_768.0), (WmbusMode::T, 100_000.0)] {
+        let mut rx = receiver();
+        let mut out = ChannelOutputs::default();
+        out.symbols.set_wanted(true);
+        rx.process(&synthetic(mode, WmbusFormat::A, &WATER_METER), &mut out);
+        let tap = &out.symbols;
+        assert_eq!(out.events.len(), 1, "{mode:?}");
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Level));
+        assert_eq!(tap.reference.len(), 2);
+        assert!(tap.symbols.len() > 8 * WATER_METER.len(), "{mode:?}");
+        assert_eq!(tap.symbol_rate, chip_rate);
+        assert!(tap.evm < 0.15, "{mode:?}: EVM {}", tap.evm);
+    }
 }
 
 #[test]
@@ -226,8 +247,8 @@ fn every_mode_and_format_reads_plain_records() {
 fn a_detuned_noisy_telegram_still_decodes() {
     for offset_hz in [-40_000.0, 40_000.0] {
         let mut iq = synthetic(WmbusMode::T, WmbusFormat::A, &WATER_METER);
-        synth::shift(&mut iq, offset_hz, RATE);
-        synth::add_noise(&mut iq, 7, 0.35);
+        sdrmm_modem::synth::shift(&mut iq, offset_hz, RATE);
+        sdrmm_modem::synth::add_noise(&mut iq, 7, 0.35);
         let message = only(&iq);
         assert_eq!(volume(&message), Some(123.529));
     }
@@ -247,8 +268,8 @@ fn three_of_six_soft_decisions_repair_a_faded_chip() {
             std::iter::repeat_n(level, per_chip)
         })
         .collect();
-    let mut iq = synth::fm_modulate(&levels, 50_000.0, RATE);
-    iq.extend(synth::silence(TAIL));
+    let mut iq = sdrmm_modem::synth::fm_modulate(&levels, 50_000.0, RATE);
+    iq.extend(sdrmm_modem::synth::silence(TAIL));
     let message = only(&iq);
     assert_eq!(message.corrected, 1);
     assert_eq!(volume(&message), Some(123.529));
@@ -259,17 +280,17 @@ fn a_frame_failing_its_crc_is_counted_not_shown() {
     let mut chips = synth::wmbus::chips(WmbusMode::C, WmbusFormat::A, &WATER_METER);
     let flip = 32 + 32 + 8 * 20;
     chips[flip] = !chips[flip];
-    let mut iq = synth::fsk(&chips, 100_000.0, 50_000.0, RATE);
-    iq.extend(synth::silence(TAIL));
-    let mut rx = receiver(WmbusParams::default());
+    let mut iq = sdrmm_modem::synth::fsk(&chips, 100_000.0, 50_000.0, RATE);
+    iq.extend(sdrmm_modem::synth::silence(TAIL));
+    let mut rx = receiver();
     assert!(feed(&mut rx, &iq).is_empty());
-    assert_eq!(rx.rejected(), 1);
+    assert_eq!(rx.losses().rejected(), 1);
 }
 
 #[test]
 fn a_key_added_later_opens_the_meter() {
     let iq = synthetic(WmbusMode::C, WmbusFormat::A, &bytes(KAMSTRUP_ELL));
-    let mut rx = receiver(WmbusParams::default());
+    let mut rx = receiver();
     let locked = feed(&mut rx, &iq);
     assert_eq!(locked[0].security, WmbusSecurity::NoKey);
     let keys = WmbusParams {
@@ -278,10 +299,13 @@ fn a_key_added_later_opens_the_meter() {
             key: KAMSTRUP_KEY.to_owned(),
         }],
     };
-    rx.apply(ChannelSettings {
-        params: ChannelParams::Wmbus(keys),
-        ..ChannelSettings::default_for("wmbus").unwrap()
-    })
+    rx.apply(
+        ChannelSettings {
+            params: ChannelParams::new("wmbus", &keys).expect("wmbus settings"),
+            ..sdrmm_decoder::default_settings("wmbus").unwrap()
+        },
+        &mut ChannelOutputs::default(),
+    )
     .unwrap();
     let opened = feed(&mut rx, &iq);
     assert_eq!(opened[0].security, WmbusSecurity::Decrypted);
@@ -295,21 +319,25 @@ fn a_key_added_later_opens_the_meter() {
 #[test]
 fn a_malformed_key_is_refused() {
     let settings = ChannelSettings {
-        params: ChannelParams::Wmbus(WmbusParams {
-            keys: vec![WmbusKey {
-                meter: "76348799".to_owned(),
-                key: "28F6".to_owned(),
-            }],
-        }),
-        ..ChannelSettings::default_for("wmbus").unwrap()
+        params: ChannelParams::new(
+            "wmbus",
+            &WmbusParams {
+                keys: vec![WmbusKey {
+                    meter: "76348799".to_owned(),
+                    key: "28F6".to_owned(),
+                }],
+            },
+        )
+        .expect("wmbus settings"),
+        ..sdrmm_decoder::default_settings("wmbus").unwrap()
     };
-    assert!(WmbusChannel::new(ChannelCtx { input_rate: RATE }, settings).is_err());
+    assert!(WmbusChannel::new(ChannelCtx::at(RATE), settings).is_err());
 }
 
 #[test]
 fn noise_alone_decodes_nothing() {
-    let mut iq = synth::silence(400_000);
-    synth::add_noise(&mut iq, 11, 0.5);
-    let mut rx = receiver(WmbusParams::default());
+    let mut iq = sdrmm_modem::synth::silence(400_000);
+    sdrmm_modem::synth::add_noise(&mut iq, 11, 0.5);
+    let mut rx = receiver();
     assert!(feed(&mut rx, &iq).is_empty());
 }

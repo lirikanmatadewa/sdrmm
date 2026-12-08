@@ -1,16 +1,19 @@
+use crate::gsm::GsmBand;
+use crate::gsm::GsmFrame;
+use crate::gsm::GsmLogicalChannel;
+use crate::gsm::GsmMessage;
+use crate::gsm::GsmParams;
+use crate::gsm::GsmSi;
 use num_complex::Complex;
-use sdrmm_wire::{
-    ChannelParams, DecoderEvent, GsmBand, GsmFrame, GsmLogicalChannel, GsmMessage, GsmParams, GsmSi,
-};
+use sdrmm_decoder::NativeChannel;
+use sdrmm_wire::{ChannelParams, DecoderEvent};
 
 use super::{DESCRIPTOR, GsmChannel, burst::INPUT_RATE_HZ};
-use crate::{
-    ChannelCtx, ChannelRx,
-    synth::gsm::{Downlink, Scheduled, block},
-    testutil::{
-        at_snr, cf32_le, complex_noise, frequency_shift, multipath, realtime_budget, run_events,
-        sample_clock_offset, settings,
-    },
+use crate::synth::gsm::{Downlink, Scheduled, block};
+use sdrmm_decoder::{Channel, ChannelCtx};
+use sdrmm_decoder_test_support::{
+    at_snr, cf32_le, complex_noise, frequency_shift, multipath, realtime_budget, run_events,
+    sample_clock_offset, settings,
 };
 
 const FIXTURE: &[u8] = include_bytes!("../../../../fixtures/gsm_dcs1800_arfcn725_541k.sigmf-data");
@@ -28,24 +31,15 @@ const CIPHERING: &str = "03200d0635112b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b";
 const SI5: &str = "0001030349061d9f6d1810800000000000000000000000";
 
 fn channel(params: GsmParams) -> GsmChannel {
-    let mut settings = settings(ChannelParams::Gsm(params));
+    let mut settings = settings(ChannelParams::of(&params).expect("gsm settings"));
     settings.frequency_hz = ARFCN_725_HZ;
-    GsmChannel::new(
-        ChannelCtx {
-            input_rate: INPUT_RATE_HZ,
-        },
-        settings,
-    )
-    .expect("gsm channel")
+    GsmChannel::new(ChannelCtx::at(INPUT_RATE_HZ), settings).expect("gsm channel")
 }
 
 fn frames(events: &[DecoderEvent]) -> Vec<GsmFrame> {
     events
         .iter()
-        .filter_map(|event| match event {
-            DecoderEvent::Gsm(frame) => Some(frame.clone()),
-            _ => None,
-        })
+        .filter_map(sdrmm_wire::DecoderEvent::read::<GsmFrame>)
         .collect()
 }
 
@@ -77,10 +71,14 @@ fn cell() -> Downlink {
 
 fn decode(params: GsmParams, iq: &[Complex<f32>]) -> (Vec<GsmFrame>, u32) {
     let mut filtered = Vec::with_capacity(iq.len());
-    super::channel_filter().process(iq, &mut filtered);
-    let mut channel = channel(params);
+    sdrmm_decoder_test_support::built_filter(
+        super::channel_filter(),
+        super::DESCRIPTOR.input_rate_hz,
+    )
+    .process(iq, &mut filtered);
+    let mut channel = sdrmm_decoder_test_support::Tallied::new(channel(params));
     let frames = frames(&run_events(&mut channel, &filtered));
-    (frames, channel.rejected())
+    (frames, channel.losses().rejected())
 }
 
 fn system_information(frames: &[GsmFrame]) -> Vec<GsmSi> {
@@ -97,7 +95,9 @@ fn identities(frames: &[GsmFrame]) -> Vec<String> {
     frames
         .iter()
         .filter_map(|frame| match &frame.message {
-            GsmMessage::Paging { identities } => Some(identities.iter().map(|id| id.label())),
+            GsmMessage::Paging { identities } => {
+                Some(identities.iter().map(super::model::GsmIdentity::label))
+            }
             _ => None,
         })
         .flatten()
@@ -147,6 +147,34 @@ fn assert_full_story(frames: &[GsmFrame]) {
 fn descriptor_runs_at_two_samples_per_symbol() {
     assert_eq!(DESCRIPTOR.input_rate_hz, 1_625_000.0 / 3.0);
     assert_eq!(DESCRIPTOR.bandwidth_hz, 200_000.0);
+}
+
+#[test]
+fn the_scope_reads_equalised_bursts_as_tight_bpsk() {
+    let mut filtered = Vec::new();
+    sdrmm_decoder_test_support::built_filter(
+        super::channel_filter(),
+        super::DESCRIPTOR.input_rate_hz,
+    )
+    .process(&cell().modulate(), &mut filtered);
+    let mut channel = channel(GsmParams::default());
+    let mut out = sdrmm_decoder::ChannelOutputs::default();
+    out.symbols.set_wanted(true);
+    let mut shown = 0;
+    for block in filtered.chunks(8_192) {
+        out.reset();
+        channel.process(block, &mut out);
+        let tap = &out.symbols;
+        if tap.symbols.is_empty() {
+            continue;
+        }
+        shown += 1;
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+        assert_eq!(tap.reference.len(), 4);
+        assert_eq!(tap.symbol_rate, crate::gsm::GSM_SYMBOL_RATE_HZ);
+        assert!(tap.evm < 0.15, "EVM {}", tap.evm);
+    }
+    assert!(shown > 10, "{shown} blocks showed a burst");
 }
 
 #[test]

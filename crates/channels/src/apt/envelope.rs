@@ -1,12 +1,10 @@
+use sdrmm_dsp::SampleHistory;
 use std::f64::consts::TAU;
 
 use num_complex::Complex;
 use sdrmm_dsp::{Decimator, FmDemod, Highpass, RealDecimator, design_lowpass};
 
-use super::{
-    geometry::{DEVIATION_HZ, SUBCARRIER_HZ},
-    track::Track,
-};
+use super::geometry::{DEVIATION_HZ, SUBCARRIER_HZ};
 
 pub(crate) const DECIMATION: usize = 5;
 pub(crate) const CHUNK: usize = 6_000;
@@ -18,7 +16,6 @@ const ENVELOPE_CUTOFF_HZ: f64 = 2_040.0;
 const MIXER_STEPS: usize = 5;
 
 pub(crate) struct Envelope {
-    input_rate: f64,
     fm: FmDemod,
     audio: RealDecimator,
     dc: Highpass,
@@ -43,7 +40,6 @@ impl Envelope {
         });
         let decimated = CHUNK / DECIMATION + DECIMATION;
         Self {
-            input_rate,
             fm: FmDemod::new(input_rate, DEVIATION_HZ),
             audio: RealDecimator::new(&design_lowpass(AUDIO_TAPS, AUDIO_CUTOFF), DECIMATION),
             dc: Highpass::new(rate, DC_CORNER_HZ),
@@ -57,15 +53,7 @@ impl Envelope {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.fm = FmDemod::new(self.input_rate, DEVIATION_HZ);
-        self.audio.reset();
-        self.dc.reset();
-        self.lowpass.reset();
-        self.step = 0;
-    }
-
-    pub(crate) fn process(&mut self, iq: &[Complex<f32>], track: &mut Track) {
+    pub(crate) fn process(&mut self, iq: &[Complex<f32>], track: &mut SampleHistory) {
         self.fm.process(iq, &mut self.freq);
         self.audio.process(&self.freq, &mut self.decimated);
         self.dc.process(&mut self.decimated);
@@ -84,7 +72,6 @@ impl Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth;
 
     const RATE: f64 = 60_000.0;
 
@@ -96,11 +83,11 @@ mod tests {
 
     #[test]
     fn a_steady_subcarrier_reads_its_amplitude_through_a_carrier_offset() {
-        let audio = synth::tone_audio(SUBCARRIER_HZ, 0.6, RATE, 60_000);
-        let mut iq = synth::fm_modulate(&audio, DEVIATION_HZ, RATE);
-        synth::shift(&mut iq, 3_000.0, RATE);
+        let audio = sdrmm_modem::synth::tone_audio(SUBCARRIER_HZ, 0.6, RATE, 60_000);
+        let mut iq = sdrmm_modem::synth::fm_modulate(&audio, DEVIATION_HZ, RATE);
+        sdrmm_modem::synth::shift(&mut iq, 3_000.0, RATE);
         let mut envelope = Envelope::new(RATE);
-        let mut track = Track::new();
+        let mut track = SampleHistory::new(crate::apt::TRACK_CAPACITY);
         for chunk in iq.chunks(CHUNK) {
             envelope.process(chunk, &mut track);
         }

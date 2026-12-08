@@ -1,12 +1,14 @@
 use super::{
     super::{
-        IqOrigin, MAX_EDGES, MAX_NODE_ID_LEN, MAX_NODES, MAX_SIGNAL_MAP_BANDWIDTH_HZ,
-        MAX_SIGNAL_MAP_OFFSET_HZ, Multi, NodeBody, PatchEdge, PatchError, PatchGraph, PatchNode,
-        Payload, PortDirection, PortRef, PortSpec, Refusal, check_geometry, valid_host_port,
-        validate_gps_source,
+        DeviceRef, IQ_PORT, IqOrigin, MAX_CHANNELS_PER_RADIO, MAX_EDGES, MAX_NODE_ID_LEN,
+        MAX_NODES, MAX_SIGNAL_MAP_BANDWIDTH_HZ, MAX_SIGNAL_MAP_OFFSET_HZ, Multi, NodeBody,
+        PatchEdge, PatchError, PatchGraph, PatchNode, Payload, PortDirection, PortRef, PortSpec,
+        PortType, Refusal, check_geometry, valid_host_port, validate_gps_source,
     },
     Net, feeds, ports,
 };
+use std::collections::HashSet;
+
 use crate::{
     channel::ChannelDescriptor, network::MAX_NETWORK_ADDRESS_LEN, workspace::MAX_NAME_LEN,
 };
@@ -21,15 +23,14 @@ pub(super) fn structure(
     if graph.edges.len() > MAX_EDGES {
         return Err(PatchError::TooManyEdges);
     }
-    let mut seen: Vec<&str> = Vec::with_capacity(graph.nodes.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         if node.id.is_empty() || node.id.len() > MAX_NODE_ID_LEN {
             return Err(PatchError::NodeId(node.id.clone()));
         }
-        if seen.contains(&node.id.as_str()) {
+        if !seen.insert(&node.id) {
             return Err(PatchError::DuplicateNode(node.id.clone()));
         }
-        seen.push(&node.id);
         if node
             .label
             .as_ref()
@@ -45,16 +46,14 @@ pub(super) fn structure(
 
 fn settings(node: &PatchNode, channels: Option<&[ChannelDescriptor]>) -> Result<(), PatchError> {
     let refused = || Err(PatchError::NodeSettings(node.id.clone()));
+    if node
+        .body
+        .audio_chain()
+        .is_some_and(|chain| chain.validate().is_err())
+    {
+        return refused();
+    }
     match &node.body {
-        NodeBody::Device(device) => {
-            if device
-                .device
-                .as_ref()
-                .is_some_and(|r| r.backend.is_empty() || r.backend.len() > MAX_NAME_LEN)
-            {
-                return Err(PatchError::Backend(node.id.clone()));
-            }
-        }
         NodeBody::Channel(channel) => {
             if let Some(descriptors) = channels
                 && !descriptors
@@ -93,24 +92,34 @@ fn settings(node: &PatchNode, channels: Option<&[ChannelDescriptor]>) -> Result<
 
 fn settings_valid(body: &NodeBody) -> bool {
     match body {
-        NodeBody::Recording(recording) => recording.valid(),
+        NodeBody::Device(device) => device.device.as_ref().is_none_or(DeviceRef::valid),
         NodeBody::EventFilter(settings) => settings.valid(),
-        NodeBody::AudioFx(fx) => fx.settings.validate().is_ok(),
+        NodeBody::Note(note) => note.valid(),
+        NodeBody::Speaker(speaker) => speaker.valid(),
         NodeBody::SpectrumMonitor(settings) => settings.valid(),
         NodeBody::Propagation(settings) => settings.valid(),
-        NodeBody::TimeMachine(settings) => settings.valid(),
-        NodeBody::DmrTrunk(settings) => settings.valid(),
-        NodeBody::EventOutput(settings) => settings.target.valid(),
+        NodeBody::Recorder(settings) => settings.valid(),
+        NodeBody::Trunk(settings) => settings.valid(),
+        NodeBody::EventOutput(settings) => settings.valid(),
         NodeBody::Satellite(satellite) => satellite.valid(),
         NodeBody::Rotator(rotator) => rotator.valid(),
+        NodeBody::Aim(aim) => aim.settings.valid(),
+        NodeBody::SkyScan(scan) => scan.settings.valid(),
+        NodeBody::Schedule(schedule) => schedule.valid(),
         NodeBody::Array(array) => array.valid(),
         NodeBody::Hunt(hunt) => hunt.sweep.problem().is_none(),
         NodeBody::Triangulation(triangulation) => triangulation.settings.problem().is_none(),
+        NodeBody::Scanner(scanner) => scanner.settings.problem().is_none(),
+        NodeBody::Microphone(microphone) => microphone.valid(),
+        NodeBody::VoiceChat(chat) => chat.valid(),
+        NodeBody::StreamOut(stream) => stream.valid(),
+        NodeBody::Transmit(transmit) => transmit.settings.problem().is_none(),
+        NodeBody::Encoder(encoder) => encoder.audio.validate().is_ok(),
         body => body.processor_params().is_none_or(|params| params.valid()),
     }
 }
 
-pub(super) fn wire<'a>(net: &mut Net<'a>) -> Vec<(PatchEdge, PatchError)> {
+pub(super) fn wire(net: &mut Net<'_>) -> Vec<(PatchEdge, PatchError)> {
     let graph = net.graph;
     let mut refused = Vec::new();
     for (index, edge) in graph.edges.iter().enumerate() {
@@ -119,7 +128,7 @@ pub(super) fn wire<'a>(net: &mut Net<'a>) -> Vec<(PatchEdge, PatchError)> {
             continue;
         }
         match refusal(net, edge) {
-            None => net.edges.push(edge),
+            None => net.keep(edge),
             Some(error) => refused.push((edge.clone(), error)),
         }
     }
@@ -145,7 +154,7 @@ pub(super) fn refusal<'a>(net: &mut Net<'a>, edge: &'a PatchEdge) -> Option<Patc
         });
     }
     if net
-        .edges
+        .wires_into(&edge.to.node)
         .iter()
         .any(|kept| kept.from == edge.from && kept.to == edge.to)
     {
@@ -160,12 +169,12 @@ pub(super) fn refusal<'a>(net: &mut Net<'a>, edge: &'a PatchEdge) -> Option<Patc
     if let Some(found) = arity(net, edge, &out, &input) {
         return refused(found);
     }
-    if reaches(net, &edge.to.node, &edge.from.node) {
+    if input.port_type != PortType::Transmit && reaches(net, &edge.to.node, &edge.from.node) {
         return Some(PatchError::Cycle(edge.to.node.clone()));
     }
-    net.edges.push(edge);
-    let found = admission(net, edge, &input);
-    net.edges.pop();
+    net.keep(edge);
+    let found = admission(net, edge, &input).or_else(|| room(net, edge, &input));
+    net.unkeep();
     found.and_then(refused)
 }
 
@@ -185,11 +194,12 @@ fn endpoint(
 }
 
 fn arity(net: &Net<'_>, edge: &PatchEdge, out: &PortSpec, input: &PortSpec) -> Option<Refusal> {
-    let landed = net.edges.iter().filter(|kept| kept.to.node == edge.to.node);
+    let landed = net.wires_into(&edge.to.node).iter();
     if input.multi == Multi::One && landed.clone().any(|kept| kept.to.port == edge.to.port) {
         return Some(Refusal::OneWire);
     }
-    if out.multi == Multi::One && net.edges.iter().any(|kept| kept.from == edge.from) {
+    let left = net.wires_from(&edge.from.node);
+    if out.multi == Multi::One && left.iter().any(|kept| kept.from == edge.from) {
         return Some(Refusal::OneTarget);
     }
     if let Some(group) = &input.group
@@ -203,7 +213,7 @@ fn arity(net: &Net<'_>, edge: &PatchEdge, out: &PortSpec, input: &PortSpec) -> O
         return Some(Refusal::Group);
     }
     if input.exclusive
-        && let Some(holder) = net.edges.iter().find(|kept| {
+        && let Some(holder) = left.iter().find(|kept| {
             kept.from == edge.from
                 && net
                     .spec(&kept.to, PortDirection::In)
@@ -217,25 +227,31 @@ fn arity(net: &Net<'_>, edge: &PatchEdge, out: &PortSpec, input: &PortSpec) -> O
     None
 }
 
+/// Whether samples flow from `from` to `goal` inside the patch. A wire into a radio's
+/// transmitter leaves through the antenna, so it closes no loop here.
 fn reaches(net: &Net<'_>, from: &str, goal: &str) -> bool {
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut open = vec![from];
     while let Some(node) = open.pop() {
         if node == goal {
             return true;
         }
-        if seen.contains(&node) {
+        if !seen.insert(node) {
             continue;
         }
-        seen.push(node);
         open.extend(
-            net.edges
+            net.wires_from(node)
                 .iter()
-                .filter(|edge| edge.from.node == node)
+                .filter(|edge| !radiates(net, edge))
                 .map(|edge| edge.to.node.as_str()),
         );
     }
     false
+}
+
+fn radiates(net: &Net<'_>, edge: &PatchEdge) -> bool {
+    net.spec(&edge.to, PortDirection::In)
+        .is_some_and(|spec| spec.port_type == PortType::Transmit)
 }
 
 fn admission(net: &Net<'_>, edge: &PatchEdge, input: &PortSpec) -> Option<Refusal> {
@@ -246,6 +262,51 @@ fn admission(net: &Net<'_>, edge: &PatchEdge, input: &PortSpec) -> Option<Refusa
             let fed = feeds::feeds_into(net, &reference.node, spec);
             judge(net, &reference.node, spec, &fed)
         })
+}
+
+/// The engine hosts at most `MAX_CHANNELS_PER_RADIO` channels on one radio stream, so a wire
+/// that would put one more there is refused before it is drawn.
+fn room(net: &Net<'_>, edge: &PatchEdge, input: &PortSpec) -> Option<Refusal> {
+    if input.port_type != PortType::Iq {
+        return None;
+    }
+    feeds::downstream(net, &edge.to, PortType::Iq)
+        .iter()
+        .filter(|reference| hosts_channel(net, reference))
+        .filter_map(|reference| {
+            let spec = net.spec(reference, PortDirection::In)?;
+            Some(feeds::feeds_into(net, &reference.node, spec))
+        })
+        .flatten()
+        .find_map(|feed| full(net, &feed))
+}
+
+fn full(net: &Net<'_>, feed: &super::Feed) -> Option<Refusal> {
+    let lane = PortRef {
+        node: feed.source.clone(),
+        port: feed.port.clone(),
+    };
+    let mut hosted: Vec<String> = feeds::reached(net, &lane, PortType::Iq)
+        .into_iter()
+        .map(|reach| PortRef {
+            node: reach.sink,
+            port: reach.port,
+        })
+        .filter(|reference| hosts_channel(net, reference))
+        .map(|reference| reference.node)
+        .collect();
+    hosted.sort_unstable();
+    hosted.dedup();
+    (hosted.len() > MAX_CHANNELS_PER_RADIO).then_some(Refusal::RadioFull {
+        held: MAX_CHANNELS_PER_RADIO,
+    })
+}
+
+fn hosts_channel(net: &Net<'_>, reference: &PortRef) -> bool {
+    reference.port == IQ_PORT
+        && net
+            .node(&reference.node)
+            .is_some_and(|(node, _)| matches!(node.body, NodeBody::Channel(_)))
 }
 
 fn judge(net: &Net<'_>, node: &str, spec: &PortSpec, fed: &[super::Feed]) -> Option<Refusal> {

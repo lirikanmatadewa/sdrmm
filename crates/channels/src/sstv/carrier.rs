@@ -1,11 +1,11 @@
+use crate::sstv::SstvModulation;
 use num_complex::Complex;
 use sdrmm_dsp::{FirC, FmDemod, design_lowpass};
-use sdrmm_wire::SstvModulation;
 
 pub(crate) const TONE_LOW_HZ: f64 = 1_000.0;
 pub(crate) const TONE_HIGH_HZ: f64 = 2_600.0;
 pub(crate) const FM_HALF_BAND_HZ: f64 = 7_500.0;
-const TAPS: usize = 255;
+pub(crate) const TAPS: usize = 255;
 
 pub(crate) fn occupied_band(modulation: SstvModulation) -> (f64, f64) {
     match modulation {
@@ -16,9 +16,9 @@ pub(crate) fn occupied_band(modulation: SstvModulation) -> (f64, f64) {
     }
 }
 
-pub(crate) fn band_filter(low_hz: f64, high_hz: f64, rate: f64) -> FirC {
+fn band_filter(low_hz: f64, high_hz: f64, rate: f64) -> FirC {
     let half = (high_hz - low_hz) / 2.0 / rate;
-    let center = (high_hz + low_hz) / 2.0 / rate;
+    let center = f64::midpoint(high_hz, low_hz) / rate;
     FirC::from_lowpass(&design_lowpass(TAPS, half), center)
 }
 
@@ -52,6 +52,14 @@ impl Carrier {
             real: Vec::new(),
             out: Vec::new(),
         }
+    }
+
+    /// Holds room for blocks of up to `block` samples, so the first one grows nothing.
+    pub(crate) fn holding(mut self, block: usize) -> Self {
+        self.audio.reserve(block);
+        self.real.reserve(block);
+        self.out.reserve(block);
+        self
     }
 
     pub(crate) fn process<'a>(&'a mut self, iq: &'a [Complex<f32>]) -> &'a [Complex<f32>] {

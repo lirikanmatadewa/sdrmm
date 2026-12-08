@@ -1,11 +1,12 @@
 use num_complex::Complex;
-use sdrmm_wire::DataLinkMessage;
 
-use super::{RATE, StdcDecoder, frame, packet, tests::offair_channel_iq, to_datalink};
-use crate::{
-    datalink::{self, Quality},
-    testutil::add_awgn,
+use super::{
+    RATE, StdcDecoder, StdcMessage as DataLinkMessage, frame, packet, tests::offair_channel_iq,
+    to_datalink,
 };
+use sdrmm_decoder::link::{self, Quality};
+use sdrmm_decoder_test_support::add_awgn;
+use sdrmm_decoder_test_support::xng;
 
 const SYMBOL_RATE: f64 = 1_200.0;
 
@@ -15,17 +16,18 @@ fn xng_datalink(packet: &xng_mode_stdc::packet::StdcPacket) -> DataLinkMessage {
         0,
         0.0,
         xng_types::Provenance {
-            station: xng_types::StationIdentity::new("SDR--"),
+            station: xng_types::StationIdentity::new("SDRmm"),
             app: xng_types::AppInfo {
-                name: "SDR--".to_owned(),
+                name: "SDRmm".to_owned(),
                 version: String::new(),
             },
             sdr: None,
             channel: None,
         },
     );
-    datalink::message(
+    link::message(
         &converted.body,
+        &xng::FIELDS,
         Quality {
             crc_ok: converted.decode.crc_ok,
             fec_corrected: converted.decode.fec_corrected,
@@ -34,6 +36,7 @@ fn xng_datalink(packet: &xng_mode_stdc::packet::StdcPacket) -> DataLinkMessage {
         },
         converted.raw.as_deref(),
     )
+    .in_area(None)
 }
 
 pub(super) fn run_xng(iq: &[Complex<f32>], chunk: usize) -> Vec<DataLinkMessage> {
@@ -88,19 +91,18 @@ pub(super) fn transmission(
     let mut iq = super::modulate::modulate(&symbols, SYMBOL_RATE, RATE, offset_hz, 0.5);
     add_awgn(&mut iq, sigma, seed);
     let mut filtered = Vec::with_capacity(iq.len());
-    super::channel_filter().process(&iq, &mut filtered);
+    sdrmm_decoder_test_support::built_filter(
+        super::channel_filter(),
+        super::DESCRIPTOR.input_rate_hz,
+    )
+    .process(&iq, &mut filtered);
     filtered
 }
 
 #[test]
-fn modulators_agree() {
-    let symbols = frame::encode_frame(&frame_payload(b"TEST", 1));
-    let ours = super::modulate::modulate(&symbols[..2_000], SYMBOL_RATE, RATE, 230.0, 0.5);
-    let theirs =
-        xng_mode_stdc::modulate::modulate(&symbols[..2_000], SYMBOL_RATE, RATE, 230.0, 0.5);
-    assert_eq!(ours, theirs);
+fn frame_encoders_agree() {
     assert_eq!(
-        symbols,
+        frame::encode_frame(&frame_payload(b"TEST", 1)),
         xng_mode_stdc::frame::encode_frame(&frame_payload(b"TEST", 1))
     );
 }

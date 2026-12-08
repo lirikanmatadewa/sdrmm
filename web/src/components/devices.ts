@@ -1,29 +1,49 @@
-import type { DeviceClaim, DeviceInfo } from "../lib/types";
+import type {
+  BackendSpec,
+  DeviceBackend,
+  DeviceClaim,
+  DeviceInfo,
+  DevicesResponse,
+} from "../lib/types";
 import type { Options } from "./controls";
 
-const NODE_OWNED_DRIVERS = ["recording", "siggen"];
+/** Every backend the server drives, built-in or plugin, as `/api/devices` lists them. */
+export type Backends = readonly BackendSpec[];
 
-function deviceRank(device: DeviceInfo): number {
-  return device.driver === "virtual" ? 1 : 0;
+const GENERATOR_KEY_PREFIX = "gen-";
+
+function reach(device: DeviceInfo, backends: Backends): string | undefined {
+  return backends.find((entry) => entry.backend === device.driver)?.reach;
 }
 
-export function isVirtualDevice(device: DeviceInfo): boolean {
-  return device.driver === "virtual";
-}
-
-export function rankDevices(devices: readonly DeviceInfo[]): readonly DeviceInfo[] {
-  return devices.toSorted(
-    (a, b) => deviceRank(a) - deviceRank(b) || a.label.localeCompare(b.label),
+function nodeOwned(device: DeviceInfo, backends: Backends): boolean {
+  return (
+    reach(device, backends) === "playback" ||
+    (isVirtualDevice(device, backends) && device.key.startsWith(GENERATOR_KEY_PREFIX))
   );
+}
+
+export function isVirtualDevice(device: DeviceInfo, backends: Backends): boolean {
+  return reach(device, backends) === "synthetic";
+}
+
+export function rankDevices(
+  devices: readonly DeviceInfo[],
+  backends: Backends,
+): readonly DeviceInfo[] {
+  const rank = (device: DeviceInfo) => (isVirtualDevice(device, backends) ? 1 : 0);
+  return devices.toSorted((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
 }
 
 export function visibleDevices(
   devices: readonly DeviceInfo[],
-  showSynthetic = import.meta.env.DEV || import.meta.env.VITE_ENABLE_SYNTHETIC_DEVICES === "true",
+  showSynthetic: DevicesResponse["synthetic"],
+  backends: Backends,
 ): readonly DeviceInfo[] {
-  const pickable = devices.filter((device) => !NODE_OWNED_DRIVERS.includes(device.driver));
+  const pickable = devices.filter((device) => !nodeOwned(device, backends));
   return rankDevices(
-    showSynthetic ? pickable : pickable.filter((device) => !isVirtualDevice(device)),
+    showSynthetic ? pickable : pickable.filter((device) => !isVirtualDevice(device, backends)),
+    backends,
   );
 }
 
@@ -38,41 +58,46 @@ export function unclaimedDevices(
   );
 }
 
-export function groupDevices(devices: readonly DeviceInfo[]): {
+export type DeviceGroups = {
   radios: readonly DeviceInfo[];
+  network: readonly DeviceInfo[];
   virtual: readonly DeviceInfo[];
-} {
+};
+
+export function groupDevices(
+  devices: readonly DeviceInfo[],
+  backends: Backends,
+  adopted: readonly string[] = [],
+): DeviceGroups {
+  const added = (device: DeviceInfo) => adopted.includes(deviceId(device));
   return {
-    radios: devices.filter((device) => !isVirtualDevice(device)),
-    virtual: devices.filter(isVirtualDevice),
+    radios: devices.filter((device) => !isVirtualDevice(device, backends) && !added(device)),
+    network: devices.filter(added),
+    virtual: devices.filter((device) => isVirtualDevice(device, backends)),
   };
 }
 
-export type SourceTab = "radios" | "network" | "virtual";
+export type SourceTab = "radios" | "network" | "recording" | "virtual";
 
 function counted(label: string, count: number): string {
   return count > 0 ? `${label} (${count})` : label;
 }
 
-export function sourceTabs(groups: {
-  radios: readonly DeviceInfo[];
-  virtual: readonly DeviceInfo[];
-}): Options<SourceTab> {
+export function sourceTabs(groups: DeviceGroups): Options<SourceTab> {
   const tabs: { value: SourceTab; label: string; title: string }[] = [
     { value: "radios", label: "Radios", title: "Radios attached to this machine" },
     {
       value: "network",
-      label: "Network",
+      label: counted("Network", groups.network.length),
       title: "rtl_tcp, SpyServer, SDRconnect, KiwiSDR, AntSDR or Pluto",
     },
-  ];
-  if (groups.virtual.length > 0) {
-    tabs.push({
+    { value: "recording", label: "Recording", title: "Play a recorded IQ file back" },
+    {
       value: "virtual",
       label: counted("Virtual", groups.virtual.length),
-      title: "Synthetic radios for development and tests",
-    });
-  }
+      title: "Synthetic radios and the signal generator",
+    },
+  ];
   return tabs;
 }
 
@@ -80,14 +105,17 @@ export function deviceId(device: DeviceInfo): string {
   return `${device.driver}:${device.key}`;
 }
 
-export const NETWORK_BACKENDS = [
-  { driver: "rtltcp", label: "rtl_tcp", placeholder: "192.168.1.5:1234" },
-  { driver: "spyserver", label: "SpyServer", placeholder: "192.168.1.5:5555" },
-  { driver: "sdrconnect", label: "SDRconnect", placeholder: "192.168.1.5:5454" },
-  { driver: "kiwisdr", label: "KiwiSDR", placeholder: "kiwi.example.org:8073" },
-  { driver: "ad936x", label: "AntSDR / Pluto", placeholder: "192.168.1.10:30431" },
-  { driver: "espsdr", label: "ESP-SDR", placeholder: "192.168.1.20:80" },
-] as const;
+export type NetworkBackend = { driver: DeviceBackend; label: string; placeholder: string };
+
+export function networkBackends(backends: Backends): readonly NetworkBackend[] {
+  return backends
+    .filter((entry) => entry.reach === "network")
+    .map((entry) => ({
+      driver: entry.backend,
+      label: entry.label,
+      placeholder: entry.address_hint ?? "",
+    }));
+}
 
 export function networkDeviceId(driver: string, address: string): string | null {
   const scheme = /^([a-z][a-z0-9+._-]*):\/\//i.exec(address.trim());
@@ -107,9 +135,9 @@ export function networkDeviceId(driver: string, address: string): string | null 
   return `${driver}:${trimmed}${webDefault ? ":80" : ""}`;
 }
 
-export function networkRadioLabel(id: string): string {
+export function networkRadioLabel(id: string, backends: Backends): string {
   const at = id.indexOf(":");
-  const backend = NETWORK_BACKENDS.find((b) => b.driver === id.slice(0, at));
+  const backend = networkBackends(backends).find((b) => b.driver === id.slice(0, at));
   const address = id.slice(at + 1).replace(/^https:\/\//, "");
   const host = address.slice(address.lastIndexOf("@") + 1);
   return backend === undefined ? host : `${backend.label} ${host}`;

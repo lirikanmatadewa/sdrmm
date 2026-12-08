@@ -1,8 +1,13 @@
+pub mod ad;
 pub mod band;
+mod channel;
 mod coded;
+mod front;
+pub mod pdu;
 mod receiver;
 mod track;
 pub mod transmit;
+mod whitener;
 
 use sdrmm_dsp::crc24_reflected;
 
@@ -11,21 +16,30 @@ use crate::{
     pulse::{Norm, gaussian_freq},
 };
 
-pub use self::receiver::Lane;
+pub use self::{
+    channel::{channel_index, rf_channel_at, rf_channel_hz},
+    front::{Front, FrontError},
+    receiver::Lane,
+    whitener::Whitener,
+};
 
 pub const SYMBOL_RATE_HZ: f64 = 1_000_000.0;
 pub const SPS: usize = 4;
 pub const RATE_HZ: f64 = SYMBOL_RATE_HZ * SPS as f64;
+/// Half the passband a one channel front filters to.
+pub const CHANNEL_HALF_PASSBAND_HZ: f64 = RATE_HZ * 0.55 / 2.0;
+/// The rate that holds every channel of a band window.
+pub const BAND_RATE_HZ: f64 = 20_000_000.0;
 pub const DEVIATION_HZ: f64 = 250_000.0;
 pub const ACCESS_ADDRESS: u32 = 0x8E89_BED6;
 pub const HEADER_BYTES: usize = 2;
 pub const CRC_BYTES: usize = 3;
 pub const MAX_PAYLOAD_BYTES: usize = 255;
 pub const MAX_PDU_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES;
+const ACCESS_ADDRESS_BITS: usize = 32;
+const LE1M_PREAMBLE_BITS: usize = 8;
 pub const CHANNEL_SPACING_HZ: f64 = 2_000_000.0;
 pub const RF_CHANNELS: u8 = 40;
-const BAND_START_HZ: f64 = 2_402_000_000.0;
-const ON_GRID_HZ: f64 = 500_000.0;
 const CRC_INIT_REFLECTED: u32 = 0xAA_AAAA;
 const CRC_POLY_REFLECTED: u32 = 0xDA_6000;
 const BT: f64 = 0.5;
@@ -39,6 +53,18 @@ pub enum BlePhy {
     CodedS2,
 }
 
+impl BlePhy {
+    /// How often a packet of this PHY yields a soft decision. Every PHY sends 1 Msym/s, but
+    /// S8 spreads each coded bit over a four symbol block and decides once per block.
+    #[must_use]
+    pub const fn soft_rate_hz(self) -> f64 {
+        match self {
+            Self::Le1m | Self::CodedS2 => SYMBOL_RATE_HZ,
+            Self::CodedS8 => SYMBOL_RATE_HZ / coded::S8_SYMBOLS as f64,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Packet<'a> {
     pub pdu: &'a [u8],
@@ -50,6 +76,11 @@ pub struct Packet<'a> {
 
 pub trait Sink {
     fn packet(&mut self, packet: Packet<'_>);
+
+    /// The soft decisions a packet was read from, sign the bit, scaled to a mean magnitude of
+    /// one, with the carrier offset it was heard at. LE 1M gives its data symbols, the coded PHYs their
+    /// coded bits before the Viterbi decoder, at [`BlePhy::soft_rate_hz`].
+    fn symbols(&mut self, _soft: &[f32], _phy: BlePhy, _offset_hz: f64) {}
 }
 
 #[must_use]
@@ -60,51 +91,6 @@ pub fn gfsk(sps: f64) -> CpmParams {
         gaussian_freq(sps, BT, PULSE_SPAN, Norm::Area),
         sps,
     )
-}
-
-#[must_use]
-pub fn rf_channel_hz(rf: u8) -> f64 {
-    BAND_START_HZ + f64::from(rf) * CHANNEL_SPACING_HZ
-}
-
-#[must_use]
-pub fn rf_channel_at(frequency_hz: f64) -> Option<u8> {
-    let steps = ((frequency_hz - BAND_START_HZ) / CHANNEL_SPACING_HZ).round();
-    let on_grid = (frequency_hz - BAND_START_HZ - steps * CHANNEL_SPACING_HZ).abs() <= ON_GRID_HZ;
-    (on_grid && (0.0..f64::from(RF_CHANNELS)).contains(&steps)).then_some(steps as u8)
-}
-
-#[must_use]
-pub fn channel_index(rf: u8) -> u8 {
-    match rf {
-        0 => 37,
-        12 => 38,
-        39 => 39,
-        1..=11 => rf - 1,
-        _ => rf - 2,
-    }
-}
-
-pub struct Whitener(u8);
-
-impl Whitener {
-    #[must_use]
-    pub fn new(channel_index: u8) -> Self {
-        Self(channel_index.reverse_bits() | 0x02)
-    }
-
-    pub fn bit(&mut self) -> bool {
-        let out = self.0 & 0x80 != 0;
-        if out {
-            self.0 ^= 0x11;
-        }
-        self.0 <<= 1;
-        out
-    }
-
-    pub fn byte(&mut self, byte: u8) -> u8 {
-        (0..8).fold(byte, |acc, bit| acc ^ (u8::from(self.bit()) << bit))
-    }
 }
 
 #[must_use]
@@ -123,7 +109,11 @@ pub fn crc_ok(pdu_and_crc: &[u8]) -> bool {
 }
 
 pub(crate) fn access_address_bits() -> impl Iterator<Item = bool> {
-    (0..32).map(|bit| ACCESS_ADDRESS >> bit & 1 == 1)
+    (0..ACCESS_ADDRESS_BITS).map(|bit| ACCESS_ADDRESS >> bit & 1 == 1)
+}
+
+fn le1m_preamble() -> impl Iterator<Item = bool> {
+    (0..LE1M_PREAMBLE_BITS).map(|bit| bit % 2 == 1)
 }
 
 #[cfg(test)]

@@ -1,24 +1,25 @@
-import { Collapsible } from "@base-ui/react/collapsible";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
 import { BookmarkPlus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import {
+  DEVICES_KEY,
   deleteSavedRadio,
   devicesQuery,
   doctorQuery,
+  removeNetworkRadio,
   SAVED_RADIOS_KEY,
   savedRadiosQuery,
   saveRadio,
 } from "../lib/api";
-import { pushToast } from "../lib/toasts";
-import type { DeviceInfo } from "../lib/types";
+import type { DeviceInfo, UnreachedRadio } from "../lib/types";
 import { Button, Form, Input } from "./BaseControls";
 import { BTN, BTN_QUIET, FIELD, ICON_BTN, LABEL } from "./controls";
 import {
   deviceHint,
   deviceId,
   groupDevices,
-  NETWORK_BACKENDS,
+  networkBackends,
   networkDeviceId,
   networkRadioLabel,
   type SourceTab,
@@ -36,12 +37,13 @@ type Choose = (device: DeviceInfo) => void;
 function useSavedRadios() {
   const queryClient = useQueryClient();
   const saved = useQuery(savedRadiosQuery());
+  const backends = useQuery(devicesQuery()).data?.backends ?? [];
   const settled = {
-    onError: (error: Error) => pushToast(error.message),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: SAVED_RADIOS_KEY }),
   };
   const save = useMutation({
-    mutationFn: (id: string) => saveRadio({ device_id: id, label: networkRadioLabel(id) }),
+    mutationFn: (id: string) =>
+      saveRadio({ device_id: id, label: networkRadioLabel(id, backends) }),
     ...settled,
   });
   const forget = useMutation({ mutationFn: deleteSavedRadio, ...settled });
@@ -76,13 +78,55 @@ function SavedRadios({ onAdd, busy }: { onAdd: (id: string) => void; busy: boole
   );
 }
 
+function AddedRadios({
+  radios,
+  busy,
+  onChoose,
+}: {
+  radios: readonly DeviceInfo[];
+  busy: boolean;
+  onChoose: Choose;
+}) {
+  const queryClient = useQueryClient();
+  const remove = useMutation({
+    mutationFn: removeNetworkRadio,
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: DEVICES_KEY }),
+  });
+  if (radios.length === 0) {
+    return null;
+  }
+  return (
+    <List title="Added">
+      {radios.map((device) => (
+        <ListRow
+          key={deviceId(device)}
+          primary={device.label}
+          disabled={busy}
+          onSelect={() => onChoose(device)}
+          actions={
+            <RowAction
+              label={`Remove ${device.label}`}
+              glyph={Trash2}
+              danger
+              disabled={remove.isPending}
+              onClick={() => remove.mutate(deviceId(device))}
+            />
+          }
+        />
+      ))}
+    </List>
+  );
+}
+
 function AddNetworkRadio({ onAdd, busy }: { onAdd: (id: string) => void; busy: boolean }) {
   const { save } = useSavedRadios();
-  const [driver, setDriver] = useState<string>(NETWORK_BACKENDS[0].driver);
+  const offered = networkBackends(useQuery(devicesQuery()).data?.backends ?? []);
+  const [picked, setDriver] = useState<string | null>(null);
   const [address, setAddress] = useState("");
-  const backend = NETWORK_BACKENDS.find((b) => b.driver === driver) ?? NETWORK_BACKENDS[0];
-  const id = networkDeviceId(driver, address);
-  const port = backend.placeholder.split(":").pop();
+  const backend = offered.find((b) => b.driver === picked) ?? offered[0];
+  const driver = backend?.driver ?? "";
+  const id = backend === undefined ? null : networkDeviceId(driver, address);
+  const port = backend?.placeholder.split(":").pop();
 
   return (
     <Form
@@ -99,7 +143,7 @@ function AddNetworkRadio({ onAdd, busy }: { onAdd: (id: string) => void; busy: b
         <Select
           label="Network protocol"
           value={driver}
-          options={NETWORK_BACKENDS.map((b) => ({ value: b.driver, label: b.label }))}
+          options={offered.map((b) => ({ value: b.driver, label: b.label }))}
           onChange={setDriver}
         />
       </div>
@@ -108,8 +152,8 @@ function AddNetworkRadio({ onAdd, busy }: { onAdd: (id: string) => void; busy: b
           className={`${FIELD} w-full`}
           type="text"
           aria-label="Radio address"
-          title={`Host or address of the ${backend.label} server; without a port it uses ${port}`}
-          placeholder={backend.placeholder}
+          title={`Host or address of the ${backend?.label ?? "radio"} server; without a port it uses ${port}`}
+          placeholder={backend?.placeholder}
           value={address}
           onChange={(event) => setAddress(event.target.value)}
         />
@@ -158,14 +202,29 @@ function RadioList({
   );
 }
 
+function UnreachedRadios({ radios }: { radios: readonly UnreachedRadio[] }) {
+  return radios.map((radio) => (
+    <div
+      key={radio.backend}
+      className="flex h-7 items-center justify-between gap-2 border border-danger/60 px-2.5 text-xs"
+      title={radio.check.hint ?? radio.check.detail}
+    >
+      <span className="truncate text-ink-dim">{radio.name}</span>
+      <span className="whitespace-nowrap text-danger">{`needs ${radio.check.name}`}</span>
+    </div>
+  ));
+}
+
 function Radios({
   radios,
+  unreached,
   pending,
   elsewhere,
   busy,
   onChoose,
 }: {
   radios: readonly DeviceInfo[];
+  unreached: readonly UnreachedRadio[];
   pending: boolean;
   elsewhere: number;
   busy: boolean;
@@ -174,8 +233,9 @@ function Radios({
   return (
     <>
       <RadioList devices={radios} busy={busy} onChoose={onChoose} />
+      <UnreachedRadios radios={unreached} />
       {pending && <p className="text-sm text-ink-dim">Looking for radios…</p>}
-      {!pending && radios.length === 0 && (
+      {!pending && radios.length === 0 && unreached.length === 0 && (
         <p
           className="text-sm text-ink-dim"
           title={
@@ -200,21 +260,30 @@ export function DeviceChoices({
   busy = false,
   error = null,
   claimant,
+  recordings = null,
+  generator = null,
 }: {
   onChoose: Choose;
   onAddNetwork: (deviceId: string) => void;
   busy?: boolean;
   error?: string | null;
   claimant?: string;
+  recordings?: ReactNode;
+  generator?: ReactNode;
 }) {
   const devices = useQuery(devicesQuery());
   const [tab, setTab] = useState<SourceTab>("radios");
-  const visible = visibleDevices(devices.data?.devices ?? []);
+  const backends = devices.data?.backends ?? [];
+  const visible = visibleDevices(
+    devices.data?.devices ?? [],
+    devices.data?.synthetic ?? false,
+    backends,
+  );
   const found =
     claimant === undefined
       ? visible
       : unclaimedDevices(visible, devices.data?.claims ?? [], claimant);
-  const groups = groupDevices(found);
+  const groups = groupDevices(found, backends, devices.data?.adopted ?? []);
   const tabs = sourceTabs(groups);
   const shown = tabs.some((option) => option.value === tab) ? tab : "radios";
 
@@ -231,6 +300,7 @@ export function DeviceChoices({
       {shown === "radios" && (
         <Radios
           radios={groups.radios}
+          unreached={devices.data?.unreached ?? []}
           pending={devices.isPending}
           elsewhere={visible.length - found.length}
           busy={busy}
@@ -239,12 +309,17 @@ export function DeviceChoices({
       )}
       {shown === "network" && (
         <>
+          <AddedRadios radios={groups.network} busy={busy} onChoose={onChoose} />
           <SavedRadios onAdd={onAddNetwork} busy={busy} />
           <AddNetworkRadio onAdd={onAddNetwork} busy={busy} />
         </>
       )}
+      {shown === "recording" && recordings}
       {shown === "virtual" && (
-        <RadioList devices={groups.virtual} busy={busy} onChoose={onChoose} />
+        <>
+          <RadioList devices={groups.virtual} busy={busy} onChoose={onChoose} />
+          {generator}
+        </>
       )}
     </div>
   );
@@ -252,17 +327,17 @@ export function DeviceChoices({
 
 function HardwareCheck() {
   return (
-    <Collapsible.Root>
-      <Collapsible.Trigger
+    <Collapsible>
+      <CollapsibleTrigger
         className={BTN_QUIET}
         title="Run the checks behind sdrmm --doctor: drivers, permissions, and what the USB bus reports"
       >
         Check hardware
-      </Collapsible.Trigger>
-      <Collapsible.Panel className="pt-2">
+      </CollapsibleTrigger>
+      <CollapsiblePanel className="pt-2">
         <Doctor />
-      </Collapsible.Panel>
-    </Collapsible.Root>
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 

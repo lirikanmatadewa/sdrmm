@@ -1,3 +1,8 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{KindSpec, NumberSpec, SettingField};
+mod model;
+pub use model::*;
 mod classify;
 mod lags;
 mod preamble;
@@ -6,16 +11,15 @@ mod spectrum;
 use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{Decimator, FirC, Nco, design_lowpass};
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EventKind,
-    MAX_STANAG_WINDOW_S, MIN_STANAG_WINDOW_S, StanagModem, StanagParams, StanagRate, StanagReport,
-};
+use sdrmm_dsp::{Decimator, Nco, design_lowpass};
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
 use classify::Verdict;
 use lags::Lags;
 use preamble::{Preamble, PreambleSearch};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
+};
 use spectrum::{Occupancy, Spectrum};
 
 const INPUT_RATE_HZ: f64 = 9_600.0;
@@ -35,44 +39,35 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "stanag".to_owned(),
     name: "STANAG modem identifier".to_owned(),
     summary: "Names HF military modems".to_owned(),
-    family: DecoderFamily::Utility,
+    family: DecoderFamily::UTILITY,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: PASSBAND_HIGH_HZ - PASSBAND_LOW_HZ,
     input_rate_hz: INPUT_RATE_HZ,
     has_audio: false,
-    emits: vec![EventKind::Stanag],
+    emits: vec![EventKind::named("stanag")],
     ..ChannelDescriptor::default()
 });
 
 fn params(settings: &ChannelSettings) -> Result<StanagParams, ChannelError> {
-    let ChannelParams::Stanag(params) = &settings.params else {
-        return Err(ChannelError::InvalidSettings(format!(
-            "STANAG channel got {} params",
-            settings.params.type_id()
-        )));
-    };
+    let params: StanagParams = sdrmm_decoder::settings_of(settings)?;
     if !(MIN_STANAG_WINDOW_S..=MAX_STANAG_WINDOW_S).contains(&params.window_s) {
         return Err(ChannelError::InvalidSettings(format!(
             "window must be {MIN_STANAG_WINDOW_S}..={MAX_STANAG_WINDOW_S} s, got {}",
             params.window_s
         )));
     }
-    Ok(*params)
+    Ok(params)
 }
 
 pub(crate) fn occupied_band() -> (f64, f64) {
     (PASSBAND_LOW_HZ, PASSBAND_HIGH_HZ)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    let half_width = (PASSBAND_HIGH_HZ - PASSBAND_LOW_HZ) / 2.0;
-    let center = (PASSBAND_HIGH_HZ + PASSBAND_LOW_HZ) / 2.0;
-    ChannelFilter::Sideband(FirC::from_lowpass(
-        &design_lowpass(PASSBAND_TAPS, half_width / INPUT_RATE_HZ),
-        center / INPUT_RATE_HZ,
-    ))
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::band(PASSBAND_TAPS, PASSBAND_LOW_HZ, PASSBAND_HIGH_HZ)
 }
 
-fn window_len(params: &StanagParams) -> usize {
+fn window_len(params: StanagParams) -> usize {
     usize::from(params.window_s) * HOP
 }
 
@@ -111,7 +106,6 @@ pub struct StanagChannel {
     heard: Option<Heard>,
     switching: Option<StanagModem>,
     misses: u8,
-    rejected: u32,
 }
 
 impl StanagChannel {
@@ -136,11 +130,11 @@ impl StanagChannel {
     fn missed(&mut self, occupied: bool, out: &mut ChannelOutputs) {
         self.switching = None;
         if occupied {
-            self.rejected = self.rejected.saturating_add(1);
+            out.reject(1);
         }
         self.misses = self.misses.saturating_add(1);
         if self.misses >= MISSES_TO_LOSE && self.heard.take().is_some() {
-            out.events.push(DecoderEvent::Stanag(StanagReport {
+            out.events.push(DecoderEvent::of(&StanagReport {
                 modem: None,
                 confidence: 0.0,
                 audio_hz: 0.0,
@@ -185,7 +179,7 @@ impl StanagChannel {
                     Some(rate)
                 }
                 Preamble::Unreadable => {
-                    self.rejected = self.rejected.saturating_add(1);
+                    out.reject(1);
                     None
                 }
                 Preamble::Missing => None,
@@ -204,7 +198,7 @@ impl StanagChannel {
         }
         self.heard = Some(now);
         let audio_hz = NOMINAL_CARRIER_HZ + offset_hz;
-        out.events.push(DecoderEvent::Stanag(StanagReport {
+        out.events.push(DecoderEvent::of(&StanagReport {
             modem: Some(verdict.modem),
             confidence: verdict.confidence,
             audio_hz: audio_hz as f32,
@@ -215,39 +209,43 @@ impl StanagChannel {
     }
 }
 
-impl ChannelRx for StanagChannel {
+impl NativeChannel for StanagChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let params = params(&settings)?;
-        let window = window_len(&params);
+        let window = window_len(params);
         Ok(Self {
             params,
             frequency_hz: settings.frequency_hz,
             mixer: Nco::new(-NOMINAL_CARRIER_HZ as f32, INPUT_RATE_HZ as f32),
-            mixed: Vec::new(),
+            mixed: ctx.block(),
             decimator: Decimator::new(
                 &design_lowpass(DECIMATION_TAPS, DECIMATION_CUTOFF_HZ / INPUT_RATE_HZ),
                 DECIMATION,
             ),
-            baseband: Vec::new(),
+            baseband: ctx.block(),
             window: Vec::with_capacity(window),
             span: window,
             analysis: Analysis::new(window),
             heard: None,
             switching: None,
             misses: 0,
-            rejected: 0,
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for StanagChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let params = params(&settings)?;
         if params != self.params {
-            let window = window_len(&params);
+            let window = window_len(params);
             self.window = Vec::with_capacity(window);
             self.span = window;
             self.analysis = Analysis::new(window);
@@ -258,10 +256,6 @@ impl ChannelRx for StanagChannel {
         self.params = params;
         self.frequency_hz = settings.frequency_hz;
         Ok(())
-    }
-
-    fn retuned(&mut self) {
-        self.forget();
     }
 
     fn needs_gated_input(&self) -> bool {
@@ -284,11 +278,36 @@ impl ChannelRx for StanagChannel {
             }
         }
     }
-
-    fn rejected(&self) -> u32 {
-        self.rejected
-    }
 }
 
+pub(crate) fn stanag_decoder() -> Native<StanagParams> {
+    Native::new::<StanagChannel>(|_| occupied_band())
+        .filter(|_| Ok(channel_filter()))
+        .form(stanag_form)
+        .kinds(stanag_kinds)
+}
+
+pub(crate) fn stanag_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new(
+            "window_s",
+            "Window",
+            NumberSpec::new(
+                f64::from(MIN_STANAG_WINDOW_S),
+                f64::from(MAX_STANAG_WINDOW_S),
+                1.0,
+            )
+            .unit("s"),
+        )
+        .title("Seconds of signal behind each verdict"),
+    ]
+}
+
+fn stanag_kinds() -> Vec<KindSpec> {
+    vec![crate::stanag::stanag_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

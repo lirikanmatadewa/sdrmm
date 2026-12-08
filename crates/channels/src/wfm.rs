@@ -1,33 +1,36 @@
-use std::{f64::consts::FRAC_1_SQRT_2, sync::LazyLock};
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Control, EventContract, KindSpec, SettingField};
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+mod model;
+pub(crate) mod rds;
+mod stereo;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+
+#[cfg(test)]
+mod if_offair;
+pub use model::*;
+use std::sync::LazyLock;
+use stereo::StereoDemux;
 
 use num_complex::Complex;
-use sdrmm_dsp::{
-    ComplexOnePole, Decimator, Deemphasis, Nco, Pll, RealDecimator, design_lowpass, one_pole_coeff,
-};
+use sdrmm_dsp::{Deemphasis, RealDecimator, design_lowpass, tuning::ddc::STOPBAND_DB};
 use sdrmm_modem::analog::{AngleDemod, AngleDetector, AngleKind, AngleParams, AngleRx};
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderFamily, EventKind, WfmParams,
-};
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderFamily};
 
-use crate::{
-    AUDIO_RATE, ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx,
-    check_input_rate, clamp_full_scale, rds::RdsDecoder,
+use rds::{RdsDecoder, RdsUpdate};
+use sdrmm_decoder::{
+    AUDIO_RATE, Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
 };
+use sdrmm_dsp::audio::clip::clamp_full_scale;
 
 const DEVIATION_HZ: f64 = 75_000.0;
 const AUDIO_CUTOFF_HZ: f64 = 15_000.0;
 const DECIM_FACTOR: usize = 5;
 const DECIM_TAPS: usize = 199;
-const CHANNEL_TAPS: usize = 65;
-
-const PILOT_HZ: f64 = 19_000.0;
-const PILOT_CUTOFF_HZ: f64 = 400.0;
-const PILOT_STAGES: usize = 3;
-const PILOT_LOOP_BW_HZ: f64 = 30.0;
-const PILOT_RANGE_HZ: f64 = 120.0;
-const LOCK_ON: f32 = 0.6;
-const LOCK_OFF: f32 = 0.4;
-const BLEND_TAU_S: f64 = 0.05;
+const CHANNEL_TAPS: usize = 147;
+const CHANNEL_DECIMATION: usize = 2;
 
 fn discriminator(rate: f64) -> AngleDemod {
     let params = AngleParams::new(
@@ -46,11 +49,13 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "wfm".to_owned(),
     name: "WFM (broadcast)".to_owned(),
     summary: "FM broadcast radio with stereo and RDS".to_owned(),
-    family: DecoderFamily::AnalogVoice,
+    family: DecoderFamily::ANALOG_VOICE,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: 200_000.0,
     input_rate_hz: 240_000.0,
     has_audio: true,
-    emits: vec![EventKind::Rds],
+    emits: vec![RdsUpdate::KIND],
+    analog_voice: true,
     ..ChannelDescriptor::default()
 });
 
@@ -64,153 +69,96 @@ pub struct WfmChannel {
     rds: RdsDecoder,
 }
 
-struct StereoDemux {
-    pilot: Nco,
-    filter: ComplexOnePole,
-    pll: Pll,
-    difference: Vec<f32>,
-    side: Vec<f32>,
-    decim: RealDecimator,
-    deemphasis: Deemphasis,
-    blend: f32,
-    blend_coeff: f32,
-    target: f32,
+fn params(settings: &ChannelSettings) -> Result<WfmParams, ChannelError> {
+    sdrmm_decoder::settings_within(settings, wfm_form)
 }
 
-fn params(settings: &ChannelSettings) -> Result<&WfmParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Wfm(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "wfm channel got {} params",
-            other.type_id()
-        ))),
+/// The channel filter also takes the last halving of the rate: the converter delivers twice
+/// [`DESCRIPTOR`]'s rate and guards only its band, and this one filter keeps the band and
+/// stops everything that would fold onto it as deep as the converter would have.
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::Lowpass {
+        taps: CHANNEL_TAPS,
+        cutoff_hz: DESCRIPTOR.bandwidth_hz / 2.0,
+        decimation: CHANNEL_DECIMATION,
+        stopband_db: Some(STOPBAND_DB),
     }
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    let cutoff = DESCRIPTOR.bandwidth_hz / 2.0 / DESCRIPTOR.input_rate_hz;
-    ChannelFilter::Symmetric(Decimator::new(&design_lowpass(CHANNEL_TAPS, cutoff), 1))
+fn deemphasis(p: &WfmParams) -> Deemphasis {
+    Deemphasis::new(f64::from(AUDIO_RATE), p.deemphasis_us)
 }
 
-fn deemphasis(p: &WfmParams) -> Result<Deemphasis, ChannelError> {
-    if !(p.deemphasis_us.is_finite() && p.deemphasis_us > 0.0) {
-        return Err(ChannelError::InvalidSettings(format!(
-            "wfm deemphasis must be positive, got {} µs",
-            p.deemphasis_us
-        )));
-    }
-    Ok(Deemphasis::new(f64::from(AUDIO_RATE), p.deemphasis_us))
+fn audio_taps(rate: f64) -> Vec<f32> {
+    design_lowpass(DECIM_TAPS, AUDIO_CUTOFF_HZ / rate)
 }
 
 fn audio_decimator(rate: f64) -> RealDecimator {
-    RealDecimator::new(
-        &design_lowpass(DECIM_TAPS, AUDIO_CUTOFF_HZ / rate),
+    RealDecimator::new(&audio_taps(rate), DECIM_FACTOR)
+}
+
+fn stereo_demux(rate: f64, rds: &RdsDecoder, deemphasis: Deemphasis) -> StereoDemux {
+    let mut demux = StereoDemux::new(
+        rate,
+        rds.baseband_rate(),
+        &audio_taps(rate),
         DECIM_FACTOR,
-    )
+        deemphasis,
+    );
+    demux.align(rds.pilot_turns());
+    demux
 }
 
-impl StereoDemux {
-    fn new(rate: f64, deemphasis: Deemphasis) -> Self {
-        Self {
-            pilot: Nco::new(PILOT_HZ as f32, rate as f32),
-            filter: ComplexOnePole::new(rate, PILOT_CUTOFF_HZ, PILOT_STAGES),
-            pll: Pll::new(
-                PILOT_LOOP_BW_HZ / rate,
-                FRAC_1_SQRT_2,
-                0.0,
-                PILOT_RANGE_HZ / rate,
-            ),
-            difference: Vec::new(),
-            side: Vec::new(),
-            decim: audio_decimator(rate),
-            deemphasis,
-            blend: 0.0,
-            blend_coeff: one_pole_coeff(f64::from(AUDIO_RATE), BLEND_TAU_S),
-            target: 0.0,
-        }
-    }
-
-    fn process(&mut self, composite: &[f32], sum: &[f32], out: &mut Vec<f32>) {
-        self.demodulate(composite);
-        self.decim.process(&self.difference, &mut self.side);
-        self.deemphasis.process(&mut self.side);
-
-        let lock = self.pll.lock();
-        if lock > LOCK_ON {
-            self.target = 1.0;
-        } else if lock < LOCK_OFF {
-            self.target = 0.0;
-        }
-        debug_assert_eq!(sum.len(), self.side.len(), "stereo paths drifted apart");
-        out.clear();
-        out.reserve(2 * sum.len());
-        for (&mid, &side) in sum.iter().zip(&self.side) {
-            self.blend += self.blend_coeff * (self.target - self.blend);
-            let side = side * self.blend;
-            out.push(mid + side);
-            out.push(mid - side);
-        }
-    }
-
-    fn demodulate(&mut self, composite: &[f32]) {
-        self.difference.clear();
-        self.difference.reserve(composite.len());
-        for &sample in composite {
-            let carrier = self.pilot.next_sample();
-            let baseband = self
-                .filter
-                .process(Complex::new(sample, 0.0) * carrier.conj());
-            let reference = self.pll.process(baseband);
-            let analytic = carrier * reference;
-            let subcarrier = analytic * analytic;
-            self.difference.push(-2.0 * subcarrier.im * sample);
-        }
-    }
-}
-
-impl ChannelRx for WfmChannel {
+impl NativeChannel for WfmChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let p = params(&settings)?;
-        let deemphasis = deemphasis(p)?;
+        let deemphasis = deemphasis(&p);
+        let block = ctx.largest_block;
+        let rds = RdsDecoder::new(ctx.input_rate).holding(block);
         Ok(Self {
-            demod: discriminator(ctx.input_rate),
+            demod: discriminator(ctx.input_rate).holding(block),
             decim: audio_decimator(ctx.input_rate),
-            demod_buf: Vec::new(),
-            sum: Vec::new(),
+            demod_buf: ctx.block(),
+            sum: ctx.block(),
             stereo: p
                 .stereo
-                .then(|| StereoDemux::new(ctx.input_rate, deemphasis.clone())),
+                .then(|| stereo_demux(ctx.input_rate, &rds, deemphasis.clone()).holding(block)),
             deemphasis,
-            rds: RdsDecoder::new(ctx.input_rate),
+            rds,
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for WfmChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let p = params(&settings)?;
-        let deemphasis = deemphasis(p)?;
+        let deemphasis = deemphasis(&p);
         self.deemphasis = deemphasis.clone();
         let rate = DESCRIPTOR.input_rate_hz;
         if p.stereo != self.stereo.is_some() {
             self.decim = audio_decimator(rate);
-            self.stereo = p.stereo.then(|| StereoDemux::new(rate, deemphasis));
+            self.stereo = p.stereo.then(|| stereo_demux(rate, &self.rds, deemphasis));
         } else if let Some(stereo) = &mut self.stereo {
             stereo.deemphasis = deemphasis;
         }
         Ok(())
     }
 
-    fn retuned(&mut self) {
-        self.rds.reset();
-    }
-
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
         self.demod.process(iq, &mut self.demod_buf);
-        self.rds.process(&self.demod_buf, &mut out.events);
+        let stereo = self.stereo.is_some();
+        self.rds.watch(out.symbols.wanted());
+        self.rds.process(&self.demod_buf, stereo, &mut out.events);
+        out.book(self.rds.lost());
+        self.rds.tap(&mut out.symbols);
         match &mut self.stereo {
             None => {
                 self.decim.process(&self.demod_buf, &mut out.audio_pcm);
@@ -219,7 +167,8 @@ impl ChannelRx for WfmChannel {
             Some(stereo) => {
                 self.decim.process(&self.demod_buf, &mut self.sum);
                 self.deemphasis.process(&mut self.sum);
-                stereo.process(&self.demod_buf, &self.sum, &mut out.audio_pcm);
+                let pilot = self.rds.pilot_baseband();
+                stereo.process(&self.demod_buf, pilot, &self.sum, &mut out.audio_pcm);
             }
         }
         clamp_full_scale(&mut out.audio_pcm);
@@ -229,19 +178,81 @@ impl ChannelRx for WfmChannel {
     }
 }
 
+const FM_BROADCAST: &[HzRange] = &[HzRange::mhz(76.0, 108.0)];
+
+fn wfm_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "FM broadcast",
+            &[Modulation::Fm],
+            HzRange::new(100_000.0, 220_000.0),
+            "wideband FM at broadcast deviation",
+        )
+        .deviation(HzRange::new(15_000.0, 80_000.0))
+        .on(FM_BROADCAST),
+    ]
+}
+
+fn wfm_trial() -> sdrmm_wire::SignalTrial {
+    sdrmm_wire::SignalTrial::proven_by(RdsUpdate::KIND)
+}
+
+/// The monitor records mono.
+fn wfm_tune(_signal: &sdrmm_wire::IdentSignal, p: &mut WfmParams) -> f64 {
+    p.stereo = false;
+    0.0
+}
+
+pub(crate) fn wfm_decoder() -> Native<WfmParams> {
+    let decoder = Native::new::<WfmChannel>(|_| {
+        let half = DESCRIPTOR.bandwidth_hz / 2.0;
+        (-half, half)
+    })
+    .filter(|_| Ok(channel_filter()))
+    .audio_channels(|p: &WfmParams| if p.stereo { 2 } else { 1 })
+    .signatures(wfm_signatures)
+    .tune(wfm_tune)
+    .trial(wfm_trial)
+    .form(wfm_form)
+    .kinds(wfm_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS).recipes(rds::synth::RECIPES),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn wfm_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new(
+            "deemphasis_us",
+            "De-emph",
+            Control::values(&DEEMPHASIS_US, |us| format!("{us} µs")),
+        )
+        .title("De-emphasis"),
+        SettingField::new("stereo", "Stereo", Control::Toggle)
+            .title("Decode the stereo pilot; mono is quieter on weak signals"),
+    ]
+}
+
+fn wfm_kinds() -> Vec<KindSpec> {
+    vec![rds::rds_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
-    use sdrmm_wire::{DecoderEvent, RdsUpdate, SsbParams};
+    use sdrmm_wire::{ChannelParams, DecoderEvent};
 
     use super::*;
-    use crate::{
-        synth::{
-            rds::{Station, transmission},
-            tone_audio,
-            wfm::transmission as stereo_transmission,
-        },
-        testutil::{dominant_tone, fm_iq, rms, run_ragged, settings, split_stereo, tone_power},
+    use crate::synth::{
+        rds::{Station, transmission},
+        wfm::transmission as stereo_transmission,
     };
+    use sdrmm_decoder_test_support::{
+        dominant_tone, fm_iq, rms, run_ragged, settings, split_stereo, tone_power,
+    };
+    use sdrmm_modem::synth::tone_audio;
 
     const RATE: f64 = 240_000.0;
     const RUN_SAMPLES: usize = 240_000;
@@ -249,26 +260,23 @@ mod tests {
     const RIGHT_HZ: f64 = 3_000.0;
 
     fn wfm_params(deemphasis_us: f32, stereo: bool) -> ChannelParams {
-        ChannelParams::Wfm(WfmParams {
+        ChannelParams::of(&WfmParams {
             deemphasis_us,
             stereo,
         })
+        .expect("wfm settings")
     }
 
     fn channel(deemphasis_us: f32) -> WfmChannel {
         WfmChannel::new(
-            ChannelCtx { input_rate: RATE },
+            ChannelCtx::at(RATE),
             settings(wfm_params(deemphasis_us, false)),
         )
         .unwrap()
     }
 
     fn stereo_channel() -> WfmChannel {
-        WfmChannel::new(
-            ChannelCtx { input_rate: RATE },
-            settings(wfm_params(50.0, true)),
-        )
-        .unwrap()
+        WfmChannel::new(ChannelCtx::at(RATE), settings(wfm_params(50.0, true))).unwrap()
     }
 
     fn two_tone_station(pilot: bool) -> Vec<Complex<f32>> {
@@ -315,8 +323,11 @@ mod tests {
     }
 
     fn last_update(events: &[DecoderEvent]) -> RdsUpdate {
-        match events.last() {
-            Some(DecoderEvent::Rds(update)) => update.clone(),
+        match events
+            .last()
+            .map(|event| (event, event.read::<RdsUpdate>()))
+        {
+            Some((_, Some(update))) => update,
             other => panic!("expected an rds update, got {other:?}"),
         }
     }
@@ -344,7 +355,11 @@ mod tests {
     #[test]
     fn apply_75_us_deemphasis_keeps_demodulating() {
         let mut chan = channel(50.0);
-        chan.apply(settings(wfm_params(75.0, false))).unwrap();
+        chan.apply(
+            settings(wfm_params(75.0, false)),
+            &mut ChannelOutputs::default(),
+        )
+        .unwrap();
         let audio = run_ragged(&mut chan, &fm_iq(RATE, 1_000.0, DEVIATION_HZ, 240_000));
         let (freq, ratio) = dominant_tone(&audio[2_000..14_000], f64::from(AUDIO_RATE));
         assert!((995.0..1_005.0).contains(&freq), "dominant {freq} Hz");
@@ -354,17 +369,18 @@ mod tests {
     #[test]
     fn mismatched_params_variant_is_rejected() {
         let mut chan = channel(50.0);
-        let err = chan.apply(settings(ChannelParams::Ssb(SsbParams::default())));
+        let err = chan.apply(
+            settings(ChannelParams::bare("ssb")),
+            &mut ChannelOutputs::default(),
+        );
         assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
     }
 
     #[test]
     fn wrong_input_rate_is_rejected() {
         let built = WfmChannel::new(
-            ChannelCtx {
-                input_rate: 48_000.0,
-            },
-            settings(ChannelParams::Wfm(WfmParams::default())),
+            ChannelCtx::at(48_000.0),
+            settings(ChannelParams::of(&WfmParams::default()).expect("wfm settings")),
         );
         assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
@@ -409,7 +425,11 @@ mod tests {
         let before = last_update(&events);
         assert_eq!(before.ps.as_deref(), Some("WFM+RDS"));
 
-        chan.apply(settings(wfm_params(75.0, false))).unwrap();
+        chan.apply(
+            settings(wfm_params(75.0, false)),
+            &mut ChannelOutputs::default(),
+        )
+        .unwrap();
 
         let renamed = Station {
             ps: "RENAMED".to_owned(),
@@ -434,7 +454,9 @@ mod tests {
         assert_eq!(before.ps.as_deref(), Some("WFM+RDS"));
         assert!(before.groups >= 5, "groups accreted: {}", before.groups);
 
-        chan.retuned();
+        sdrmm_decoder_test_support::retune(&mut chan, &mut ChannelOutputs::default(), || {
+            channel(50.0)
+        });
 
         let (_, events) = run_collecting(&mut chan, &transmission(&station(), 3.5, None, RATE));
         let after = last_update(&events);
@@ -447,10 +469,7 @@ mod tests {
         );
         let first = events
             .iter()
-            .find_map(|e| match e {
-                DecoderEvent::Rds(u) => Some(u),
-                _ => None,
-            })
+            .find_map(DecoderEvent::read::<RdsUpdate>)
             .expect("the new station reports");
         assert!(
             first.groups >= 1,
@@ -518,7 +537,7 @@ mod tests {
         let mut chan = channel(50.0);
         let audio = run_ragged(&mut chan, &two_tone_station(true));
         let settled = &audio[audio.len() / 2..];
-        let pilot = tone_power(settled, PILOT_HZ, f64::from(AUDIO_RATE));
+        let pilot = tone_power(settled, 19_000.0, f64::from(AUDIO_RATE));
         assert!(pilot < 1e-6, "pilot share of the mono audio {pilot}");
     }
 
@@ -529,7 +548,11 @@ mod tests {
         let mono = run_ragged(&mut chan, &iq);
         assert_eq!(mono.len(), iq.len() / DECIM_FACTOR);
 
-        chan.apply(settings(wfm_params(50.0, true))).unwrap();
+        chan.apply(
+            settings(wfm_params(50.0, true)),
+            &mut ChannelOutputs::default(),
+        )
+        .unwrap();
         let audio = run_ragged(&mut chan, &iq);
         assert_eq!(audio.len(), 2 * (iq.len() / DECIM_FACTOR));
         let (left, _) = settled_channels(&audio);
@@ -537,7 +560,11 @@ mod tests {
             / tone_power(&left, RIGHT_HZ, f64::from(AUDIO_RATE));
         assert!(separation > 100.0, "separation after switching on");
 
-        chan.apply(settings(wfm_params(50.0, false))).unwrap();
+        chan.apply(
+            settings(wfm_params(50.0, false)),
+            &mut ChannelOutputs::default(),
+        )
+        .unwrap();
         let audio = run_ragged(&mut chan, &iq);
         assert_eq!(audio.len(), iq.len() / DECIM_FACTOR);
         let (freq, _) = dominant_tone(&audio[audio.len() / 2..], f64::from(AUDIO_RATE));

@@ -1,9 +1,13 @@
 use std::f64::consts::TAU;
 
 use num_complex::Complex;
+use sdrmm_dsp::math::complex::{cross_sum, narrow};
 
 use super::{modulator::long_training_time, params::OfdmParams};
 use crate::framesync::{RepetitionDetector, conj_product, rotor};
+
+/// Short-training periods a repetition metric needs: a window of all but two, plus the lag.
+pub(super) const MIN_SHORT_REPEATS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Acquisition {
@@ -29,16 +33,16 @@ impl PreambleSync {
     pub fn new(params: &OfdmParams) -> Self {
         let preamble = params.preamble();
         let period = preamble.short_period(params.fft());
-        assert!(
-            preamble.short_repeats >= 3,
+        debug_assert!(
+            preamble.short_repeats >= MIN_SHORT_REPEATS,
             "a repetition metric needs at least three short-training periods, got {}",
             preamble.short_repeats
         );
         Self {
             fft: params.fft(),
             period,
-            window: (preamble.short_repeats - 2) * period,
-            short_samples: preamble.short_repeats * period,
+            window: (preamble.short_repeats - (MIN_SHORT_REPEATS - 1)) * period,
+            short_samples: preamble.short_samples(params.fft()),
             long_guard: preamble.long_guard,
             long_repeats: preamble.long_repeats,
             ltf: long_training_time(params),
@@ -59,8 +63,26 @@ impl PreambleSync {
 
     #[must_use]
     pub fn acquire(&self, x: &[Complex<f32>], search: usize) -> Option<Acquisition> {
+        let mut derotated = Vec::new();
+        let mut scores = Vec::new();
+        self.acquire_into(x, search, &mut derotated, &mut scores)
+    }
+
+    pub(super) fn scratch_sizes(&self) -> (usize, usize) {
+        let span = self.short_samples + self.long_guard + self.period;
+        (span + 2 * self.fft, span + 1 + self.fft)
+    }
+
+    #[must_use]
+    pub(super) fn acquire_into(
+        &self,
+        x: &[Complex<f32>],
+        search: usize,
+        derotated: &mut Vec<Complex<f32>>,
+        scores: &mut Vec<f64>,
+    ) -> Option<Acquisition> {
         let (plateau, coarse, metric) = self.detect(x, search)?;
-        let long_start = self.locate_long(x, plateau, coarse)?;
+        let long_start = self.locate_long(x, plateau, coarse, derotated, scores)?;
         let cfo = self.fine_cfo(x, long_start, coarse);
         Some(Acquisition {
             long_start,
@@ -70,27 +92,55 @@ impl PreambleSync {
         })
     }
 
-    fn locate_long(&self, x: &[Complex<f32>], from: usize, cfo: f64) -> Option<usize> {
+    fn locate_long(
+        &self,
+        x: &[Complex<f32>],
+        from: usize,
+        cfo: f64,
+        derotated: &mut Vec<Complex<f32>>,
+        scores: &mut Vec<f64>,
+    ) -> Option<usize> {
         let span = self.short_samples + self.long_guard + self.period;
         let last = (from + span).min(x.len().checked_sub(2 * self.fft)?);
-        let mut best = (from, f64::NEG_INFINITY);
-        for t in from..=last {
-            let score =
-                self.correlate(x, t, cfo).norm() + self.correlate(x, t + self.fft, cfo).norm();
+        let search_count = last.checked_sub(from)? + 1;
+        let total = search_count + 2 * self.fft - 1;
+        let slice = &x[from..from + total];
+        derotated.clear();
+        let signal = if cfo == 0.0 {
+            slice
+        } else {
+            derotated.reserve(total);
+            let (mut rot, step) = rotor(cfo, from);
+            for &s in slice {
+                derotated.push(s * narrow(rot));
+                rot *= step;
+            }
+            derotated.as_slice()
+        };
+        let score_count = search_count + self.fft;
+        scores.clear();
+        scores.reserve(score_count);
+        for offset in 0..score_count {
+            scores.push(cross_sum(&signal[offset..offset + self.fft], &self.ltf).norm());
+        }
+        let mut best = (0usize, f64::NEG_INFINITY);
+        for i in 0..search_count {
+            let score = scores[i] + scores[i + self.fft];
             if score > best.1 {
-                best = (t, score);
+                best = (i, score);
             }
         }
-        Some(best.0)
+        Some(from + best.0)
     }
 
+    #[cfg(test)]
     fn correlate(&self, x: &[Complex<f32>], t: usize, cfo: f64) -> Complex<f64> {
+        use sdrmm_dsp::math::complex::widen;
         let mut acc = Complex::new(0.0f64, 0.0);
         let (mut rot, step) = rotor(cfo, t);
         for (n, &tap) in self.ltf.iter().enumerate() {
             let Some(&sample) = x.get(t + n) else { break };
-            let y = Complex::new(f64::from(sample.re), f64::from(sample.im)) * rot;
-            acc += y * Complex::new(f64::from(tap.re), -f64::from(tap.im));
+            acc += widen(sample) * rot * widen(tap).conj();
             rot *= step;
         }
         acc
@@ -119,31 +169,13 @@ mod tests {
     };
 
     use super::*;
-    use crate::ofdm::modulator::OfdmMod;
-
-    fn points(n: usize, seed: u32) -> Vec<Complex<f32>> {
-        let mut state = seed | 1;
-        (0..n)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                Complex::new(
-                    if state & 1 == 0 { 1.0 } else { -1.0 },
-                    if state & 2 == 0 { 1.0 } else { -1.0 },
-                ) * std::f32::consts::FRAC_1_SQRT_2
-            })
-            .collect()
-    }
+    use crate::{ofdm::modulator::OfdmMod, testutil::qpsk};
 
     fn burst(lead: usize, symbols: usize, cfo_cycles: f64) -> Vec<Complex<f32>> {
         let params = OfdmParams::wifi_like();
         let mut m = OfdmMod::new(params.clone());
         let mut wave = vec![Complex::new(0.0, 0.0); lead];
-        m.frame(
-            &points(params.data_subcarriers() * symbols, 0x0f4),
-            &mut wave,
-        );
+        m.frame(&qpsk(params.data_subcarriers() * symbols, 0x0f4), &mut wave);
         if cfo_cycles != 0.0 {
             Cfo::from_cycles_per_sample(cfo_cycles).apply(&mut wave, &mut Rng::new(0));
         }
@@ -225,6 +257,32 @@ mod tests {
             }
         }
         assert_eq!(placed, 20, "{placed} of 20 frames placed exactly");
+    }
+
+    #[test]
+    fn a_plateau_too_close_to_the_end_finds_no_long_training() {
+        let wifi = OfdmParams::wifi_like();
+        let preamble = crate::ofdm::Preamble {
+            short_repeats: 5,
+            ..wifi.preamble()
+        };
+        let params = OfdmParams::new(
+            wifi.cp(),
+            wifi.map().clone(),
+            wifi.pilot_pattern().clone(),
+            preamble,
+            crate::ofdm::Domain::Complex,
+        )
+        .unwrap();
+        let s = PreambleSync::new(&params);
+        let period = preamble.short_period(params.fft());
+        let mut x = vec![Complex::new(0.0f32, 0.0); 200];
+        let tail = x.len() - s.window - period;
+        for (n, sample) in x[tail..].iter_mut().enumerate() {
+            *sample = Complex::from_polar(1.0, TAU as f32 * n as f32 / period as f32);
+        }
+        assert_eq!(s.detect(&x, x.len()).map(|found| found.0), Some(tail));
+        assert_eq!(s.acquire(&x, x.len()), None);
     }
 
     #[test]

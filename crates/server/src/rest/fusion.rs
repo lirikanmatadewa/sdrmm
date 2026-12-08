@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    ApiError, AppError, AppState, DfFusionView, Json, OpenApiRouter, Path, State, StatusCode,
+    routes,
+};
 use crate::df_fusion::NoTriangulation;
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
@@ -15,18 +18,18 @@ impl From<NoTriangulation> for AppError {
     get, path = "/api/fusion/{node}",
     params(("node" = String, Path, description = "Triangulation node id")),
     responses(
-        (status = 200, description = "Where the bearings so far say the transmitter is", body = DfFusionState),
+        (status = 200, description = "Where the bearings so far say the transmitter is", body = DfFusionView),
         (status = 404, description = "No triangulation with that id", body = ApiError),
     ),
 )]
 pub(super) async fn get_fusion(
     State(state): State<AppState>,
     Path(node): Path<String>,
-) -> Result<Json<DfFusionState>, AppError> {
+) -> Result<Json<DfFusionView>, AppError> {
     state
         .fusion
         .state(&node)
-        .map(Json)
+        .map(|fused| Json(fused.into()))
         .ok_or_else(|| NoTriangulation(node).into())
 }
 

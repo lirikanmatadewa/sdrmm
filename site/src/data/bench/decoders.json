@@ -1,8 +1,8 @@
 {
   "machine": {
     "cpu": "Apple M4 Max",
-    "os": "macOS 27.0.1",
-    "date": "2026-10-06"
+    "os": "macOS 27.2.1",
+    "date": "2026-11-22"
   },
   "groups": [
     {
@@ -13,19 +13,19 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 68.50558491781044
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 81.05369807497466
         },
         {
           "tool": "dump1090-fa",
           "version": "11.1",
-          "value": 74.48290244974268
+          "value": 79.61403117685461
         },
         {
           "tool": "readsb",
-          "version": "3.16.17",
-          "value": 77.46713456815942
+          "version": "3.16.21",
+          "value": 79.8830512130241
         }
       ]
     },
@@ -38,8 +38,8 @@
       "note": "48 runs, SNR 20 to -5 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 67.7579365079365
         },
         {
@@ -49,7 +49,7 @@
         },
         {
           "tool": "readsb",
-          "version": "3.16.17",
+          "version": "3.16.21",
           "value": 56.25
         }
       ]
@@ -62,14 +62,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 182.3812439479947
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 215.2064150555527
         },
         {
           "tool": "AIS-catcher",
           "version": "0.70",
-          "value": 154.46354429380744
+          "value": 158.31286949212748
         }
       ]
     },
@@ -82,8 +82,8 @@
       "note": "48 runs, SNR -2 to -12 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 54.166666666666664
         },
         {
@@ -101,19 +101,19 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 830.8817770258635
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 1010.362496904586
         },
         {
           "tool": "Dire Wolf",
           "version": "1.8.1",
-          "value": 34.20759698741488
+          "value": 33.93441517376571
         },
         {
           "tool": "multimon-ng",
           "version": "1.6.2",
-          "value": 6917.506712696023
+          "value": 7262.320696514959
         }
       ]
     },
@@ -126,14 +126,14 @@
       "note": "48 runs, SNR 5 to -10 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 81.25
         },
         {
           "tool": "Dire Wolf",
           "version": "1.8.1",
-          "value": 81.25
+          "value": 77.08333333333333
         },
         {
           "tool": "multimon-ng",
@@ -150,14 +150,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 972.0894847048572
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 1061.2842451016118
         },
         {
           "tool": "multimon-ng",
           "version": "1.6.2",
-          "value": 19142.3179160001
+          "value": 18184.099953540263
         }
       ]
     },
@@ -170,8 +170,8 @@
       "note": "48 runs, SNR 5 to -20 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 72.91666666666667
         },
         {
@@ -189,14 +189,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 786.0639257681324
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 824.8160214817242
         },
         {
           "tool": "multimon-ng",
           "version": "1.6.2",
-          "value": 5022.048032765982
+          "value": 4794.816572902104
         }
       ]
     },
@@ -209,9 +209,9 @@
       "note": "48 runs, SNR 45 to 20 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 91.66666666666667
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 89.58333333333333
         },
         {
           "tool": "multimon-ng",
@@ -228,14 +228,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 468.42576154318095
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 488.52774023351554
         },
         {
           "tool": "multimon-ng",
           "version": "1.6.2",
-          "value": 3494.752047342363
+          "value": 3589.2036753444827
         }
       ]
     },
@@ -248,8 +248,8 @@
       "note": "48 runs, SNR 5 to -10 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 70.83333333333333
         },
         {
@@ -267,8 +267,8 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 2.0
         },
         {
@@ -286,14 +286,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 2350.0070254320185
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 2715.8567059693823
         },
         {
           "tool": "acarsdec",
           "version": "3.7",
-          "value": 4333.338131359809
+          "value": 4239.364623378779
         }
       ]
     },
@@ -306,14 +306,14 @@
       "note": "48 runs, SNR 30 to 5 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 51.041666666666664
         },
         {
           "tool": "acarsdec",
           "version": "3.7",
-          "value": 40.625
+          "value": 56.25
         }
       ]
     },
@@ -323,11 +323,11 @@
       "title": "FT8 decodes",
       "unit": "msgs",
       "better": "higher",
-      "note": "Two SDR-- decodes are unconfirmed.",
+      "note": "Two SDRmm decodes are unconfirmed.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 21.0
         },
         {
@@ -343,17 +343,17 @@
       "title": "FT8 speed",
       "unit": "× realtime",
       "better": "higher",
-      "note": "SDR-- re-decodes overlapping windows.",
+      "note": "SDRmm re-decodes overlapping windows.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 45.538446592510034
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 50.50658100750524
         },
         {
           "tool": "ft8_lib",
           "version": "9fec6ca",
-          "value": 1151.2779184892524
+          "value": 1161.0805789924902
         }
       ]
     },
@@ -366,8 +366,8 @@
       "note": "48 runs, SNR 20 to -5 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 55.8531746031746
         },
         {
@@ -386,9 +386,9 @@
       "note": "Counts frames carrying the call's addresses.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 5.0
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 6.0
         },
         {
           "tool": "dsd-fme",
@@ -405,14 +405,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 368.7324520707938
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 465.31431525805573
         },
         {
           "tool": "dsd-fme",
           "version": "4fe32db",
-          "value": 33.472839962633095
+          "value": 33.47386522502987
         }
       ]
     },
@@ -425,9 +425,9 @@
       "note": "48 runs, SNR 20 to 0 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 80.83333333333333
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 90.97222222222223
         },
         {
           "tool": "dsd-fme",
@@ -444,14 +444,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 424.1175322955578
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 596.3991769547232
         },
         {
           "tool": "dsd-fme",
           "version": "4fe32db",
-          "value": 42.04270267955447
+          "value": 41.251789180338385
         }
       ]
     },
@@ -464,8 +464,8 @@
       "note": "48 runs, SNR 15 to -10 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 66.66666666666667
         },
         {
@@ -483,14 +483,14 @@
       "better": "higher",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
-          "value": 383.9818666197497
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 528.1775046670773
         },
         {
           "tool": "dsd-fme",
           "version": "4fe32db",
-          "value": 53.075089236861764
+          "value": 51.85569695869182
         }
       ]
     },
@@ -503,14 +503,424 @@
       "note": "48 runs, SNR 25 to 0 dB.",
       "results": [
         {
-          "tool": "SDR--",
-          "version": "2.1.0-8-gee242c51-dirty",
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
           "value": 83.33333333333333
         },
         {
           "tool": "dsd-fme",
           "version": "4fe32db",
           "value": 68.75
+        }
+      ]
+    },
+    {
+      "id": "p25-speed",
+      "subject": "P25",
+      "title": "P25 speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 611.2569138729102
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 53.87910663239966
+        }
+      ]
+    },
+    {
+      "id": "p25-noise",
+      "subject": "P25",
+      "title": "P25 in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 20 to 0 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 84.89583333333333
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 77.08333333333333
+        }
+      ]
+    },
+    {
+      "id": "m17-speed",
+      "subject": "M17",
+      "title": "M17 speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 532.8478908559779
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 62.57226995190961
+        }
+      ]
+    },
+    {
+      "id": "m17-noise",
+      "subject": "M17",
+      "title": "M17 in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 20 to 0 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 98.69791666666667
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 51.785714285714285
+        }
+      ]
+    },
+    {
+      "id": "dstar-speed",
+      "subject": "D-STAR",
+      "title": "D-STAR speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 191.30673303360788
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 58.180227471565765
+        }
+      ]
+    },
+    {
+      "id": "dstar-noise",
+      "subject": "D-STAR",
+      "title": "D-STAR in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 20 to 0 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 95.57291666666667
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 83.33333333333333
+        }
+      ]
+    },
+    {
+      "id": "dpmr-speed",
+      "subject": "dPMR",
+      "title": "dPMR speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 622.0021546805781
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 51.34506889847299
+        }
+      ]
+    },
+    {
+      "id": "dpmr-noise",
+      "subject": "dPMR",
+      "title": "dPMR in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 20 to 0 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 91.66666666666667
+        },
+        {
+          "tool": "dsd-fme",
+          "version": "4fe32db",
+          "value": 86.80555555555556
+        }
+      ]
+    },
+    {
+      "id": "zvei-speed",
+      "subject": "ZVEI",
+      "title": "ZVEI speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 365.43027193707326
+        },
+        {
+          "tool": "multimon-ng",
+          "version": "1.6.2",
+          "value": 3520.8873151910166
+        }
+      ]
+    },
+    {
+      "id": "zvei-noise",
+      "subject": "ZVEI",
+      "title": "ZVEI in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 5 to -10 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 66.66666666666667
+        },
+        {
+          "tool": "multimon-ng",
+          "version": "1.6.2",
+          "value": 33.333333333333336
+        }
+      ]
+    },
+    {
+      "id": "uat-speed",
+      "subject": "UAT",
+      "title": "UAT speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 135.02879013871637
+        },
+        {
+          "tool": "dump978-fa",
+          "version": "11.1",
+          "value": 85.27737908465956
+        }
+      ]
+    },
+    {
+      "id": "uat-noise",
+      "subject": "UAT",
+      "title": "UAT in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 12 to 2 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 58.75
+        },
+        {
+          "tool": "dump978-fa",
+          "version": "11.1",
+          "value": 58.75
+        }
+      ]
+    },
+    {
+      "id": "rtty-speed",
+      "subject": "RTTY",
+      "title": "RTTY speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 4174.008059516626
+        },
+        {
+          "tool": "minimodem",
+          "version": "0.24",
+          "value": 2070.2333852651404
+        }
+      ]
+    },
+    {
+      "id": "rtty-noise",
+      "subject": "RTTY",
+      "title": "RTTY in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR -10 to -30 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 30.833333333333332
+        },
+        {
+          "tool": "minimodem",
+          "version": "0.24",
+          "value": 52.916666666666664
+        }
+      ]
+    },
+    {
+      "id": "morse-speed",
+      "subject": "Morse",
+      "title": "Morse speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 4318.71357467992
+        },
+        {
+          "tool": "multimon-ng",
+          "version": "1.6.2",
+          "value": 7657.841140529191
+        }
+      ]
+    },
+    {
+      "id": "morse-noise",
+      "subject": "Morse",
+      "title": "Morse in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR -6 to -21 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 36.458333333333336
+        },
+        {
+          "tool": "multimon-ng",
+          "version": "1.6.2",
+          "value": 58.854166666666664
+        }
+      ]
+    },
+    {
+      "id": "rds-speed",
+      "subject": "RDS",
+      "title": "RDS speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "note": "SDRmm also demodulates the FM and stereo audio.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 213.55115551195385
+        },
+        {
+          "tool": "redsea",
+          "version": "1.3.1",
+          "value": 337.6542525970605
+        }
+      ]
+    },
+    {
+      "id": "rds-noise",
+      "subject": "RDS",
+      "title": "RDS in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 12 to 2 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 69.44444444444444
+        },
+        {
+          "tool": "redsea",
+          "version": "1.3.1",
+          "value": 69.44444444444444
+        }
+      ]
+    },
+    {
+      "id": "ism-decodes",
+      "subject": "ISM sensors",
+      "title": "ISM sensors decodes",
+      "unit": "msgs",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 20.0
+        },
+        {
+          "tool": "rtl_433",
+          "version": "25.12",
+          "value": 20.0
+        }
+      ]
+    },
+    {
+      "id": "ism-speed",
+      "subject": "ISM sensors",
+      "title": "ISM sensors speed",
+      "unit": "× realtime",
+      "better": "higher",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 356.3465631792157
+        },
+        {
+          "tool": "rtl_433",
+          "version": "25.12",
+          "value": 337.29188373130046
+        }
+      ]
+    },
+    {
+      "id": "ism-noise",
+      "subject": "ISM sensors",
+      "title": "ISM sensors in noise",
+      "unit": "% decoded",
+      "better": "higher",
+      "note": "48 runs, SNR 12 to -3 dB.",
+      "results": [
+        {
+          "tool": "SDRmm",
+          "version": "2.4.4-51-gde5f4012-dirty",
+          "value": 62.291666666666664
+        },
+        {
+          "tool": "rtl_433",
+          "version": "25.12",
+          "value": 70.83333333333333
         }
       ]
     }

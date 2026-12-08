@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  adoptSignInResult,
   adoptUrlToken,
   getToken,
-  loginRedirect,
   onTokenRejected,
   rejectToken,
   resetTokenCache,
@@ -103,21 +103,6 @@ describe("rejectToken", () => {
   });
 });
 
-describe("loginRedirect", () => {
-  const login = "https://app.sdrmm.com/open/abc";
-
-  it("sends a tokenless visitor to the app that can grant a token", () => {
-    expect(loginRedirect({ token_required: true, login_url: login }, false)).toBe(login);
-  });
-
-  it("stays put with a token, without a login URL, or when no token is needed", () => {
-    expect(loginRedirect({ token_required: true, login_url: login }, true)).toBeNull();
-    expect(loginRedirect({ token_required: true }, false)).toBeNull();
-    expect(loginRedirect({ token_required: false, login_url: login }, false)).toBeNull();
-    expect(loginRedirect(undefined, false)).toBeNull();
-  });
-});
-
 function page(href: string) {
   const location = { href } as Location;
   const history = {
@@ -144,5 +129,19 @@ describe("adoptUrlToken", () => {
     adoptUrlToken(location, history);
     expect(getToken()).toBe("saved");
     expect(location.href).toBe("https://abc.sdrmm.link/");
+  });
+});
+
+describe("adoptSignInResult", () => {
+  it("takes the outcome out of the URL", () => {
+    const { location, history } = page("https://sdr.example/?sign_in=denied&x=1");
+    expect(adoptSignInResult(location, history)).toBe("denied");
+    expect(location.href).toBe("https://sdr.example/?x=1");
+  });
+
+  it("leaves a URL without one alone", () => {
+    const { location, history } = page("https://sdr.example/");
+    expect(adoptSignInResult(location, history)).toBeNull();
+    expect(location.href).toBe("https://sdr.example/");
   });
 });

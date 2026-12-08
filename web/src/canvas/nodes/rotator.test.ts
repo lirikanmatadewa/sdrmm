@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { aimLabel, elevationMax, parsedBaud, rotctldLink, serialLink, withRange } from "./rotator";
+import type { PatchNode } from "../../lib/types";
+import {
+  aimLabel,
+  elevationMax,
+  flipped,
+  leadLabel,
+  parsedBaud,
+  rotctldLink,
+  serialLink,
+  VIRTUAL_LINK,
+  winegardLink,
+  withRange,
+} from "./rotator";
 
 describe("aimLabel", () => {
   it("names the bearing and the elevation", () => {
@@ -19,6 +31,20 @@ describe("elevationMax", () => {
     expect(elevationMax("azimuth_elevation", false)).toBe(90);
     expect(elevationMax("azimuth_elevation", true)).toBe(180);
     expect(elevationMax("azimuth", true)).toBe(0);
+  });
+});
+
+describe("flipped", () => {
+  it("stays off for a mount whose elevation cannot pass level", () => {
+    const flip = { tolerance_deg: 2, flip: true };
+    expect(flipped({ ...flip, link: { type: "gs232", device: "/dev/ttyUSB0", baud: 9_600 } })).toBe(
+      true,
+    );
+    expect(
+      flipped({ ...flip, link: { type: "winegard", device: "/dev/ttyUSB0", baud: 57_600 } }),
+    ).toBe(false);
+    expect(flipped({ ...flip, link: VIRTUAL_LINK })).toBe(true);
+    expect(flipped({ tolerance_deg: 2 })).toBe(false);
   });
 });
 
@@ -47,6 +73,11 @@ describe("links", () => {
       device: "/dev/ttyUSB0",
       baud: 9_600,
     });
+    expect(winegardLink("/dev/ttyUSB0")).toEqual({
+      type: "winegard",
+      device: "/dev/ttyUSB0",
+      baud: 57_600,
+    });
     expect(rotctldLink()).toEqual({ type: "rotctld", address: "127.0.0.1:4533" });
   });
 
@@ -54,5 +85,16 @@ describe("links", () => {
     expect(parsedBaud("9600")).toBe(9_600);
     expect(parsedBaud("96.5")).toBeNull();
     expect(parsedBaud("12")).toBeNull();
+  });
+});
+
+describe("leadLabel", () => {
+  const nodes = [{ id: "scan", label: "Roof sweep" }] as unknown as PatchNode[];
+
+  it("names the target, then the node, then its id", () => {
+    expect(leadLabel({ node: "sat", name: "NOAA 19" }, nodes)).toBe("NOAA 19");
+    expect(leadLabel({ node: "scan" }, nodes)).toBe("Roof sweep");
+    expect(leadLabel({ node: "aim" }, nodes)).toBe("aim");
+    expect(leadLabel(null, nodes)).toBeNull();
   });
 });

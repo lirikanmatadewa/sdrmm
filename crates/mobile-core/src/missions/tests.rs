@@ -155,6 +155,7 @@ fn radar_frame(stream_id: u16) -> Vec<u8> {
     }
     .frame()
     .encode()
+    .expect("frame")
 }
 
 fn grid_frame(stream_id: u16) -> Vec<u8> {
@@ -175,6 +176,7 @@ fn grid_frame(stream_id: u16) -> Vec<u8> {
     }
     .frame()
     .encode()
+    .expect("frame")
 }
 
 #[test]
@@ -438,15 +440,25 @@ fn link_down_marks_radar_stale_and_live_seeds_again() {
     }));
 }
 
+/// A processor's update as the server sends it.
+fn update(node: &str, type_id: &str, reading: &impl serde::Serialize) -> ServerEvent {
+    ServerEvent::ProcessorUpdate {
+        node: node.to_owned(),
+        reading: Box::new(ProcessorReading {
+            type_id: type_id.to_owned(),
+            reading: serde_json::to_value(reading).expect("reading serializes"),
+        }),
+        status: Box::default(),
+        view: Box::default(),
+    }
+}
+
 #[test]
 fn radar_readings_refresh_and_go_stale_after_5_s() {
     let mut reducer = listed(vec![radar("pr1")]);
     reducer.handle(Input::Open("pr1".to_owned()), T0);
     let fresh = reducer.handle(
-        event(ServerEvent::ProcessorUpdate {
-            node: "pr1".to_owned(),
-            reading: Box::new(ProcessorReading::PassiveRadar(RadarUpdate::default())),
-        }),
+        event(update("pr1", "passive_radar", &RadarUpdate::default())),
         T0,
     );
     assert!(matches!(emitted(&fresh).as_slice(), [CoreEvent::Radar { view }] if !view.stale));
@@ -740,10 +752,10 @@ fn a_df_reading_projects_and_retargets_once() {
         T0,
     );
     let fusion = |north_m| {
-        event(ServerEvent::DfFusionUpdate {
-            node: "tri1".to_owned(),
-            state: Box::new(fused(NavTargetKind::Probe, north_m)),
-        })
+        event(ServerEvent::fusion_update(
+            "tri1".to_owned(),
+            fused(NavTargetKind::Probe, north_m),
+        ))
     };
     let first = reducer.handle(fusion(2_000.0), T0 + 1_000);
     let retargets = |effects: &[Effect]| {
@@ -765,13 +777,7 @@ fn a_df_reading_projects_and_retargets_once() {
         azimuth_deg: Some(10.0),
         ..DfReading::default()
     };
-    let effects = reducer.handle(
-        event(ServerEvent::ProcessorUpdate {
-            node: "df1".to_owned(),
-            reading: Box::new(ProcessorReading::Df(reading)),
-        }),
-        T0 + 41_000,
-    );
+    let effects = reducer.handle(event(update("df1", "df", &reading)), T0 + 41_000);
     let view = emitted(&effects)
         .into_iter()
         .find_map(|event| match event {
@@ -919,6 +925,7 @@ impl Api for FakeApi {
                 device_sets: Vec::new(),
                 trunk_systems: Vec::new(),
                 arrays: Vec::new(),
+                node_streams: Vec::new(),
                 revision: 1,
             })
         })
@@ -927,6 +934,19 @@ impl Api for FakeApi {
     fn unpair(&self) -> BoxFuture<'_, Result<(), crate::link::rest::RestError>> {
         Box::pin(async { Ok(()) })
     }
+}
+
+#[test]
+fn opening_echoes_the_mission_before_the_loop_answers() {
+    let (input, _inputs) = mpsc::unbounded_channel();
+    let hub = MissionHub {
+        input,
+        shared: Arc::new(Mutex::new(Shared::default())),
+    };
+    hub.open(Some("ghost".to_owned()));
+    assert_eq!(hub.shared().open.as_deref(), Some("ghost"));
+    hub.open(None);
+    assert_eq!(hub.shared().open, None);
 }
 
 #[test]
@@ -941,6 +961,7 @@ fn the_hub_fetches_missions_when_live_and_publishes_its_state() {
     let hub = start(
         &runtime,
         MissionWires {
+            clock: crate::clock::PhoneClock::system(),
             events: events.clone(),
             inbound,
             pose,
@@ -954,7 +975,7 @@ fn the_hub_fetches_missions_when_live_and_publishes_its_state() {
         "Shack".to_owned(),
         PHONE.to_owned(),
         "127.0.0.1:8443".to_owned(),
-        api.clone(),
+        api,
     ));
     inbound_tx
         .try_send(Inbound::Live(session))
@@ -973,7 +994,6 @@ fn the_hub_fetches_missions_when_live_and_publishes_its_state() {
     }
     assert!(activity_rx.borrow().mission_open);
     hub.open(Some("ghost".to_owned()));
-    assert_eq!(hub.shared().open.as_deref(), Some("ghost"));
     while hub.shared().open.as_deref() == Some("ghost") && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

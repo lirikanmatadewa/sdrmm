@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ChannelInfo, DeviceSet, PatchGraph, PatchNode } from "../../lib/types";
 import { renderFace } from "../../test/faceHarness";
 import { deviceSet, placed } from "../../test/fixtures";
+import { PROBE_CATALOG } from "../../test/kinds";
 import { resolvedBy } from "../../test/recorded";
 import { resolvedNodeOf, resolvedPatch, resolvedPort } from "../../test/resolved";
 import { ChannelFace } from "./ChannelFace";
@@ -14,14 +15,13 @@ const OUTPUT: PatchNode = placed("out", {
   data: { target: { service: "desktop" } },
 });
 const DECODER = placed("nfm", { kind: "channel", data: { channel_type: "nfm" } });
-const WIRE_IN = "Wire events in";
 
 function call(id: number): ChannelInfo {
   return {
     id,
     node: "trunk",
     stream: 0,
-    settings: { frequency_hz: 451_000_000, params: { type: "dmr", settings: {} } as never },
+    settings: { frequency_hz: 451_000_000, params: { type: "digital", settings: {} } },
   };
 }
 
@@ -42,15 +42,15 @@ describe("faces read the resolved patch", () => {
       nodes: [OUTPUT, DECODER],
       edges: [{ from: { node: "nfm", port: "events" }, to: { node: "out", port: "events" } }],
     };
-    expect(
-      renderFace(EventOutputFace, OUTPUT, { graph: drawn, resolved: fedOutput([]) }),
-    ).toContain(WIRE_IN);
+    expect(renderFace(EventOutputFace, OUTPUT, { graph: drawn, resolved: fedOutput([]) })).toMatch(
+      />Feeds<\/dt><dd[^>]*>0</,
+    );
     expect(
       renderFace(EventOutputFace, OUTPUT, {
         graph: { nodes: [OUTPUT], edges: [] },
         resolved: fedOutput(["nfm"]),
       }),
-    ).not.toContain(WIRE_IN);
+    ).toMatch(/>Feeds<\/dt><dd[^>]*>1</);
   });
 
   it("marks a node with the problems the server found", () => {
@@ -115,7 +115,7 @@ describe("faces read the resolved patch", () => {
       id: 3,
       node: "nfm",
       stream: 0,
-      settings: { frequency_hz: 118_000_000, params: { type: "nfm", settings: {} } as never },
+      settings: { frequency_hz: 118_000_000, params: { type: "nfm", settings: {} } },
     };
     const set = deviceSet({ channels: [live] });
     const wiring = {
@@ -142,17 +142,25 @@ describe("faces read the resolved patch", () => {
           {
             feeds: [
               { source: "sat", port: "events", payload: { type: "events", kinds: ["satellite"] } },
-              { source: "plane", port: "events", payload: { type: "events", kinds: ["adsb"] } },
+              {
+                source: "plane",
+                port: "events",
+                payload: { type: "events", kinds: ["probe_plane"] },
+              },
             ],
           },
         ),
       ]),
     ]);
-    const html = renderFace(EventFilterFace, filter, {
+    const harness = {
       graph: { nodes: [filter], edges: [] },
+      catalog: PROBE_CATALOG,
       resolved,
-    });
-    expect(html).toContain(`aria-label="Match Satellite events"`);
-    expect(html).toContain(`aria-label="Match ADS-B events"`);
+      inspected: true,
+    };
+    const face = renderFace(EventFilterFace, filter, harness);
+    expect(face).toContain(`aria-label="Match Satellite events"`);
+    expect(face).toContain(`aria-label="Match Probe plane events"`);
+    expect(face).not.toContain("every event");
   });
 });

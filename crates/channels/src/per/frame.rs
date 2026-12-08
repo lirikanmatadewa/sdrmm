@@ -1,10 +1,12 @@
-use sdrmm_dsp::{Prbs, PrbsSpec, crc16_msb_bits};
+use sdrmm_dsp::{Prbs, PrbsSpec, crc16_msb_bits, word_msb};
 
 pub(crate) const SYNC: u64 = 0x1ACF_FC1D;
 pub(crate) const SYNC_BITS: u32 = 32;
 pub(crate) const SEQUENCE_BITS: usize = 32;
 pub(crate) const CRC_BITS: usize = 16;
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const PREAMBLE_BITS: usize = 32;
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const TAIL_BITS: usize = 8;
 const CRC_POLY: u16 = 0x1021;
 const CRC_INIT: u16 = 0xFFFF;
@@ -32,8 +34,7 @@ fn crc(bits: &[bool]) -> u16 {
 }
 
 fn word(bits: &[bool]) -> u32 {
-    bits.iter()
-        .fold(0u32, |word, &bit| (word << 1) | u32::from(bit))
+    word_msb(bits) as u32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

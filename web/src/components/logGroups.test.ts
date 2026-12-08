@@ -8,11 +8,11 @@ function entry(id: number, freqHz: number, station: string | null): DecoderLogEn
     at: "2026-10-05T10:00:00Z",
     device_set: 0,
     channel: 0,
-    kind: "adsb",
+    kind: "probe",
     freq_hz: freqHz,
     station,
     summary: `row ${id}`,
-    event: { kind: "adsb", data: { icao: station ?? "", df: 17, raw: "" } },
+    event: { kind: "probe", data: {} },
   };
 }
 
@@ -30,6 +30,10 @@ function group(
     airtime_ms: airtimeMs,
     latest: entry(id, freqHz, `S${id}`),
   };
+}
+
+function heard(id: number, node: string): DecoderLogGroup {
+  return { ...group(id, 1, 1, ""), latest: { ...entry(id, 1, null), node } };
 }
 
 const groups = [
@@ -52,6 +56,16 @@ describe("grouped decoder log", () => {
     expect(
       groupRows([{ ...group(4, 1, 1, ""), latest: entry(4, 1, null) }], "station")[0]?.label,
     ).toBe("-");
+  });
+
+  it("labels and keys a group naming no station by the node that heard it", () => {
+    const rows = groupRows(
+      [heard(5, "pmr1"), heard(6, "pmr2")],
+      "station",
+      new Map([["pmr1", "PMR 1"]]),
+    );
+    expect(rows.map((row) => row.label)).toEqual(["PMR 1", "-"]);
+    expect(rows[0]?.key).not.toBe(rows[1]?.key);
   });
 
   it("sorts by frequency, hits or last heard", () => {

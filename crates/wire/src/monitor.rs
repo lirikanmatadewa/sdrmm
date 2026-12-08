@@ -118,11 +118,17 @@ pub struct Transmission {
     pub audio: Option<EventAudio>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What a transcriber heard in the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 impl Transmission {
     pub fn summary(&self) -> String {
         let state = self.state.label();
+        if self.state == TransmissionState::Problem {
+            return format!("{state} · {}", self.error.as_deref().unwrap_or("unknown"));
+        }
         let decoder = self
             .decoder
             .as_deref()
@@ -131,6 +137,12 @@ impl Transmission {
         if let Some(error) = &self.error {
             summary.push_str(" · ");
             summary.push_str(error);
+        }
+        if let Some(transcript) = self.transcript.as_deref().map(str::trim)
+            && !transcript.is_empty()
+        {
+            summary.push_str(" · ");
+            summary.push_str(transcript);
         }
         summary
     }

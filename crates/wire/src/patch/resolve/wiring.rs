@@ -29,11 +29,22 @@ pub fn wiring(graph: &PatchGraph, from: &PortRef, ctx: &ResolveCtx<'_>) -> Vec<W
         .iter()
         .map(|edge| WireVerdict {
             to: edge.to.clone(),
-            refusal: checks::refusal(&mut net, edge)
-                .map(|error| error.to_string())
-                .or_else(|| shared_clock(&net, edge).map(|refusal| refusal.text())),
+            refusal: refusal_in(&mut net, edge),
         })
         .collect()
+}
+
+#[must_use]
+pub fn wire_refusal(graph: &PatchGraph, edge: &PatchEdge, ctx: &ResolveCtx<'_>) -> Option<String> {
+    let mut net = Net::new(graph, ctx);
+    checks::wire(&mut net);
+    refusal_in(&mut net, edge)
+}
+
+fn refusal_in<'a>(net: &mut Net<'a>, edge: &'a PatchEdge) -> Option<String> {
+    checks::refusal(net, edge)
+        .map(|error| error.to_string())
+        .or_else(|| shared_clock(net, edge).map(|refusal| refusal.text()))
 }
 
 fn targets(net: &Net<'_>, from: &PortRef) -> Vec<PatchEdge> {
@@ -66,11 +77,10 @@ fn shared_clock(net: &Net<'_>, edge: &PatchEdge) -> Option<Refusal> {
     if !input.coherent || coherence(net, &edge.from.node)? != Coherence::None {
         return None;
     }
-    net.edges
+    net.wires_into(&edge.to.node)
         .iter()
         .any(|kept| {
-            kept.to.node == edge.to.node
-                && kept.from.node == edge.from.node
+            kept.from.node == edge.from.node
                 && net
                     .spec(&kept.to, PortDirection::In)
                     .is_some_and(|other| other.coherent)
@@ -79,6 +89,6 @@ fn shared_clock(net: &Net<'_>, edge: &PatchEdge) -> Option<Refusal> {
 }
 
 fn coherence(net: &Net<'_>, node: &str) -> Option<Coherence> {
-    let index = net.graph.nodes.iter().position(|found| found.id == node)?;
+    let index = net.index_of(node)?;
     net.coherence.get(index).copied().flatten()
 }

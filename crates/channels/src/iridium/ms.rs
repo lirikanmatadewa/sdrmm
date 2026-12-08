@@ -1,5 +1,8 @@
+use sdrmm_decoder::Tally;
+use sdrmm_dsp::{Parts, PartsId, Pending};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+
+use super::frame::bits_to_u32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MsFrame {
@@ -45,58 +48,70 @@ pub enum MsContent {
     },
 }
 
-fn int(bits: &[u8]) -> u32 {
-    bits.iter().fold(0u32, |v, &b| (v << 1) | b as u32)
+/// A messaging frame's header, read and checked, and the blocks of its body.
+struct Header<'a> {
+    block: u8,
+    frame: u8,
+    /// The group number, None for the acquisition group.
+    group: Option<u32>,
+    acq: Option<MsAcq>,
+    body: &'a [[u8; 21]],
 }
 
-pub fn parse(blocks: &[Vec<u8>]) -> Option<MsFrame> {
-    if blocks.is_empty() || blocks[0].len() != 21 {
+fn header(blocks: &[[u8; 21]]) -> Option<Header<'_>> {
+    let (h, _) = blocks.split_first()?;
+    if bits_to_u32(&h[1..5]) != 0 {
         return None;
     }
-    let h = &blocks[0];
-    let ms_type = h[0];
-    if int(&h[1..5]) != 0 {
-        return None;
-    }
-    let block = int(&h[5..9]) as u8;
-    let frame = int(&h[9..15]) as u8;
-    let bch_blocks = int(&h[15..19]) as usize;
+    let bch_blocks = bits_to_u32(&h[15..19]) as usize;
     if bch_blocks < 2 {
         return None;
     }
-    let group = if ms_type == 1 {
-        "A".to_string()
-    } else {
-        int(&h[19..21]).to_string()
-    };
-
-    let mut blocks: Vec<&Vec<u8>> = blocks.iter().take(2 * bch_blocks).collect();
-    blocks.remove(0);
-
-    let mut acq: Option<MsAcq> = None;
-    if group == "A" {
-        if blocks.len() < 2 {
+    let acquisition = h[0] == 1;
+    let mut body = &blocks[1..blocks.len().min(2 * bch_blocks)];
+    let mut acq = None;
+    if acquisition {
+        if body.len() < 2 {
             return None;
         }
-        let ctr1 = int(&blocks[0][..12]) as u16;
         acq = Some(MsAcq {
             unknown1: h[19],
             secondary: h[20],
-            ctr1,
+            ctr1: bits_to_u32(&body[0][..12]) as u16,
         });
-        let n = if blocks.len() >= 4 { 4 } else { 2 };
-        blocks.drain(..n);
+        body = &body[if body.len() >= 4 { 4 } else { 2 }..];
     }
     for _ in 0..2 {
-        if blocks.last().is_some_and(|b| b.iter().all(|&x| x == 1)) {
-            blocks.pop();
+        if let Some((last, rest)) = body.split_last()
+            && last.iter().all(|&x| x == 1)
+        {
+            body = rest;
         }
     }
-    let mut out = MsFrame {
-        block,
-        frame,
-        group,
+    Some(Header {
+        block: bits_to_u32(&h[5..9]) as u8,
+        frame: bits_to_u32(&h[9..15]) as u8,
+        group: (!acquisition).then(|| bits_to_u32(&h[19..21])),
         acq,
+        body,
+    })
+}
+
+/// Whether [`parse`] reads a frame out of `blocks`, told without the heap.
+pub fn is_frame(blocks: &[[u8; 21]]) -> bool {
+    header(blocks).is_some()
+}
+
+pub fn parse(blocks: &[[u8; 21]]) -> Option<MsFrame> {
+    let header = header(blocks)?;
+    let blocks = header.body;
+    let mut out = MsFrame {
+        block: header.block,
+        frame: header.frame,
+        group: header
+            .group
+            .map_or_else(|| "A".to_owned(), |group| group.to_string()),
+        acq: header.acq,
         body: None,
     };
     if blocks.is_empty() {
@@ -110,21 +125,24 @@ pub fn parse(blocks: &[Vec<u8>]) -> Option<MsFrame> {
     let ric = rest[..22]
         .iter()
         .rev()
-        .fold(0u32, |v, &b| (v << 1) | b as u32);
-    let format = int(&rest[22..27]) as u8;
-    let seq = int(&rest[27..33]) as u8;
-    if int(&rest[33..37]) != 0 {
+        .fold(0u32, |v, &b| (v << 1) | u32::from(b));
+    let format = bits_to_u32(&rest[22..27]) as u8;
+    let seq = bits_to_u32(&rest[27..33]) as u8;
+    if bits_to_u32(&rest[33..37]) != 0 {
         return Some(out);
     }
     let data = &rest[43..];
 
     let content = match format {
-        5 => ascii_content(data, &blocks),
+        5 => ascii_content(data, blocks),
         3 => bcd_content(data),
         _ => None,
     }
     .unwrap_or_else(|| MsContent::Raw {
-        hex: data.chunks(8).map(|c| format!("{:02x}", int(c))).collect(),
+        hex: data
+            .chunks(8)
+            .map(|c| format!("{:02x}", bits_to_u32(c)))
+            .collect(),
     });
     out.body = Some(MsBody {
         ric,
@@ -135,27 +153,29 @@ pub fn parse(blocks: &[Vec<u8>]) -> Option<MsFrame> {
     Some(out)
 }
 
-fn msg_checksum(blocks: &[&Vec<u8>]) -> bool {
+fn msg_checksum(blocks: &[[u8; 21]]) -> bool {
     if blocks.len() < 2 {
         return false;
     }
-    let mut cs_bits: Vec<u8> = blocks[0][21 - 3..].to_vec();
-    cs_bits.extend_from_slice(&blocks[1][1..8]);
-    let csum_val = cs_bits.iter().rev().fold(0u32, |v, &b| (v << 1) | b as u32);
+    let csum_val = blocks[0][21 - 3..]
+        .iter()
+        .chain(&blocks[1][1..8])
+        .rev()
+        .fold(0u32, |v, &b| (v << 1) | u32::from(b));
     let mut csum = 0u32;
     for (idx, b) in blocks.iter().enumerate() {
         if idx != 1 {
-            csum += int(&b[..8]);
+            csum += bits_to_u32(&b[..8]);
         }
-        csum += int(&b[8..16]);
+        csum += bits_to_u32(&b[8..16]);
         if idx != 0 {
-            csum += int(&b[16..]);
+            csum += bits_to_u32(&b[16..]);
         }
     }
     (csum_val + csum) % 1024 == 1023
 }
 
-fn ascii_content(data: &[u8], body_blocks: &[&Vec<u8>]) -> Option<MsContent> {
+fn ascii_content(data: &[u8], body_blocks: &[[u8; 21]]) -> Option<MsContent> {
     if data.len() < 5 {
         return None;
     }
@@ -167,12 +187,12 @@ fn ascii_content(data: &[u8], body_blocks: &[&Vec<u8>]) -> Option<MsContent> {
         if rest.len() < 4 {
             return None;
         }
-        let lfl = int(&rest[..4]) as usize;
+        let lfl = bits_to_u32(&rest[..4]) as usize;
         if lfl == 0 || rest.len() < 4 + 2 * lfl {
             return None;
         }
-        ctr = int(&rest[4..4 + lfl]) as u8;
-        ctr_max = int(&rest[4 + lfl..4 + 2 * lfl]) as u8;
+        ctr = bits_to_u32(&rest[4..4 + lfl]) as u8;
+        ctr_max = bits_to_u32(&rest[4 + lfl..4 + 2 * lfl]) as u8;
         rest = &rest[4 + 2 * lfl..];
     }
     if rest.len() < 8 || rest[0] != 0 {
@@ -180,8 +200,8 @@ fn ascii_content(data: &[u8], body_blocks: &[&Vec<u8>]) -> Option<MsContent> {
     }
     let chars = &rest[8..];
     let mut text = String::new();
-    for ch in chars.as_chunks::<7>().0.iter() {
-        let c = int(ch);
+    for ch in chars.as_chunks::<7>().0 {
+        let c = bits_to_u32(ch);
         if c == 3 {
             break;
         }
@@ -207,21 +227,43 @@ fn bcd_content(data: &[u8]) -> Option<MsContent> {
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|c| format!("{:x}", int(c)))
+        .map(|c| format!("{:x}", bits_to_u32(c)))
         .collect();
     Some(MsContent::Bcd { digits })
 }
 
+/// The pager address a multi-part message is sent to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ric(u32);
+
+/// A page that waits for the rest of its parts.
+struct Page {
+    count: usize,
+    parts: PartsId,
+}
+
+/// Joins the parts of a page. A full table pushes out its oldest page. A store with no room
+/// refuses the new part and gives its page up: the pages that wait keep what they have. Each
+/// loss is counted.
 pub struct PagerReassembler {
-    pending: HashMap<u32, (Vec<Option<String>>, f64)>,
+    pending: Pending<Ric, Page, f64>,
+    texts: Parts,
+    /// Messages whose later parts never came, since the decoder last booked them.
+    pub(super) lost: Tally,
 }
 
 const PAGE_TIMEOUT_SECS: f64 = 60.0;
+const MAX_PAGES: usize = 32;
+/// Bytes held for the parts of every waiting page together.
+const TEXTS_ROOM: usize = 512 * MAX_PAGES;
+const TEXTS_HELD: usize = 8 * MAX_PAGES;
 
 impl PagerReassembler {
     pub fn new() -> Self {
         Self {
-            pending: HashMap::new(),
+            pending: Pending::idle(MAX_PAGES, PAGE_TIMEOUT_SECS),
+            texts: Parts::holding(TEXTS_ROOM, TEXTS_HELD),
+            lost: Tally::default(),
         }
     }
 
@@ -235,24 +277,38 @@ impl PagerReassembler {
         if *ctr_max == 0 {
             return Some(text.clone());
         }
-        self.pending
-            .retain(|_, (_, t)| time - *t < PAGE_TIMEOUT_SECS);
-        let entry = self
-            .pending
-            .entry(body.ric)
-            .or_insert_with(|| (vec![None; *ctr_max as usize + 1], time));
-        if entry.0.len() != *ctr_max as usize + 1 {
-            entry.0 = vec![None; *ctr_max as usize + 1];
+        let count = usize::from(*ctr_max) + 1;
+        let (lost, texts) = (&mut self.lost, &mut self.texts);
+        let opened = Page {
+            count,
+            parts: texts.open(),
+        };
+        let mut page = self.pending.entry(
+            Ric(body.ric),
+            time,
+            || opened,
+            |_, gone, _| {
+                texts.release(gone.parts);
+                lost.reject(1);
+            },
+        );
+        if page.count != count {
+            lost.reject(1);
+            texts.release(page.parts);
+            page.count = count;
         }
-        let idx = (*ctr as usize).min(entry.0.len() - 1);
-        entry.0[idx] = Some(text.clone());
-        entry.1 = time;
-        if entry.0.iter().all(|p| p.is_some()) {
-            let full: String = entry.0.iter().map(|p| p.as_deref().unwrap_or("")).collect();
-            self.pending.remove(&body.ric);
-            return Some(full);
+        let place = usize::from(*ctr).min(count - 1) as u32;
+        let filed = texts.file(page.parts, place, text.as_bytes());
+        if filed && texts.count(page.parts) < count {
+            return None;
         }
-        None
+        let (_, page) = page.take();
+        let whole = filed.then(|| texts.text(page.parts));
+        texts.release(page.parts);
+        if !filed {
+            lost.reject(1);
+        }
+        whole
     }
 }
 
@@ -266,7 +322,14 @@ impl Default for PagerReassembler {
 mod tests {
     use super::*;
 
-    fn build_ascii_frame(ric: u32, text: &str) -> Vec<Vec<u8>> {
+    fn held(blocks: &[Vec<u8>]) -> Vec<[u8; 21]> {
+        blocks
+            .iter()
+            .map(|block| std::array::from_fn(|bit| block[bit]))
+            .collect()
+    }
+
+    fn build_ascii_frame(ric: u32, text: &str) -> Vec<[u8; 21]> {
         let mut rest: Vec<u8> = Vec::new();
         for k in 0..22 {
             rest.push(((ric >> k) & 1) as u8);
@@ -280,7 +343,7 @@ mod tests {
         rest.push(0);
         push_int(&mut rest, 0, 7);
         for c in text.bytes() {
-            push_int(&mut rest, c as u32, 7);
+            push_int(&mut rest, u32::from(c), 7);
         }
         push_int(&mut rest, 3, 7);
 
@@ -305,7 +368,7 @@ mod tests {
         if out.len() % 2 == 1 {
             out.push(vec![1u8; 21]);
         }
-        out
+        held(&out)
     }
 
     fn push_int(v: &mut Vec<u8>, val: u32, n: usize) {
@@ -355,7 +418,9 @@ mod tests {
             vec![1u8; 21],
             vec![1u8; 21],
         ];
-        let f = parse(&blocks).expect("acquisition frame parses");
+        assert!(is_frame(&held(&blocks)));
+        assert!(!is_frame(&held(&blocks[..2])), "no room for its counter");
+        let f = parse(&held(&blocks)).expect("acquisition frame parses");
         assert_eq!(f.group, "A");
         let acq = f.acq.expect("acq header present for group A");
         assert_eq!(acq.unknown1, 1);
@@ -389,5 +454,66 @@ mod tests {
         };
         assert_eq!(r.push(&part(0, "HELLO "), 0.0), None);
         assert_eq!(r.push(&part(1, "WORLD"), 1.0), Some("HELLO WORLD".into()));
+    }
+
+    #[test]
+    fn a_page_whose_last_part_never_came_is_booked_lost() {
+        let mut r = PagerReassembler::new();
+        let part = |ric: u32, ctr: u8| MsBody {
+            ric,
+            format: 5,
+            seq: 1,
+            content: MsContent::Ascii {
+                text: "PART".into(),
+                ctr,
+                ctr_max: 1,
+                csum_ok: true,
+            },
+        };
+        assert_eq!(r.push(&part(7, 0), 0.0), None);
+        assert_eq!(r.push(&part(8, 0), 61.0), None);
+        assert_eq!(r.lost.rejected(), 1);
+        for ric in 100..100 + MAX_PAGES as u32 {
+            r.push(&part(ric, 0), 62.0);
+        }
+        assert_eq!(
+            r.lost.rejected(),
+            2,
+            "the oldest page is pushed out and booked"
+        );
+    }
+    #[test]
+    fn pages_wait_in_the_room_held_and_a_part_with_no_room_is_counted_lost() {
+        let mut r = PagerReassembler::new();
+        let part = |ric: u32, ctr: u8, len: usize| MsBody {
+            ric,
+            format: 5,
+            seq: 1,
+            content: MsContent::Ascii {
+                text: "P".repeat(len),
+                ctr,
+                ctr_max: 200,
+                csum_ok: true,
+            },
+        };
+        let waiting: Vec<MsBody> = (1..MAX_PAGES as u32).map(|ric| part(ric, 0, 16)).collect();
+        let fits = (TEXTS_ROOM - 16 * waiting.len()) / 400;
+        let long: Vec<MsBody> = (0..=fits).map(|ctr| part(0, ctr as u8, 400)).collect();
+        let grown = sdrmm_test_support::measure_growth(|| {
+            for body in waiting.iter().chain(&long) {
+                assert_eq!(r.push(body, 0.0), None);
+                assert!(r.texts.used() <= TEXTS_ROOM);
+            }
+        });
+        assert_eq!(grown, 0);
+        assert_eq!(r.lost.rejected(), 1, "the page that outgrew the room");
+        assert_eq!(r.pending.len(), MAX_PAGES - 1);
+        assert_eq!(r.texts.used(), 16 * (MAX_PAGES - 1));
+        let grown = sdrmm_test_support::measure_growth(|| {
+            assert_eq!(r.push(&part(900, 0, 16), 61.0), None);
+        });
+        assert_eq!(grown, 0);
+        assert_eq!(r.texts.used(), 16, "what aged gave its room back");
+        assert_eq!(r.lost.rejected() as usize, MAX_PAGES);
     }
 }

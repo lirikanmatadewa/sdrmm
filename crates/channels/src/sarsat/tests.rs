@@ -1,10 +1,11 @@
-use sdrmm_wire::{SarsatBeacon, SarsatMessage, SarsatProtocol};
+use crate::sarsat::SarsatBeacon;
+use crate::sarsat::SarsatMessage;
+use crate::sarsat::SarsatProtocol;
+use sdrmm_wire::ChannelParams;
 
 use super::*;
-use crate::{
-    synth::{self, sarsat::EpirbFix},
-    testutil::settings,
-};
+use crate::synth::{self, sarsat::EpirbFix};
+use sdrmm_decoder_test_support::settings;
 
 const SPEC_SHORT: &str = "56E6804002202009655250";
 
@@ -19,8 +20,8 @@ fn fix() -> EpirbFix {
 
 fn channel() -> SarsatChannel {
     SarsatChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Sarsat(SarsatParams::default())),
+        ChannelCtx::at(RATE),
+        settings(ChannelParams::new("sarsat", &SarsatParams::default()).expect("sarsat settings")),
     )
     .unwrap()
 }
@@ -31,15 +32,13 @@ fn run(iq: &[Complex<f32>]) -> (Vec<SarsatMessage>, u32) {
     for chunk in iq.chunks(997) {
         channel.process(chunk, &mut out);
     }
+    let rejected = out.losses().rejected();
     let messages = out
         .events
         .into_iter()
-        .filter_map(|event| match event {
-            DecoderEvent::Sarsat(message) => Some(message),
-            _ => None,
-        })
+        .filter_map(|event| event.read::<SarsatMessage>())
         .collect();
-    (messages, channel.rejected())
+    (messages, rejected)
 }
 
 fn close(got: Option<f64>, want: f64) {
@@ -50,8 +49,8 @@ fn close(got: Option<f64>, want: f64) {
 #[test]
 fn decodes_a_located_epirb_off_centre_in_noise() {
     let mut iq = synth::sarsat::transmission(&synth::sarsat::epirb_location(fix()), false, RATE);
-    synth::shift(&mut iq, 3_170.0, RATE);
-    synth::add_noise(&mut iq, 0x406, 1.0);
+    sdrmm_modem::synth::shift(&mut iq, 3_170.0, RATE);
+    sdrmm_modem::synth::add_noise(&mut iq, 0x406, 1.0);
     let (got, rejected) = run(&iq);
     assert_eq!(got.len(), 1, "{got:?}");
     let message = &got[0];
@@ -69,7 +68,7 @@ fn decodes_a_located_epirb_off_centre_in_noise() {
 fn decodes_the_published_short_message_as_a_self_test() {
     let message = synth::sarsat::from_hex(SPEC_SHORT).expect("hex");
     let mut iq = synth::sarsat::transmission(&message, true, RATE);
-    synth::shift(&mut iq, -6_250.0, RATE);
+    sdrmm_modem::synth::shift(&mut iq, -6_250.0, RATE);
     let (got, _) = run(&iq);
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].hex_id, "ADCD00800440401");
@@ -81,8 +80,10 @@ fn decodes_the_published_short_message_as_a_self_test() {
 #[test]
 fn an_inverted_spectrum_still_decodes() {
     let mut iq = synth::sarsat::transmission(&synth::sarsat::epirb_location(fix()), false, RATE);
-    iq.iter_mut().for_each(|sample| *sample = sample.conj());
-    synth::shift(&mut iq, 1_000.0, RATE);
+    for sample in &mut iq {
+        *sample = sample.conj();
+    }
+    sdrmm_modem::synth::shift(&mut iq, 1_000.0, RATE);
     let (got, _) = run(&iq);
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].identity.as_deref(), Some("MMSI 366123456"));
@@ -92,9 +93,9 @@ fn an_inverted_spectrum_still_decodes() {
 fn consecutive_bursts_each_decode() {
     let message = synth::sarsat::epirb_location(fix());
     let mut iq = synth::sarsat::transmission(&message, false, RATE);
-    iq.extend(synth::silence(RATE as usize));
+    iq.extend(sdrmm_modem::synth::silence(RATE as usize));
     iq.extend(synth::sarsat::transmission(&message, false, RATE));
-    synth::add_noise(&mut iq, 0xB0A7, 0.05);
+    sdrmm_modem::synth::add_noise(&mut iq, 0xB0A7, 0.05);
     assert_eq!(run(&iq).0.len(), 2);
 }
 
@@ -127,11 +128,11 @@ fn a_broken_second_field_is_flagged_with_the_coarse_fix() {
 
 #[test]
 fn noise_and_a_steady_carrier_emit_and_reject_nothing() {
-    let mut iq = synth::silence(RATE as usize * 5);
+    let mut iq = sdrmm_modem::synth::silence(RATE as usize * 5);
     for (k, sample) in iq.iter_mut().enumerate() {
         *sample = Complex::from_polar(0.3, (k as f32 * 0.37).rem_euclid(std::f32::consts::TAU));
     }
-    synth::add_noise(&mut iq, 0xBAD, 1.0);
+    sdrmm_modem::synth::add_noise(&mut iq, 0xBAD, 1.0);
     assert_eq!(run(&iq), (Vec::new(), 0));
 }
 
@@ -141,8 +142,91 @@ fn the_bandwidth_is_checked() {
         bandwidth_hz: 30_000.0,
     };
     let built = SarsatChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Sarsat(params)),
+        ChannelCtx::at(RATE),
+        settings(ChannelParams::of(&params).expect("settings")),
     );
     assert!(built.is_err());
+}
+
+#[test]
+fn the_scope_sees_the_two_chip_phases() {
+    let mut burst = sdrmm_modem::synth::silence(RATE as usize / 2);
+    burst.extend(synth::sarsat::burst(
+        &synth::sarsat::epirb_location(fix()),
+        false,
+        RATE,
+    ));
+    sdrmm_modem::synth::shift(&mut burst, 2_000.0, RATE);
+    let iq = burst;
+    let mut chan = channel();
+    let mut out = ChannelOutputs::default();
+    out.symbols.set_wanted(true);
+    let mut tap = sdrmm_decoder::SymbolTap::default();
+    for block in iq.as_chunks::<997>().0 {
+        out.reset();
+        chan.process(block, &mut out);
+        if out.symbols.plane.is_some() {
+            tap = std::mem::take(&mut out.symbols);
+            out.symbols.set_wanted(true);
+        }
+    }
+    assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Level));
+    assert_eq!(tap.reference.len(), 2);
+    assert!(tap.symbols.len() >= 20, "{} values", tap.symbols.len());
+    assert_eq!(tap.symbol_rate, CHIP_RATE);
+    assert!(
+        (tap.freq_error_hz - 2_000.0).abs() < 20.0,
+        "{} Hz",
+        tap.freq_error_hz
+    );
+    assert!(tap.evm < 0.15, "EVM {}", tap.evm);
+}
+
+fn locks(iq: &[Complex<f32>]) -> (Vec<f64>, usize) {
+    let mut chan = channel();
+    let mut out = ChannelOutputs::default();
+    let mut carriers = Vec::new();
+    let mut tracking = false;
+    for chunk in iq.chunks(997) {
+        chan.process(chunk, &mut out);
+        let now = matches!(chan.state, State::Tracking { .. });
+        if now && !tracking {
+            carriers.push(chan.carrier_hz);
+        }
+        tracking = now;
+    }
+    (carriers, out.events.len())
+}
+
+fn shifted(hz: f64) -> Vec<Complex<f32>> {
+    let mut iq = synth::sarsat::transmission(&synth::sarsat::epirb_location(fix()), false, RATE);
+    sdrmm_modem::synth::shift(&mut iq, hz, RATE);
+    iq
+}
+
+#[test]
+fn the_end_of_a_burst_is_not_a_new_carrier() {
+    for noise in [0.0, 0.01] {
+        let mut iq = shifted(2_000.0);
+        iq.extend(sdrmm_modem::synth::silence(RATE as usize * 2));
+        if noise > 0.0 {
+            sdrmm_modem::synth::add_noise(&mut iq, 0x5A75, noise);
+        }
+        let (carriers, decoded) = locks(&iq);
+        assert_eq!(decoded, 1, "noise {noise}");
+        assert_eq!(carriers.len(), 1, "noise {noise}: {carriers:?}");
+    }
+}
+
+#[test]
+fn back_to_back_bursts_each_lock_once() {
+    for second_hz in [2_000.0, -1_500.0] {
+        let mut iq = shifted(2_000.0);
+        iq.extend(shifted(second_hz));
+        sdrmm_modem::synth::add_noise(&mut iq, 0xB2B, 0.01);
+        let (carriers, decoded) = locks(&iq);
+        assert_eq!(decoded, 2, "second at {second_hz} Hz");
+        assert_eq!(carriers.len(), 2, "{carriers:?}");
+        assert!((carriers[1] - second_hz).abs() < 20.0, "{carriers:?}");
+    }
 }

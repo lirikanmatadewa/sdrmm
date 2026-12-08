@@ -1,7 +1,8 @@
 use std::{collections::HashMap, ops::ControlFlow, sync::Arc, time::Duration};
 
+use sdrmm_array::Reading;
 use sdrmm_engine::ArrayEvent;
-use sdrmm_wire::{ArrayCalRecord, ArrayStatus, ProcessorReading, ServerEvent, SurfaceFrame};
+use sdrmm_wire::{ArrayCalRecord, ArrayStatus, ServerEvent, SurfaceFrame};
 use tokio::{
     sync::broadcast::{self, error::RecvError},
     time::MissedTickBehavior,
@@ -44,7 +45,7 @@ pub(super) async fn run(
 
 pub(crate) fn handle(state: &AppState, received: Result<ArrayEvent, RecvError>) -> ControlFlow<()> {
     match received {
-        Ok(ArrayEvent::Report { processor, reading }) => report(state, processor, &reading),
+        Ok(ArrayEvent::Report { processor, reading }) => report(state, &processor, &reading),
         Ok(ArrayEvent::Surface {
             processor,
             seq,
@@ -53,7 +54,7 @@ pub(crate) fn handle(state: &AppState, received: Result<ArrayEvent, RecvError>) 
         Ok(ArrayEvent::Solved { array, record }) => keep_solution(state, array, record),
         Err(RecvError::Lagged(count)) => {
             tracing::warn!(count, "array updates lost");
-            state.radar.lagged(count);
+            state.reports.lagged(count);
             state.engine.emit_event(ServerEvent::Error {
                 message: format!("array updates lost: {count}"),
             });
@@ -63,17 +64,13 @@ pub(crate) fn handle(state: &AppState, received: Result<ArrayEvent, RecvError>) 
     ControlFlow::Continue(())
 }
 
-fn report(state: &AppState, processor: String, reading: &ProcessorReading) {
-    let reading = match reading {
-        ProcessorReading::PassiveRadar(update) => {
-            ProcessorReading::PassiveRadar(state.radar.on_report(state, &processor, update.clone()))
-        }
-        other => other.clone(),
-    };
-    state.engine.emit_event(ServerEvent::ProcessorUpdate {
-        node: processor,
-        reading: Box::new(reading),
-    });
+fn report(state: &AppState, processor: &str, reading: &Reading) {
+    let mut reading = reading.clone();
+    state.reports.on_report(state, processor, &mut reading);
+    if state.arrays.holds_processor(processor) {
+        state.reports.keep(processor, &reading);
+    }
+    crate::reports::emit_update(state, processor, &reading);
 }
 
 fn draw(state: &AppState, processor: &str, seq: u32, surface: Arc<SurfaceFrame>) {

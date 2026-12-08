@@ -41,11 +41,22 @@ async fn a_self_signed_listener_answers_over_https() {
         .expect("request");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-    let plain = reqwest::Client::new()
-        .get(format!("http://{}/api/auth", handle.local_addr))
+    let plain = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client")
+        .get(format!("http://{}/api/auth?x=1", handle.local_addr))
         .send()
-        .await;
-    assert!(plain.is_err(), "the listener answered plain HTTP");
+        .await
+        .expect("an answer to plain HTTP");
+    assert_eq!(plain.status(), reqwest::StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        plain
+            .headers()
+            .get("location")
+            .and_then(|at| at.to_str().ok()),
+        Some(format!("https://{}/api/auth?x=1", handle.local_addr).as_str())
+    );
     engine.shutdown();
 }
 
@@ -137,7 +148,7 @@ async fn a_minted_cert_pin_equals_the_pair_uri_fp() {
     let uri = sdrmm_wire::PairUri {
         hosts: vec![format!("{}", handle.local_addr)],
         code: "48210937".to_owned(),
-        pin: served.pin.clone(),
+        pin: served.pin,
         protocol: sdrmm_wire::about::API_PROTOCOL,
         name: None,
     }
@@ -156,7 +167,7 @@ pub(super) fn insecure_client() -> reqwest::Client {
 }
 
 pub(super) async fn presented_pin(client: &reqwest::Client, url: &str) -> String {
-    let response = client.get(url).send().await.expect("request");
+    let response = answered(client, url).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK, "{url}");
     let presented = response
         .extensions()
@@ -165,6 +176,24 @@ pub(super) async fn presented_pin(client: &reqwest::Client, url: &str) -> String
         .expect("peer certificate")
         .to_vec();
     sdrmm_wire::phone::spki_pin(&presented).expect("pin")
+}
+
+/// A listener that has just been asked for can still reset the first connection, so the caller
+/// waits for it to answer rather than assuming it already does.
+async fn answered(client: &reqwest::Client, url: &str) -> reqwest::Response {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match client.get(url).send().await {
+            Ok(response) => return response,
+            Err(error) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{url} never answered: {error}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
 }
 
 pub(super) fn free_port() -> u16 {

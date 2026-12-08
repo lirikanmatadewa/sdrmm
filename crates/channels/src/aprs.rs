@@ -1,43 +1,37 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Control, KindSpec, SettingField};
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+mod encoder;
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub(crate) use encoder::aprs_encoder;
+pub use encoder::{AprsEncoderSettings, AprsModulator};
+pub use model::*;
 mod weather;
 
-use std::{f64::consts::TAU, sync::LazyLock};
+use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{
-    BitSync, DcBlocker, Decimator, Descrambler, FmDemod, HdlcDeframer, NrziDecoder, RealDecimator,
-    Scrambler, ToneCorrelator, crc16_x25, design_bandpass, design_lowpass, hdlc_repair,
+use sdrmm_dsp::{SoftFrame, hdlc_repair};
+use sdrmm_modem::cpm::Mapping;
+use sdrmm_modem::packet::{
+    PacketMode, PacketReceiver, RecentFrames, Unmended,
+    ax25::{
+        ADDRESS_LEN, CONTROL_PF, CONTROL_UI, PID_NO_LAYER3, address_ends, carries_pid,
+        decode_address,
+    },
 };
-use sdrmm_wire::{
-    AprsMode, AprsPacket, AprsParams, ChannelDescriptor, ChannelParams, ChannelSettings,
-    DecoderEvent, DecoderFamily, EventKind,
-};
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
 
-use crate::{
-    ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, ChannelTx, TxPayload,
-    check_input_rate,
-    tx::{Burst, TxQueue},
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
 };
 
 const CHANNEL_TAPS: usize = 65;
 
-pub(crate) const AFSK_MARK_HZ: f64 = 1_200.0;
-pub(crate) const AFSK_SPACE_HZ: f64 = 2_200.0;
-pub(crate) const AFSK_BAUD: f64 = 1_200.0;
-pub(crate) const G3RUH_BAUD: f64 = 9_600.0;
-
-pub(crate) const DEVIATION_HZ: f64 = 3_000.0;
-
-const G3RUH_CUTOFF_HZ: f64 = 7_200.0;
-const AFSK_DECIMATION: usize = 4;
-const AFSK_CUTOFF_HZ: f64 = 4_800.0;
-const AFSK_TAPS: usize = 31;
-const G3RUH_TAPS: usize = 15;
-
-pub(crate) const ADDRESS_LEN: usize = 7;
 const MAX_ADDRESSES: usize = 10;
-pub(crate) const CONTROL_UI: u8 = 0x03;
-const CONTROL_PF: u8 = 0x10;
-pub(crate) const PID_NO_LAYER3: u8 = 0xF0;
 
 const MIN_FRAME_BYTES: usize = 2 * ADDRESS_LEN + 1 + 2;
 const MAX_FRAME_BYTES: usize = MAX_ADDRESSES * ADDRESS_LEN + 2 + 256 + 2;
@@ -46,191 +40,48 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "aprs".to_owned(),
     name: "APRS / AX.25".to_owned(),
     summary: "Amateur packet positions and messages".to_owned(),
-    family: DecoderFamily::Amateur,
+    family: DecoderFamily::AMATEUR,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: 12_500.0,
     input_rate_hz: 48_000.0,
     has_audio: false,
-    emits: vec![EventKind::Aprs],
+    emits: vec![EventKind::named("aprs")],
     ..ChannelDescriptor::default()
 });
 
-pub struct AprsChannel {
-    mode: AprsMode,
-    demod: FmDemod,
-    slicer: Slicer,
-    discriminated: Vec<f32>,
-    frames: Vec<Vec<u8>>,
-    recent: Vec<(u64, Vec<u8>)>,
-    clock: u64,
-}
-
-const TWIST_LANES: usize = 9;
-const TWIST_SPAN_DB: f32 = 6.0;
-const AFSK_CLIP: f32 = 1.2;
-const AFSK_BAND_TAPS: usize = 31;
-const AFSK_BAND_LOW_HZ: f64 = 700.0;
-const AFSK_BAND_HIGH_HZ: f64 = 2_400.0;
-
 const DEDUP_SAMPLES: u64 = 48_000;
 
-struct Lane {
-    sync: BitSync,
-    nrzi: NrziDecoder,
-    deframer: HdlcDeframer,
-    space_gain: f32,
+pub struct AprsChannel {
+    receiver: PacketReceiver,
+    recent: RecentFrames,
+    rejects: Unmended<{ 2 * ADDRESS_LEN }>,
+    /// The frame being checked, its weakest bits mended.
+    mended: Vec<u8>,
+    levels: Vec<f32>,
+    mapping: Mapping,
 }
 
-impl Lane {
-    fn new(rate: f64, baud: f64, space_gain: f32) -> Self {
-        Self {
-            sync: BitSync::new(rate, baud),
-            nrzi: NrziDecoder::new(),
-            deframer: HdlcDeframer::new(MIN_FRAME_BYTES, MAX_FRAME_BYTES),
-            space_gain,
-        }
-    }
+/// How long a frame no lane mended waits for another lane to decode the same addresses before
+/// it counts as rejected.
+const SETTLE_SAMPLES: u64 = 9_600;
 
-    fn push(&mut self, sample: f32, frames: &mut Vec<Vec<u8>>) {
-        if let Some(level) = self.sync.push(sample) {
-            self.push_level(level, frames);
-        }
-    }
-
-    fn push_level(&mut self, level: bool, frames: &mut Vec<Vec<u8>>) {
-        if let Some(frame) = self.deframer.push(self.nrzi.decode(level)) {
-            frames.push(frame);
-        }
+const fn packet_mode(mode: AprsMode) -> PacketMode {
+    match mode {
+        AprsMode::Afsk1200 => PacketMode::Afsk1200,
+        AprsMode::G3ruh9600 => PacketMode::G3ruh9600,
     }
 }
 
-fn twist_gains() -> impl Iterator<Item = f32> {
-    let step = 2.0 * TWIST_SPAN_DB / (TWIST_LANES - 1) as f32;
-    (0..TWIST_LANES).map(move |k| 10f32.powf((k as f32 * step - TWIST_SPAN_DB) / 20.0))
+fn receiver(mode: AprsMode) -> PacketReceiver {
+    PacketReceiver::new(
+        packet_mode(mode),
+        DESCRIPTOR.input_rate_hz,
+        &(MIN_FRAME_BYTES..=MAX_FRAME_BYTES),
+    )
 }
 
-struct Afsk {
-    audio: RealDecimator,
-    band: RealDecimator,
-    decimated: Vec<f32>,
-    filtered: Vec<f32>,
-    mark: ToneCorrelator,
-    space: ToneCorrelator,
-    lanes: Vec<Lane>,
-}
-
-impl Afsk {
-    fn new(rate: f64) -> Self {
-        let audio_rate = rate / AFSK_DECIMATION as f64;
-        let window = (audio_rate / (AFSK_SPACE_HZ - AFSK_MARK_HZ)).round() as usize;
-        Self {
-            audio: RealDecimator::new(
-                &design_lowpass(AFSK_TAPS, AFSK_CUTOFF_HZ / rate),
-                AFSK_DECIMATION,
-            ),
-            band: RealDecimator::new(
-                &design_bandpass(
-                    AFSK_BAND_TAPS,
-                    AFSK_BAND_LOW_HZ / audio_rate,
-                    AFSK_BAND_HIGH_HZ / audio_rate,
-                ),
-                1,
-            ),
-            decimated: Vec::new(),
-            filtered: Vec::new(),
-            mark: ToneCorrelator::new(audio_rate, AFSK_MARK_HZ, window),
-            space: ToneCorrelator::new(audio_rate, AFSK_SPACE_HZ, window),
-            lanes: twist_gains()
-                .map(|gain| Lane::new(audio_rate, AFSK_BAUD, gain))
-                .collect(),
-        }
-    }
-
-    fn frames(&mut self, discriminated: &mut [f32], out: &mut Vec<Vec<u8>>) {
-        discriminated
-            .iter_mut()
-            .for_each(|v| *v = v.clamp(-AFSK_CLIP, AFSK_CLIP));
-        self.audio.process(discriminated, &mut self.decimated);
-        self.band.process(&self.decimated, &mut self.filtered);
-        for &s in &self.filtered {
-            let (m, sp) = (self.mark.push(s), self.space.push(s));
-            for lane in &mut self.lanes {
-                lane.push(m - lane.space_gain * sp, out);
-            }
-        }
-    }
-}
-
-struct G3ruh {
-    lowpass: RealDecimator,
-    dc: DcBlocker,
-    filtered: Vec<f32>,
-    lane: Lane,
-    descrambler: Descrambler,
-}
-
-impl G3ruh {
-    fn new(rate: f64) -> Self {
-        Self {
-            lowpass: RealDecimator::new(&design_lowpass(G3RUH_TAPS, G3RUH_CUTOFF_HZ / rate), 1),
-            dc: DcBlocker::new(),
-            filtered: Vec::new(),
-            lane: Lane::new(rate, G3RUH_BAUD, 1.0),
-            descrambler: Descrambler::g3ruh(),
-        }
-    }
-
-    fn frames(&mut self, discriminated: &[f32], out: &mut Vec<Vec<u8>>) {
-        self.lowpass.process(discriminated, &mut self.filtered);
-        self.dc.process(&mut self.filtered);
-        for &s in &self.filtered {
-            if let Some(level) = self.lane.sync.push(s) {
-                self.lane.push_level(self.descrambler.push(level), out);
-            }
-        }
-    }
-}
-
-enum Slicer {
-    Afsk(Box<Afsk>),
-    G3ruh(Box<G3ruh>),
-}
-
-impl Slicer {
-    fn new(mode: AprsMode, rate: f64) -> Self {
-        match mode {
-            AprsMode::Afsk1200 => Self::Afsk(Box::new(Afsk::new(rate))),
-            AprsMode::G3ruh9600 => Self::G3ruh(Box::new(G3ruh::new(rate))),
-        }
-    }
-
-    fn frames(&mut self, discriminated: &mut [f32], out: &mut Vec<Vec<u8>>) {
-        match self {
-            Self::Afsk(afsk) => afsk.frames(discriminated, out),
-            Self::G3ruh(g3ruh) => g3ruh.frames(discriminated, out),
-        }
-    }
-}
-
-fn params(settings: &ChannelSettings) -> Result<&AprsParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Aprs(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "aprs channel got {} params",
-            other.type_id()
-        ))),
-    }
-}
-
-fn check_params(p: &AprsParams) -> Result<(), ChannelError> {
-    let rate = DESCRIPTOR.input_rate_hz;
-    if p.bandwidth_hz.is_finite() && p.bandwidth_hz > 0.0 && p.bandwidth_hz < rate {
-        Ok(())
-    } else {
-        Err(ChannelError::InvalidSettings(format!(
-            "aprs bandwidth must be in (0, {rate}) Hz, got {}",
-            p.bandwidth_hz
-        )))
-    }
+fn params(settings: &ChannelSettings) -> Result<AprsParams, ChannelError> {
+    sdrmm_decoder::settings_within(settings, aprs_form)
 }
 
 pub(crate) fn occupied_band(p: &AprsParams) -> (f64, f64) {
@@ -238,117 +89,121 @@ pub(crate) fn occupied_band(p: &AprsParams) -> (f64, f64) {
     (-half, half)
 }
 
-pub(crate) fn channel_filter(p: &AprsParams) -> Result<ChannelFilter, ChannelError> {
-    check_params(p)?;
+pub(crate) fn channel_filter(p: &AprsParams) -> FilterSpec {
     let (_, half) = occupied_band(p);
-    Ok(ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(CHANNEL_TAPS, half / DESCRIPTOR.input_rate_hz),
-        1,
-    )))
+    FilterSpec::lowpass(CHANNEL_TAPS, half)
 }
 
-impl ChannelRx for AprsChannel {
+impl NativeChannel for AprsChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let p = params(&settings)?;
-        check_params(p)?;
         Ok(Self {
-            mode: p.mode,
-            demod: FmDemod::new(ctx.input_rate, DEVIATION_HZ),
-            slicer: Slicer::new(p.mode, ctx.input_rate),
-            discriminated: Vec::new(),
-            frames: Vec::new(),
-            recent: Vec::new(),
-            clock: 0,
+            receiver: receiver(p.mode).holding(ctx.largest_block),
+            recent: RecentFrames::new(DEDUP_SAMPLES),
+            rejects: Unmended::new(SETTLE_SAMPLES),
+            mended: Vec::with_capacity(MAX_FRAME_BYTES),
+            levels: ctx.block(),
+            mapping: Mapping::natural(2),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for AprsChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let p = params(&settings)?;
-        check_params(p)?;
-        if p.mode != self.mode {
-            self.mode = p.mode;
-            self.slicer = Slicer::new(p.mode, DESCRIPTOR.input_rate_hz);
+        let wanted = receiver(p.mode);
+        if wanted.mode() != self.receiver.mode() {
+            self.receiver = wanted;
             self.recent.clear();
         }
         Ok(())
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
-        self.demod.process(iq, &mut self.discriminated);
-        self.clock += iq.len() as u64;
-        self.frames.clear();
-        self.slicer
-            .frames(&mut self.discriminated, &mut self.frames);
-        let clock = self.clock;
-        self.recent
-            .retain(|(seen, _)| clock.saturating_sub(*seen) < DEDUP_SAMPLES);
-        for frame in self.frames.drain(..) {
-            let Some((packet, repaired)) = checked_packet(frame) else {
-                continue;
-            };
-            if self.recent.iter().any(|(_, seen)| *seen == repaired) {
-                continue;
+        let Self {
+            receiver,
+            recent,
+            rejects,
+            mended,
+            levels,
+            mapping,
+        } = self;
+        recent.advance(iq.len());
+        out.reject(rejects.advance(iq.len()));
+        let events = &mut out.events;
+        let heard = |frame: SoftFrame<'_>| match checked(frame, mended) {
+            Ok(()) => {
+                rejects.decoded(mended);
+                if recent.first(mended)
+                    && let Some(packet) = parse_frame(mended)
+                {
+                    events.push(DecoderEvent::of(&packet));
+                }
             }
-            self.recent.push((clock, repaired));
-            out.events.push(DecoderEvent::Aprs(packet));
+            Err(Unheard::Corrupt) => rejects.failed(frame.bytes),
+            Err(Unheard::Noise) => {}
+        };
+        if !out.symbols.wanted() {
+            receiver.process(iq, heard);
+            return;
         }
+        levels.clear();
+        receiver.process_watched(iq, levels, heard);
+        let baud = receiver.mode().baud();
+        out.symbols.levels(levels, &[], mapping, baud, 0.0);
     }
 }
 
-fn checked_packet(mut frame: Vec<u8>) -> Option<(AprsPacket, Vec<u8>)> {
-    parse_frame(&frame)?;
-    if !hdlc_repair(&mut frame) {
-        return None;
-    }
-    Some((parse_frame(&frame)?, frame))
+#[derive(Debug, PartialEq, Eq)]
+enum Unheard {
+    Noise,
+    Corrupt,
 }
 
-struct Address {
-    call: String,
-    last: bool,
-    repeated: bool,
+/// Leaves the frame's bytes in `mended`, the FCS checked or the weakest bits mended to it,
+/// and laid out as a packet. Repair only runs on frames whose addresses already parse, so noise
+/// does not buy CRC trials.
+fn checked(frame: SoftFrame<'_>, mended: &mut Vec<u8>) -> Result<(), Unheard> {
+    if !framed(frame.bytes) {
+        return Err(Unheard::Noise);
+    }
+    if !frame.whole {
+        return Err(Unheard::Corrupt);
+    }
+    mended.clear();
+    mended.extend_from_slice(frame.bytes);
+    if hdlc_repair(mended, frame.reliability) && framed(mended) {
+        Ok(())
+    } else {
+        Err(Unheard::Corrupt)
+    }
 }
 
-fn decode_address(field: &[u8]) -> Option<Address> {
-    let (&ssid_octet, chars) = field.split_last()?;
-    let mut call = String::with_capacity(9);
-    let mut padded = false;
-    for &octet in chars {
-        if octet & 1 != 0 {
-            return None;
+/// Whether `frame` is laid out as a packet [`parse_frame`] reads: two to [`MAX_ADDRESSES`]
+/// addresses and a control octet. It builds nothing, so a frame that is not costs nothing.
+fn framed(frame: &[u8]) -> bool {
+    let Some(body) = frame.len().checked_sub(2).and_then(|len| frame.get(..len)) else {
+        return false;
+    };
+    let mut at = 0;
+    for count in 1..=MAX_ADDRESSES {
+        let Some(last) = body.get(at..at + ADDRESS_LEN).and_then(address_ends) else {
+            return false;
+        };
+        at += ADDRESS_LEN;
+        if last {
+            return count >= 2 && body.len() > at;
         }
-        let c = char::from(octet >> 1);
-        if c == ' ' {
-            padded = true;
-            continue;
-        }
-        if padded || !c.is_ascii_alphanumeric() {
-            return None;
-        }
-        call.push(c);
     }
-    if call.is_empty() {
-        return None;
-    }
-    let ssid = ssid_octet >> 1 & 0x0F;
-    if ssid != 0 {
-        call.push('-');
-        call.push_str(&ssid.to_string());
-    }
-    Some(Address {
-        call,
-        last: ssid_octet & 1 != 0,
-        repeated: ssid_octet & 0x80 != 0,
-    })
-}
-
-fn carries_pid(control: u8) -> bool {
-    control & 1 == 0 || control & !CONTROL_PF == CONTROL_UI
+    false
 }
 
 fn latin1(bytes: &[u8]) -> String {
@@ -685,11 +540,12 @@ fn mic_e_destination(call: &str) -> Option<MicEDestination> {
     let degrees = f64::from(digits[0]) * 10.0 + f64::from(digits[1]);
     let minutes = f64::from(digits[2]) * 10.0 + f64::from(digits[3]);
     let hundredths = f64::from(digits[4]) * 10.0 + f64::from(digits[5]);
-    if degrees > 90.0 || minutes >= 60.0 {
+    let lat = degrees + (minutes + hundredths / 100.0) / 60.0;
+    if minutes >= 60.0 || !(0.0..=90.0).contains(&lat) {
         return None;
     }
     Some(MicEDestination {
-        lat: degrees + (minutes + hundredths / 100.0) / 60.0,
+        lat,
         north: indicators[0],
         lon_offset: indicators[1],
         west: indicators[2],
@@ -780,10 +636,12 @@ fn speed_course(sp: u8, dc: u8, se: u8) -> Option<(Option<f64>, Option<f64>)> {
     Some((Some(f64::from(speed)), course_deg))
 }
 
+/// The status text past its device type code. APRS 1.2 reuses the APRS 1.0 telemetry flags
+/// `` ` `` and `'` as type codes, which Yaesu and most current radios send.
 fn mic_e_status(status: &[u8]) -> &[u8] {
     match status.first().copied() {
-        Some(MIC_E_CURRENT | MIC_E_OLD | MIC_E_OLD_BETA) => &[],
-        Some(b'>' | b']') => status.get(1..).unwrap_or_default(),
+        Some(MIC_E_OLD_BETA) => &[],
+        Some(b'>' | b']' | MIC_E_CURRENT | MIC_E_OLD) => status.get(1..).unwrap_or_default(),
         _ => status,
     }
 }
@@ -811,10 +669,10 @@ fn symbol(table: u8, code: u8) -> Option<String> {
 fn parse_latitude(field: &[u8]) -> Option<f64> {
     let degrees = f64::from(ascii_u32(field.get(..2)?)?);
     let minutes = parse_minutes(field.get(2..7)?)?;
-    if degrees > 90.0 {
+    let value = degrees + minutes / 60.0;
+    if !(0.0..=90.0).contains(&value) {
         return None;
     }
-    let value = degrees + minutes / 60.0;
     match *field.get(7)? {
         b'N' => Some(value),
         b'S' => Some(-value),
@@ -825,10 +683,10 @@ fn parse_latitude(field: &[u8]) -> Option<f64> {
 fn parse_longitude(field: &[u8]) -> Option<f64> {
     let degrees = f64::from(ascii_u32(field.get(..3)?)?);
     let minutes = parse_minutes(field.get(3..8)?)?;
-    if degrees > 180.0 {
+    let value = degrees + minutes / 60.0;
+    if !(0.0..=180.0).contains(&value) {
         return None;
     }
-    let value = degrees + minutes / 60.0;
     match *field.get(8)? {
         b'E' => Some(value),
         b'W' => Some(-value),
@@ -915,73 +773,6 @@ fn altitude_ft(comment: &[u8]) -> Option<i32> {
             .and_then(|v| i32::try_from(v).ok())
             .map(|v| -v),
         _ => ascii_u32(field).and_then(|v| i32::try_from(v).ok()),
-    }
-}
-
-const FLAG: u8 = 0x7E;
-const PREAMBLE_FLAGS: usize = 24;
-const TRAILING_FLAGS: usize = 2;
-const SSID_RESERVED: u8 = 0x60;
-
-pub struct AprsTx {
-    rate: f64,
-    mode: AprsMode,
-    pending: TxQueue<bool>,
-    staging: Vec<bool>,
-    line: Line,
-    keyer: Keyer,
-    remaining: usize,
-    samples_per_symbol: usize,
-    level: bool,
-    carrier_phase: f64,
-    burst: Burst,
-}
-
-struct Line {
-    level: bool,
-    scrambler: Option<Scrambler>,
-}
-
-impl Line {
-    fn new(mode: AprsMode) -> Self {
-        Self {
-            level: false,
-            scrambler: match mode {
-                AprsMode::Afsk1200 => None,
-                AprsMode::G3ruh9600 => Some(Scrambler::g3ruh()),
-            },
-        }
-    }
-
-    fn push(&mut self, bit: bool) -> bool {
-        if !bit {
-            self.level = !self.level;
-        }
-        match self.scrambler.as_mut() {
-            Some(scrambler) => scrambler.push(self.level),
-            None => self.level,
-        }
-    }
-}
-
-enum Keyer {
-    Afsk { tone_phase: f64 },
-    G3ruh,
-}
-
-impl Keyer {
-    fn new(mode: AprsMode) -> Self {
-        match mode {
-            AprsMode::Afsk1200 => Self::Afsk { tone_phase: 0.0 },
-            AprsMode::G3ruh9600 => Self::G3ruh,
-        }
-    }
-}
-
-fn baud(mode: AprsMode) -> f64 {
-    match mode {
-        AprsMode::Afsk1200 => AFSK_BAUD,
-        AprsMode::G3ruh9600 => G3RUH_BAUD,
     }
 }
 
@@ -1141,208 +932,92 @@ fn speed_course_bytes(speed_kt: u32, course_deg: u32) -> [u8; 3] {
     [(sp + 28) as u8, (dc + 28) as u8, (course % 100 + 28) as u8]
 }
 
-impl AprsTx {
-    #[must_use]
-    pub fn ui_frame(source: &str, destination: &str, path: &[&str], info: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(ADDRESS_LEN * (2 + path.len()) + 2 + info.len());
-        push_address(&mut out, destination, true, false);
-        push_address(&mut out, source, false, path.is_empty());
-        for (i, hop) in path.iter().enumerate() {
-            let repeated = hop.ends_with('*');
-            push_address(
-                &mut out,
-                hop.trim_end_matches('*'),
-                repeated,
-                i + 1 == path.len(),
-            );
-        }
-        out.push(CONTROL_UI);
-        out.push(PID_NO_LAYER3);
-        out.extend_from_slice(info.as_bytes());
-        out
-    }
+const APRS_CHANNELS: &[HzRange] = &[HzRange::mhz(144.3, 145.2)];
 
-    fn next_level(&mut self) -> Option<bool> {
-        let bit = self.pending.pop()?;
-        Some(self.line.push(bit))
-    }
+fn aprs_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "APRS / AX.25 (AFSK over FM)",
+            &[Modulation::Fm, Modulation::Fsk2],
+            HzRange::new(6_000.0, 20_000.0),
+            "audio tones inside an FM channel, at packet speed",
+        )
+        .symbol_rate(HzRange::new(1_000.0, 2_400.0))
+        .deviation(HzRange::new(1_500.0, 5_000.0))
+        .on(APRS_CHANNELS),
+    ]
+}
 
-    fn modulating(&mut self) -> f32 {
-        let (level, rate) = (self.level, self.rate);
-        match &mut self.keyer {
-            Keyer::Afsk { tone_phase } => {
-                let freq = if level { AFSK_MARK_HZ } else { AFSK_SPACE_HZ };
-                *tone_phase += TAU * freq / rate;
-                if *tone_phase > TAU {
-                    *tone_phase -= TAU;
-                }
-                tone_phase.sin() as f32
-            }
-            Keyer::G3ruh => {
-                if level {
-                    1.0
-                } else {
-                    -1.0
-                }
-            }
-        }
+fn aprs_trial() -> sdrmm_wire::SignalTrial {
+    sdrmm_wire::SignalTrial::proven_by(EventKind::named("aprs"))
+}
+
+pub(crate) fn aprs_decoder() -> Native<AprsParams> {
+    let decoder = Native::new::<AprsChannel>(occupied_band)
+        .filter(|p| Ok(channel_filter(p)))
+        .home(144_800_000.0)
+        .signatures(aprs_signatures)
+        .trial(aprs_trial)
+        .form(aprs_form)
+        .kinds(aprs_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS).recipes(synth::RECIPES),
+        _ => decoder,
     }
 }
 
-impl ChannelTx for AprsTx {
-    fn descriptor() -> &'static ChannelDescriptor {
-        &DESCRIPTOR
-    }
-
-    fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
-        check_input_rate(ctx, &DESCRIPTOR)?;
-        let p = params(&settings)?;
-        check_params(p)?;
-        Ok(Self {
-            rate: ctx.input_rate,
-            mode: p.mode,
-            pending: TxQueue::new(DESCRIPTOR.type_id.as_str(), baud(p.mode)),
-            staging: Vec::new(),
-            line: Line::new(p.mode),
-            keyer: Keyer::new(p.mode),
-            remaining: 0,
-            samples_per_symbol: (ctx.input_rate / baud(p.mode)) as usize,
-            level: false,
-            carrier_phase: 0.0,
-            burst: Burst::new(ctx.input_rate),
-        })
-    }
-
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
-        let p = params(&settings)?;
-        check_params(p)?;
-        if p.mode != self.mode {
-            self.mode = p.mode;
-            self.pending.clear();
-            self.line = Line::new(p.mode);
-            self.keyer = Keyer::new(p.mode);
-            self.samples_per_symbol = (self.rate / baud(p.mode)) as usize;
-            self.remaining = 0;
-        }
-        Ok(())
-    }
-
-    fn submit(&mut self, payload: TxPayload) -> Result<(), ChannelError> {
-        let TxPayload::Frame(frame) = payload else {
-            return Err(ChannelError::InvalidPayload(
-                "aprs carries frames, not audio".to_owned(),
-            ));
-        };
-        let (min, max) = (MIN_FRAME_BYTES - 2, MAX_FRAME_BYTES - 2);
-        if !(min..=max).contains(&frame.len()) {
-            return Err(ChannelError::InvalidPayload(format!(
-                "an ax.25 frame is {min}..={max} octets before the fcs, got {}",
-                frame.len()
-            )));
-        }
-        self.staging.clear();
-        if self.pending.is_empty() {
-            push_flags(&mut self.staging, PREAMBLE_FLAGS);
-        }
-        push_frame(&mut self.staging, &frame, 0);
-        push_flags(&mut self.staging, TRAILING_FLAGS);
-        self.pending.accept(self.staging.len())?;
-        self.pending.extend(self.staging.iter().copied());
-        Ok(())
-    }
-
-    fn generate(&mut self, out: &mut [Complex<f32>]) -> usize {
-        let mut written = 0;
-        for slot in out {
-            if self.remaining == 0
-                && let Some(level) = self.next_level()
-            {
-                self.level = level;
-                self.remaining = self.samples_per_symbol;
-            }
-            let Some(envelope) = self.burst.next(self.remaining > 0) else {
-                break;
-            };
-            let audio = self.modulating();
-            self.carrier_phase += TAU * DEVIATION_HZ * f64::from(audio) / self.rate;
-            if self.carrier_phase > TAU {
-                self.carrier_phase -= TAU;
-            } else if self.carrier_phase < -TAU {
-                self.carrier_phase += TAU;
-            }
-            *slot = Complex::from_polar(envelope, self.carrier_phase as f32);
-            self.remaining = self.remaining.saturating_sub(1);
-            written += 1;
-        }
-        written
-    }
+pub(crate) fn aprs_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new("mode", "Mode", Control::choice::<AprsMode>()).title("APRS mode"),
+        SettingField::bandwidth(&[12_500.0, 25_000.0]),
+    ]
 }
 
-fn push_address(out: &mut Vec<u8>, call: &str, command: bool, last: bool) {
-    let (base, ssid) = match call.split_once('-') {
-        Some((base, ssid)) => (base, ssid.parse::<u8>().unwrap_or(0)),
-        None => (call, 0),
-    };
-    let mut chars = [b' '; ADDRESS_LEN - 1];
-    for (slot, byte) in chars.iter_mut().zip(base.bytes()) {
-        *slot = byte.to_ascii_uppercase();
-    }
-    for c in chars {
-        out.push((c & 0x7F) << 1);
-    }
-    out.push(u8::from(command) << 7 | SSID_RESERVED | (ssid & 0x0F) << 1 | u8::from(last));
-}
-
-fn push_flags(bits: &mut Vec<bool>, count: usize) {
-    for _ in 0..count {
-        for i in 0..8 {
-            bits.push(FLAG >> i & 1 == 1);
-        }
-    }
-}
-
-fn push_frame(bits: &mut Vec<bool>, frame: &[u8], fcs_error: u16) {
-    let fcs = (crc16_x25(frame) ^ fcs_error).to_le_bytes();
-    let mut ones = 0u8;
-    for &byte in frame.iter().chain(fcs.iter()) {
-        for i in 0..8 {
-            push_stuffed(bits, byte >> i & 1 == 1, &mut ones);
-        }
-    }
-    push_flags(bits, 1);
-}
-
-fn push_stuffed(bits: &mut Vec<bool>, bit: bool, ones: &mut u8) {
-    bits.push(bit);
-    *ones = if bit { *ones + 1 } else { 0 };
-    if *ones == 5 {
-        bits.push(false);
-        *ones = 0;
-    }
+fn aprs_kinds() -> Vec<KindSpec> {
+    vec![crate::aprs::aprs_kind()]
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests {
-    use sdrmm_wire::NfmParams;
+    use sdrmm_wire::ChannelParams;
 
-    use super::*;
-    use crate::{synth::burst, testutil::settings};
+    use std::f64::consts::TAU;
+
+    use sdrmm_modem::keying::Burst;
+
+    use sdrmm_modem::packet::{AFSK_BAUD, AFSK_MARK_HZ, AFSK_SPACE_HZ, DEVIATION_HZ};
+
+    use super::{
+        encoder::{PREAMBLE_FLAGS, TRAILING_FLAGS, compose, push_flags, push_frame},
+        *,
+    };
+    use sdrmm_decoder::encoder::burst;
+    use sdrmm_decoder::encoder::{Carries, EncoderError, Modulator, NativeModulator, TxPayload};
+    use sdrmm_decoder_test_support::settings;
 
     const RATE: f64 = 48_000.0;
 
     fn mode_settings(mode: AprsMode) -> ChannelSettings {
-        settings(ChannelParams::Aprs(AprsParams {
-            mode,
-            ..AprsParams::default()
-        }))
+        settings(
+            ChannelParams::new(
+                "aprs",
+                &AprsParams {
+                    mode,
+                    ..AprsParams::default()
+                },
+            )
+            .expect("aprs settings"),
+        )
     }
 
     fn channel(mode: AprsMode) -> AprsChannel {
-        AprsChannel::new(ChannelCtx { input_rate: RATE }, mode_settings(mode)).unwrap()
+        AprsChannel::new(ChannelCtx::at(RATE), mode_settings(mode)).unwrap()
     }
 
-    fn transmitter(mode: AprsMode) -> AprsTx {
-        AprsTx::new(ChannelCtx { input_rate: RATE }, mode_settings(mode)).unwrap()
+    fn transmitter(mode: AprsMode) -> AprsModulator {
+        AprsModulator::new(&AprsEncoderSettings { mode }).unwrap()
     }
 
     fn keyed(mode: AprsMode, frame: &[u8]) -> Vec<Complex<f32>> {
@@ -1359,8 +1034,7 @@ mod tests {
             push_frame(&mut bits, frame, fcs_error);
         }
         push_flags(&mut bits, TRAILING_FLAGS);
-        tx.pending.accept(bits.len()).unwrap();
-        tx.pending.extend(bits);
+        tx.key_bits(bits).unwrap();
         burst(&mut tx)
     }
 
@@ -1393,9 +1067,9 @@ mod tests {
     fn packets(out: &ChannelOutputs) -> Vec<AprsPacket> {
         out.events
             .iter()
-            .map(|e| match e {
-                DecoderEvent::Aprs(p) => p.clone(),
-                other => panic!("unexpected event {other:?}"),
+            .map(|e| {
+                e.read::<AprsPacket>()
+                    .unwrap_or_else(|| panic!("unexpected event {e:?}"))
             })
             .collect()
     }
@@ -1408,7 +1082,7 @@ mod tests {
     const POSITION_INFO: &str = "!4807.38N/01131.00E>088/036/A=000432 Testing";
 
     fn position_frame() -> Vec<u8> {
-        AprsTx::ui_frame("DL1ABC-9", "APRS", &["WIDE1-1*", "WIDE2-1"], POSITION_INFO)
+        AprsModulator::ui_frame("DL1ABC-9", "APRS", &["WIDE1-1*", "WIDE2-1"], POSITION_INFO)
     }
 
     fn assert_position_packet(packet: &AprsPacket) {
@@ -1428,6 +1102,26 @@ mod tests {
         assert_eq!(packet.speed_kt, Some(36.0));
         assert_eq!(packet.altitude_ft, Some(432));
         assert_eq!(packet.comment.as_deref(), Some("/A=000432 Testing"));
+    }
+
+    #[test]
+    fn the_scope_reads_both_modes_as_two_levels_at_their_baud() {
+        for (mode, baud) in [
+            (AprsMode::Afsk1200, 1_200.0),
+            (AprsMode::G3ruh9600, 9_600.0),
+        ] {
+            let mut chan = channel(mode);
+            let mut out = ChannelOutputs::default();
+            out.symbols.set_wanted(true);
+            chan.process(&keyed(mode, &position_frame()), &mut out);
+            let tap = &out.symbols;
+            assert_eq!(packets(&out).len(), 1, "{mode:?}");
+            assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Level));
+            assert_eq!(tap.reference.len(), 2);
+            assert!(tap.symbols.len() > 200, "{mode:?}: {}", tap.symbols.len());
+            assert_eq!(tap.symbol_rate, baud);
+            assert!(tap.evm < 0.2, "{mode:?}: EVM {}", tap.evm);
+        }
     }
 
     #[test]
@@ -1463,8 +1157,18 @@ mod tests {
     }
 
     #[test]
+    fn degrees_plus_minutes_past_the_pole_or_the_meridian_are_rejected() {
+        assert_eq!(parse_latitude(b"9059.99N"), None);
+        assert_eq!(parse_latitude(b"9000.00N"), Some(90.0));
+        assert_eq!(parse_longitude(b"18059.99E"), None);
+        assert_eq!(parse_longitude(b"18000.00E"), Some(180.0));
+        assert!(mic_e_destination("905959").is_none());
+        assert!(mic_e_destination("900000").is_some());
+    }
+
+    #[test]
     fn compressed_position_decodes_to_the_same_place_as_the_spec_example() {
-        let frame = AprsTx::ui_frame("DL1ABC", "APRS", &[], "!/5L!!<*e7>7P[Compressed");
+        let frame = AprsModulator::ui_frame("DL1ABC", "APRS", &[], "!/5L!!<*e7>7P[Compressed");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1481,7 +1185,7 @@ mod tests {
 
     #[test]
     fn a_weather_station_reports_wind_instead_of_course() {
-        let frame = AprsTx::ui_frame(
+        let frame = AprsModulator::ui_frame(
             "DL1ABC-13",
             "APRS",
             &[],
@@ -1504,7 +1208,7 @@ mod tests {
 
     #[test]
     fn a_positionless_weather_report_decodes_without_a_position() {
-        let frame = AprsTx::ui_frame(
+        let frame = AprsModulator::ui_frame(
             "DL1ABC-13",
             "APRS",
             &[],
@@ -1524,7 +1228,7 @@ mod tests {
 
     #[test]
     fn compressed_gga_report_carries_altitude_instead_of_course_and_speed() {
-        let frame = AprsTx::ui_frame("DL1ABC", "APRS", &[], "!/5L!!<*e7>S]T");
+        let frame = AprsModulator::ui_frame("DL1ABC", "APRS", &[], "!/5L!!<*e7>S]T");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1537,7 +1241,7 @@ mod tests {
 
     #[test]
     fn explicit_altitude_overrides_the_compressed_one() {
-        let frame = AprsTx::ui_frame("DL1ABC", "APRS", &[], "!/5L!!<*e7>S]T/A=001234");
+        let frame = AprsModulator::ui_frame("DL1ABC", "APRS", &[], "!/5L!!<*e7>S]T/A=001234");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1547,7 +1251,8 @@ mod tests {
 
     #[test]
     fn timestamped_report_skips_the_timestamp() {
-        let frame = AprsTx::ui_frame("DL1ABC", "APRS", &[], "@092345z4807.38N/01131.00E>Zulu");
+        let frame =
+            AprsModulator::ui_frame("DL1ABC", "APRS", &[], "@092345z4807.38N/01131.00E>Zulu");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1562,16 +1267,57 @@ mod tests {
         assert!(decode(AprsMode::Afsk1200, &iq).is_empty());
     }
 
+    fn settled(chan: &mut AprsChannel, iq: &[Complex<f32>]) -> (Vec<AprsPacket>, u32) {
+        let mut out = ChannelOutputs::default();
+        chan.process(iq, &mut out);
+        let silence = vec![Complex::new(0.0, 0.0); 2 * SETTLE_SAMPLES as usize];
+        chan.process(&silence, &mut out);
+        (packets(&out), out.losses().rejected())
+    }
+
     #[test]
-    fn a_single_wrong_fcs_bit_is_repaired() {
-        let iq = keyed_frames(AprsMode::Afsk1200, &[&position_frame()], 0x0100);
-        assert_position_packet(&only(decode(AprsMode::Afsk1200, &iq)));
+    fn a_frame_no_lane_mends_counts_once_as_rejected() {
+        let iq = keyed_frames(AprsMode::Afsk1200, &[&position_frame()], 0x0501);
+        let (heard, rejected) = settled(&mut channel(AprsMode::Afsk1200), &iq);
+        assert!(heard.is_empty());
+        assert_eq!(rejected, 1);
+
+        let iq = keyed(AprsMode::Afsk1200, &position_frame());
+        let (heard, rejected) = settled(&mut channel(AprsMode::Afsk1200), &iq);
+        assert_eq!(heard.len(), 1);
+        assert_eq!(rejected, 0);
+    }
+
+    #[test]
+    fn a_weak_wrong_bit_is_repaired_and_a_confident_one_is_not() {
+        let mut frame = position_frame();
+        frame.extend(sdrmm_dsp::crc16_x25(&frame).to_le_bytes());
+        let bit = (frame.len() - 2) * 8 + 3;
+        frame[bit / 8] ^= 1 << (bit % 8);
+        let mut reliability = vec![1.0; frame.len() * 8];
+        let heard = |reliability: &[f32]| {
+            let mut mended = Vec::new();
+            let soft = SoftFrame {
+                bytes: &frame,
+                reliability,
+                whole: true,
+            };
+            checked(soft, &mut mended).map(|()| parse_frame(&mended).expect("a packet"))
+        };
+        assert_eq!(heard(&reliability).err(), Some(Unheard::Corrupt));
+        reliability[bit] = 0.1;
+        assert_position_packet(&heard(&reliability).expect("repaired"));
+
+        let noise = [0xFFu8; MIN_FRAME_BYTES];
+        assert!(!framed(&noise));
+        assert_eq!(parse_frame(&noise), None);
+        assert!(framed(&frame));
     }
 
     #[test]
     fn long_runs_of_ones_in_the_info_field_survive_stuffing() {
         let info = ">stuffing \u{7f}\u{7f}~~ test";
-        let frame = AprsTx::ui_frame("DL1ABC-1", "APRS", &[], info);
+        let frame = AprsModulator::ui_frame("DL1ABC-1", "APRS", &[], info);
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1582,8 +1328,8 @@ mod tests {
 
     #[test]
     fn two_frames_sharing_a_flag_both_decode() {
-        let first = AprsTx::ui_frame("DL1ABC-1", "APRS", &[], ">first");
-        let second = AprsTx::ui_frame("DL1ABC-2", "APRS", &["WIDE1-1"], ">second");
+        let first = AprsModulator::ui_frame("DL1ABC-1", "APRS", &[], ">first");
+        let second = AprsModulator::ui_frame("DL1ABC-2", "APRS", &["WIDE1-1"], ">second");
         let iq = keyed_frames(AprsMode::Afsk1200, &[&first, &second], 0);
         let decoded = decode(AprsMode::Afsk1200, &iq);
         assert_eq!(decoded.len(), 2, "{decoded:#?}");
@@ -1593,7 +1339,7 @@ mod tests {
 
     #[test]
     fn the_spec_worked_example_decodes_to_its_published_values() {
-        let frame = AprsTx::ui_frame("DL1ABC-7", "S32U6T", &["WIDE2-2"], "`(_fn\"Oj/");
+        let frame = AprsModulator::ui_frame("DL1ABC-7", "S32U6T", &["WIDE2-2"], "`(_fn\"Oj/");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1618,7 +1364,7 @@ mod tests {
 
     #[test]
     fn the_spec_longitude_example_needs_the_hundred_degree_offset() {
-        let frame = AprsTx::ui_frame("DL1ABC-7", "S32UVT", &[], "`(_fn\"Oj/");
+        let frame = AprsModulator::ui_frame("DL1ABC-7", "S32UVT", &[], "`(_fn\"Oj/");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1629,7 +1375,7 @@ mod tests {
     }
 
     fn mic_e_frame(report: &MicE) -> Vec<u8> {
-        AprsTx::ui_frame("DL1ABC-9", &report.destination(), &[], &report.info())
+        AprsModulator::ui_frame("DL1ABC-9", &report.destination(), &[], &report.info())
     }
 
     fn mic_e_packet(report: &MicE) -> AprsPacket {
@@ -1807,7 +1553,7 @@ mod tests {
         let packet = mic_e_packet(&MicE {
             lat: 48.0,
             lon: 11.0,
-            status: "'7200007100",
+            status: "\u{1d}7200007100",
             ..MicE::default()
         });
         assert_eq!(packet.comment, None);
@@ -1816,8 +1562,23 @@ mod tests {
     }
 
     #[test]
+    fn mic_e_altitude_and_comment_survive_a_yaesu_type_code() {
+        for prefix in ["`", "'"] {
+            let status = format!("{prefix}\"4T}}146.520MHz_%");
+            let packet = mic_e_packet(&MicE {
+                lat: 48.0,
+                lon: 11.0,
+                status: &status,
+                ..MicE::default()
+            });
+            assert_eq!(packet.altitude_ft, Some(200), "{prefix}");
+            assert_eq!(packet.comment.as_deref(), Some("\"4T}146.520MHz_%"));
+        }
+    }
+
+    #[test]
     fn a_truncated_mic_e_field_yields_no_position() {
-        let frame = AprsTx::ui_frame("DL1ABC-9", "S32U6T", &[], "`(_fn\"O");
+        let frame = AprsModulator::ui_frame("DL1ABC-9", "S32U6T", &[], "`(_fn\"O");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1830,7 +1591,7 @@ mod tests {
     #[test]
     fn a_mic_e_information_field_under_an_ordinary_destination_decodes_nothing() {
         for destination in ["APRS", "N0CALL", "S32U6"] {
-            let frame = AprsTx::ui_frame("DL1ABC-9", destination, &[], "`(_fn\"Oj/");
+            let frame = AprsModulator::ui_frame("DL1ABC-9", destination, &[], "`(_fn\"Oj/");
             let packet = only(decode(
                 AprsMode::Afsk1200,
                 &keyed(AprsMode::Afsk1200, &frame),
@@ -1842,7 +1603,7 @@ mod tests {
 
     #[test]
     fn a_destination_ssid_does_not_disturb_the_six_data_characters() {
-        let frame = AprsTx::ui_frame("DL1ABC-9", "S32U6T-3", &[], "`(_fn\"Oj/");
+        let frame = AprsModulator::ui_frame("DL1ABC-9", "S32U6T-3", &[], "`(_fn\"Oj/");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1856,7 +1617,7 @@ mod tests {
     fn every_mic_e_data_type_identifier_is_decoded() {
         for id in ['`', '\'', '\u{1c}', '\u{1d}'] {
             let info = format!("{id}(_fn\"Oj/");
-            let frame = AprsTx::ui_frame("DL1ABC-9", "S32U6T", &[], &info);
+            let frame = AprsModulator::ui_frame("DL1ABC-9", "S32U6T", &[], &info);
             let packet = only(decode(
                 AprsMode::Afsk1200,
                 &keyed(AprsMode::Afsk1200, &frame),
@@ -1868,7 +1629,7 @@ mod tests {
 
     #[test]
     fn a_non_aprs_pid_still_yields_the_ax25_envelope() {
-        let mut frame = AprsTx::ui_frame("DL1ABC", "CQ", &[], "");
+        let mut frame = AprsModulator::ui_frame("DL1ABC", "CQ", &[], "");
         let pid = frame.len() - 1;
         frame[pid] = 0xCF;
         frame.extend_from_slice(b"!4807.38N/01131.00E>not aprs");
@@ -1884,7 +1645,7 @@ mod tests {
 
     #[test]
     fn ambiguous_minutes_read_as_zero() {
-        let frame = AprsTx::ui_frame("DL1ABC", "APRS", &[], "!4807.  N/01131.  E>ambiguous");
+        let frame = AprsModulator::ui_frame("DL1ABC", "APRS", &[], "!4807.  N/01131.  E>ambiguous");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1895,7 +1656,7 @@ mod tests {
 
     #[test]
     fn southern_and_western_hemispheres_are_negative() {
-        let frame = AprsTx::ui_frame("VK2ABC", "APRS", &[], "!3352.50S/15112.30W#");
+        let frame = AprsModulator::ui_frame("VK2ABC", "APRS", &[], "!3352.50S/15112.30W#");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1908,7 +1669,8 @@ mod tests {
 
     #[test]
     fn negative_altitude_is_read_as_signed_feet() {
-        let frame = AprsTx::ui_frame("DL1ABC", "APRS", &[], "!4807.38N/01131.00E>/A=-00042 deep");
+        let frame =
+            AprsModulator::ui_frame("DL1ABC", "APRS", &[], "!4807.38N/01131.00E>/A=-00042 deep");
         let packet = only(decode(
             AprsMode::Afsk1200,
             &keyed(AprsMode::Afsk1200, &frame),
@@ -1919,10 +1681,19 @@ mod tests {
     #[test]
     fn apply_switches_the_physical_layer() {
         let mut chan = channel(AprsMode::Afsk1200);
-        chan.apply(settings(ChannelParams::Aprs(AprsParams {
-            mode: AprsMode::G3ruh9600,
-            ..AprsParams::default()
-        })))
+        chan.apply(
+            settings(
+                ChannelParams::new(
+                    "aprs",
+                    &AprsParams {
+                        mode: AprsMode::G3ruh9600,
+                        ..AprsParams::default()
+                    },
+                )
+                .expect("aprs settings"),
+            ),
+            &mut ChannelOutputs::default(),
+        )
         .unwrap();
         let mut out = ChannelOutputs::default();
         chan.process(&keyed(AprsMode::G3ruh9600, &position_frame()), &mut out);
@@ -1934,18 +1705,11 @@ mod tests {
         push_flags(&mut bits, PREAMBLE_FLAGS);
         push_frame(&mut bits, frame, 0);
         push_flags(&mut bits, TRAILING_FLAGS);
-        let mut line = Line::new(AprsMode::Afsk1200);
+        let mut line = sdrmm_modem::packet::Line::new(PacketMode::Afsk1200);
         let space_gain = 10f64.powf(twist_db / 20.0);
         let norm = space_gain.max(1.0);
         let sps = (RATE / AFSK_BAUD) as usize;
         let (mut tone, mut carrier) = (0.0f64, 0.0f64);
-        let mut state = seed | 1;
-        let mut uniform = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-        };
         let mut iq = Vec::with_capacity(bits.len() * sps + 2_000);
         for _ in 0..1_000 {
             iq.push(Complex::new(0.0, 0.0));
@@ -1966,11 +1730,7 @@ mod tests {
         for _ in 0..1_000 {
             iq.push(Complex::new(0.0, 0.0));
         }
-        for s in &mut iq {
-            let r = (-2.0 * uniform().ln()).sqrt() * sigma;
-            let theta = TAU * uniform();
-            *s += Complex::new((r * theta.cos()) as f32, (r * theta.sin()) as f32);
-        }
+        sdrmm_decoder_test_support::add_awgn(&mut iq, sigma as f32, seed);
         iq
     }
 
@@ -1978,13 +1738,12 @@ mod tests {
         (0..trials)
             .filter(|&k| {
                 let info = format!("!4807.38N/01131.00E>trial {k:04}");
-                let frame = AprsTx::ui_frame("DL1ABC-9", "APRS", &["WIDE1-1"], &info);
+                let frame = AprsModulator::ui_frame("DL1ABC-9", "APRS", &["WIDE1-1"], &info);
                 let iq = twisted_afsk(&frame, twist_db, sigma, 0x51c0 + k);
-                let ChannelFilter::Symmetric(mut filter) =
-                    channel_filter(&AprsParams::default()).unwrap()
-                else {
-                    unreachable!("aprs selects a symmetric channel")
-                };
+                let mut filter = sdrmm_decoder_test_support::built_filter(
+                    channel_filter(&AprsParams::default()),
+                    DESCRIPTOR.input_rate_hz,
+                );
                 let mut selected = Vec::new();
                 filter.process(&iq, &mut selected);
                 decode(AprsMode::Afsk1200, &selected)
@@ -2020,7 +1779,7 @@ mod tests {
 
     #[test]
     fn noise_alone_produces_no_frames() {
-        let iq = crate::testutil::complex_noise(0x1234_5678, 0.5, 240_000);
+        let iq = sdrmm_decoder_test_support::complex_noise(0x1234_5678, 0.5, 240_000);
         assert!(decode(AprsMode::Afsk1200, &iq).is_empty());
         assert!(decode(AprsMode::G3ruh9600, &iq).is_empty());
     }
@@ -2037,7 +1796,7 @@ mod tests {
                 keyed(AprsMode::G3ruh9600, &position_frame()),
             ),
         ] {
-            crate::synth::add_noise(&mut iq, 0x5eed_1234, 0.4);
+            sdrmm_modem::synth::add_noise(&mut iq, 0x5eed_1234, 0.4);
             assert_position_packet(&only(decode(mode, &iq)));
         }
     }
@@ -2046,11 +1805,17 @@ mod tests {
     fn out_of_range_bandwidth_is_rejected() {
         for bad in [0.0, -1.0, 48_000.0, f64::NAN] {
             let built = AprsChannel::new(
-                ChannelCtx { input_rate: RATE },
-                settings(ChannelParams::Aprs(AprsParams {
-                    mode: AprsMode::Afsk1200,
-                    bandwidth_hz: bad,
-                })),
+                ChannelCtx::at(RATE),
+                settings(
+                    ChannelParams::new(
+                        "aprs",
+                        &AprsParams {
+                            mode: AprsMode::Afsk1200,
+                            bandwidth_hz: bad,
+                        },
+                    )
+                    .expect("aprs settings"),
+                ),
             );
             assert!(
                 matches!(built, Err(ChannelError::InvalidSettings(_))),
@@ -2062,29 +1827,79 @@ mod tests {
     #[test]
     fn mismatched_params_variant_is_rejected() {
         let mut chan = channel(AprsMode::Afsk1200);
-        let err = chan.apply(settings(ChannelParams::Nfm(NfmParams::default())));
-        assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
-        let built = AprsChannel::new(
-            ChannelCtx { input_rate: RATE },
-            settings(ChannelParams::Nfm(NfmParams::default())),
+        let err = chan.apply(
+            settings(ChannelParams::bare("nfm")),
+            &mut ChannelOutputs::default(),
         );
+        assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
+        let built = AprsChannel::new(ChannelCtx::at(RATE), settings(ChannelParams::bare("nfm")));
         assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
 
     #[test]
     fn wrong_input_rate_is_rejected() {
         let built = AprsChannel::new(
-            ChannelCtx {
-                input_rate: 240_000.0,
-            },
-            settings(ChannelParams::Aprs(AprsParams::default())),
+            ChannelCtx::at(240_000.0),
+            settings(ChannelParams::new("aprs", &AprsParams::default()).expect("aprs settings")),
         );
         assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
 
     #[test]
+    fn a_composed_message_is_the_frame_ui_frame_builds() {
+        let composed = compose(&serde_json::json!({
+            "source": " dl1abc-9 ",
+            "path": "WIDE1-1, WIDE2-1",
+            "text": "!test",
+        }))
+        .expect("composed");
+        let TxPayload::Frame(frame) = composed else {
+            panic!("aprs sends frames");
+        };
+        assert_eq!(
+            frame,
+            AprsModulator::ui_frame("dl1abc-9", "APRS", &["WIDE1-1", "WIDE2-1"], "!test")
+        );
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_framed_is_refused_with_its_reason() {
+        for (message, needle) in [
+            (serde_json::json!({"text": "hi"}), "source"),
+            (
+                serde_json::json!({"source": "TOOLONGCALL", "text": "hi"}),
+                "source",
+            ),
+            (
+                serde_json::json!({"source": "N0CALL-16", "text": "hi"}),
+                "source",
+            ),
+            (
+                serde_json::json!({"source": "N0CALL", "destination": "", "text": "hi"}),
+                "destination",
+            ),
+            (
+                serde_json::json!({"source": "N0CALL", "path": "A,B,C,D,E,F,G,H,I", "text": "hi"}),
+                "hops",
+            ),
+            (serde_json::json!({"source": "N0CALL", "text": ""}), "text"),
+            (
+                serde_json::json!({"source": "N0CALL", "text": "gr\u{fc}n"}),
+                "text",
+            ),
+        ] {
+            match compose(&message) {
+                Err(EncoderError::Message { reason, .. }) => {
+                    assert!(reason.contains(needle), "{message}: {reason}");
+                }
+                other => panic!("{message} must be refused, got {:?}", other.is_ok()),
+            }
+        }
+    }
+
+    #[test]
     fn ui_frame_lays_out_the_ax25_address_field() {
-        let frame = AprsTx::ui_frame("DL1ABC-9", "APRS", &["WIDE1-1*"], "!test");
+        let frame = AprsModulator::ui_frame("DL1ABC-9", "APRS", &["WIDE1-1*"], "!test");
         assert_eq!(frame.len(), 3 * ADDRESS_LEN + 2 + 5);
         assert_eq!(&frame[..6], b"APRS  ".map(|c| c << 1));
         assert_eq!(frame[6] & 1, 0);
@@ -2098,26 +1913,8 @@ mod tests {
     }
 
     #[test]
-    fn stuffing_breaks_every_run_of_five_ones() {
-        let mut bits = Vec::new();
-        let mut ones = 0;
-        for _ in 0..4 {
-            push_stuffed(&mut bits, true, &mut ones);
-            push_stuffed(&mut bits, true, &mut ones);
-            push_stuffed(&mut bits, true, &mut ones);
-        }
-        let longest = bits
-            .chunk_by(|a, b| a == b)
-            .filter(|run| run[0])
-            .map(<[bool]>::len)
-            .max()
-            .unwrap();
-        assert_eq!(longest, 5);
-    }
-
-    #[test]
     fn the_burst_keys_one_symbol_per_bit_at_a_constant_envelope() {
-        let frame = AprsTx::ui_frame("DL1ABC", "APRS", &[], "!x");
+        let frame = AprsModulator::ui_frame("DL1ABC", "APRS", &[], "!x");
         let ramp = Burst::new(RATE).ramp_len();
         for (mode, sps) in [(AprsMode::Afsk1200, 40), (AprsMode::G3ruh9600, 5)] {
             let bits = 8 * PREAMBLE_FLAGS + 8 * (TRAILING_FLAGS + 1) + stuffed_bits(&frame);
@@ -2138,14 +1935,14 @@ mod tests {
     #[test]
     fn two_submitted_frames_ride_a_single_burst() {
         let mut tx = transmitter(AprsMode::Afsk1200);
-        tx.submit(TxPayload::Frame(AprsTx::ui_frame(
+        tx.submit(TxPayload::Frame(AprsModulator::ui_frame(
             "DL1ABC-1",
             "APRS",
             &[],
             ">first",
         )))
         .unwrap();
-        tx.submit(TxPayload::Frame(AprsTx::ui_frame(
+        tx.submit(TxPayload::Frame(AprsModulator::ui_frame(
             "DL1ABC-2",
             "APRS",
             &[],
@@ -2164,13 +1961,8 @@ mod tests {
     }
 
     #[test]
-    fn tx_apply_switches_the_physical_layer_and_drops_the_backlog() {
-        let mut tx = transmitter(AprsMode::Afsk1200);
-        tx.submit(TxPayload::Frame(position_frame())).unwrap();
-        tx.apply(mode_settings(AprsMode::G3ruh9600)).unwrap();
-        let mut block = [Complex::new(0.0, 0.0); 64];
-        assert_eq!(tx.generate(&mut block), 0, "backlog survived the switch");
-
+    fn tx_keys_g3ruh_that_its_receiver_decodes() {
+        let mut tx = transmitter(AprsMode::G3ruh9600);
         tx.submit(TxPayload::Frame(position_frame())).unwrap();
         let iq = burst(&mut tx);
         assert_position_packet(&only(decode(AprsMode::G3ruh9600, &iq)));
@@ -2189,13 +1981,16 @@ mod tests {
         let mut tx = transmitter(AprsMode::Afsk1200);
         assert!(matches!(
             tx.submit(TxPayload::Audio(vec![0.0; 64])),
-            Err(ChannelError::InvalidPayload(_))
+            Err(EncoderError::WrongPayload {
+                takes: Carries::Frames,
+                ..
+            })
         ));
         for len in [MIN_FRAME_BYTES - 3, MAX_FRAME_BYTES - 1] {
             assert!(
                 matches!(
                     tx.submit(TxPayload::Frame(vec![0x41; len])),
-                    Err(ChannelError::InvalidPayload(_))
+                    Err(EncoderError::Message { .. })
                 ),
                 "{len} octets must be refused"
             );
@@ -2210,23 +2005,7 @@ mod tests {
         let frame = position_frame();
         let refused = std::iter::repeat_with(|| tx.submit(TxPayload::Frame(frame.clone())))
             .take(1_000)
-            .any(|r| matches!(r, Err(ChannelError::InvalidPayload(_))));
+            .any(|r| matches!(r, Err(EncoderError::Backlog(_))));
         assert!(refused, "the queue grew without bound");
-    }
-
-    #[test]
-    fn tx_rejects_mismatched_params_and_input_rate() {
-        let built = AprsTx::new(
-            ChannelCtx { input_rate: RATE },
-            settings(ChannelParams::Nfm(NfmParams::default())),
-        );
-        assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
-        let built = AprsTx::new(
-            ChannelCtx {
-                input_rate: 240_000.0,
-            },
-            mode_settings(AprsMode::Afsk1200),
-        );
-        assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
 }

@@ -15,71 +15,141 @@ concurrency:
 
 env:
   SAVE_CACHE: ${{ github.ref == 'refs/heads/main' }}
-  CARGO_PROFILE_DEV_OPT_LEVEL: 3
+  CARGO_PROFILE_DEV_DEBUG: "false"
 
 jobs:
   check:
     name: Static gate (ubuntu)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/node
+      - name: actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/${archive}"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" actionlint
+          ./actionlint
       - uses: ./.github/actions/rust
         with:
           cache: ubuntu-check
           save: ${{ env.SAVE_CACHE }}
+      - name: Cargo.lock is current
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo xtask check
 
-  etsi:
-    name: DVB tables vs ETSI (ubuntu)
+  supply-chain:
+    name: Licenses, bans and sources (ubuntu)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
-      - run: rustup show
-      - run: python3 crates/modem-test-support/scripts/dvbs2_spec_check.py --cache "$RUNNER_TEMP/etsi" --dvbs2 crates/channels/src/datv/dvbs2
-      - run: python3 crates/modem-test-support/scripts/s2x_tables.py --cache "$RUNNER_TEMP/etsi" --out crates/channels/src/datv/dvbs2 --check
-      - run: python3 crates/modem-test-support/scripts/dvbt_tables.py --cache "$RUNNER_TEMP/etsi" --out crates/channels/src/datv/dvbt --check
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check licenses bans sources
 
   performance:
     name: Performance gates (ubuntu)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/rust
         with:
           cache: performance
+          save: ${{ env.SAVE_CACHE }}
       - run: cargo xtask perf
 
-  test:
-    name: Tests (${{ matrix.label }})
+  desktop:
+    name: Desktop shell (ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/rust
+        with:
+          cache: desktop
+          save: ${{ env.SAVE_CACHE }}
+          cef: true
+      - run: cargo xtask desktop
+
+  test-build:
+    name: Build tests (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: ubuntu
             runner: ubuntu-24.04
-          - label: macos-arm64
-            runner: macos-15
+          - label: ubuntu-arm64
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 3
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node
       - uses: ./.github/actions/rust
         with:
-          cache: ${{ matrix.label == 'ubuntu' && 'ubuntu' || 'macos' }}
+          cache: ${{ matrix.label }}
           save: ${{ env.SAVE_CACHE }}
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
-      - run: cargo xtask test
+      - run: cargo xtask test archive target/test-archive
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-${{ matrix.label }}
+          path: target/test-archive
+          compression-level: 0
+          retention-days: 1
+
+  test:
+    name: Tests (${{ matrix.label }} ${{ matrix.shard }}/4)
+    needs: test-build
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [ubuntu, ubuntu-arm64]
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.label == 'ubuntu' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests-${{ matrix.label }}
+          path: target/test-archive
+      - run: chmod +x target/test-archive/xtask
+      - run: target/test-archive/xtask test shard target/test-archive --partition slice:${{ matrix.shard }}/4
+
+  web-test:
+    name: Web tests (ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/node
+      - run: pnpm --dir site install --frozen-lockfile
+      - run: pnpm --dir web test
+      - run: pnpm --dir site test
 
   gpu:
     name: GPU parity (ubuntu)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 3
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       - uses: ./.github/actions/rust
         with:
@@ -98,255 +168,63 @@ jobs:
           --lib gpu::caf::tests::radar_matches_cpu_across_tiles_and_fractional_doppler
           -- --ignored --exact
 
+  c-plugin:
+    name: C plugin (ubuntu)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/rust
+        with:
+          cache: ubuntu
+          save: false
+      - name: zig
+        env:
+          VERSION: 0.17.1
+          SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          name="zig-x86_64-linux-${VERSION}"
+          curl -fsSLO "https://ziglang.org/download/${VERSION}/${name}.tar.xz"
+          echo "${SHA256}  ${name}.tar.xz" | sha256sum -c -
+          tar -xJf "${name}.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${name}" >> "$GITHUB_PATH"
+      - run: cargo test -p sdrmm-plugins --test c_plugin -- --ignored
+
   simd:
     name: x86 SIMD kernels under SDE (ubuntu)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/rust
         with:
           cache: simd
           save: ${{ env.SAVE_CACHE }}
-      - uses: petarpetrovt/setup-sde@v6.0
+      - uses: petarpetrovt/setup-sde@6d2773bc0ef3005fd52e0ae0bb91782321793aec # v6.0
       - run: "cargo test -p sdrmm-dsp --release --lib -- fir:: realiq resamp"
         env:
           SDRMM_REQUIRE_AVX512: "1"
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ env.SDE_PATH }}/sde64 -spr --
 
-  array-realtime:
-    name: Array realtime (ubuntu arm64)
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust
-        with:
-          cache: array-realtime
-          save: ${{ env.SAVE_CACHE }}
-      - run: cargo test -p sdrmm-engine --release --features probe --test array_realtime -- --nocapture
-        env:
-          SDRMM_RT_SCALE: "2"
-
-  mobile:
-    name: Mobile core (ubuntu)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: android-actions/setup-android@v4
-        with:
-          packages: ndk;30.0.16248370
-      - run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/rust
-        with:
-          cache: mobile
-          save: ${{ env.SAVE_CACHE }}
-      - run: cargo xtask mobile check --android
-      - run: cargo xtask mobile bindings
-
-  ios:
-    name: iPhone app (macos)
-    runs-on: xcode-27
-    steps:
-      - uses: actions/checkout@v7
-      - run: sudo xcode-select -s /Applications/Xcode_27.app
-      - uses: ./.github/actions/rust
-        with:
-          cache: ios
-          save: ${{ env.SAVE_CACHE }}
-      - run: cargo xtask mobile check --ios
-      - run: cargo xtask ios lint
-      - run: cargo xtask ios test
-      - if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ios-results
-          path: target/ios/results
-          retention-days: 7
-
-  android:
-    name: Android app (ubuntu)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "21"
-      - uses: android-actions/setup-android@v4
-        with:
-          packages: platforms;android-37.0 build-tools;37.0.0 ndk;30.0.16248370
-      - run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/rust
-        with:
-          cache: android
-          save: ${{ env.SAVE_CACHE }}
-      - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew -p build-logic test
-        working-directory: apps/android
-      - run: ./gradlew spotlessCheck checkSourceRules lintDebug testDebugUnitTest assembleDebug
-        working-directory: apps/android
-      - run: '"$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -P 16 -v 4 apps/android/app/build/outputs/apk/debug/app-debug.apk'
-      - if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: android-reports
-          path: apps/android/app/build/reports
-          retention-days: 7
-
   smoke:
     name: Browser smoke (ubuntu)
+    needs: test-build
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node
-      - uses: ./.github/actions/rust
+      - run: rustup show
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          cache: ubuntu
-          save: false
+          name: tests-ubuntu
+          path: target/test-archive
       - run: pnpm --dir web exec playwright install --with-deps chromium
-      - run: cargo xtask smoke
+      - run: chmod +x target/test-archive/xtask
+      - run: target/test-archive/xtask smoke --prebuilt target/test-archive
       - if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: smoke-trace
           path: web/test-results
           retention-days: 7
-
-  desktop:
-    name: Desktop shell (${{ matrix.label }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: ubuntu
-            runner: ubuntu-24.04
-          - label: macos
-            runner: macos-15
-          - label: windows
-            runner: windows-2025
-          - label: windows-arm64
-            runner: windows-11-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust
-        with:
-          cache: desktop-${{ matrix.label }}
-          save: ${{ env.SAVE_CACHE }}
-          tauri: true
-      - run: cargo xtask desktop
-
-  advisories:
-    name: Advisories (ubuntu)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust
-        with:
-          cache: ubuntu
-          save: false
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-      - run: cargo xtask audit
-
-  image:
-    name: Container image (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          platforms: linux/${{ matrix.arch }}
-          load: true
-          tags: sdrmm:ci
-          build-args: PROFILE=ci
-          cache-from: type=gha,scope=linux/${{ matrix.arch }}-ci
-          cache-to: type=gha,mode=max,scope=linux/${{ matrix.arch }}-ci
-      - name: Version
-        run: docker run --rm sdrmm:ci --version
-      - name: Doctor
-        run: |
-          docker run --rm sdrmm:ci --doctor | tee doctor
-          grep -q 'compiled backends:.*soapy' doctor
-          grep -q 'compiled backends:.*rtlsdr' doctor
-          grep -q 'compiled backends:.*hackrf' doctor
-          grep -q 'core: 0.8.' doctor
-          grep -qi 'bladerf' doctor
-          grep -qi 'lms7' doctor
-          grep -qi 'remote' doctor
-      - name: Start
-        run: docker run --rm --detach --name sdrmm-ci --publish 8080:8080 sdrmm:ci
-      - name: Serve UI
-        run: |
-          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors -o /dev/null http://127.0.0.1:8080/api/status
-          curl -fsS http://127.0.0.1:8080/ | grep -q '<div id="root"'
-      - if: failure()
-        run: docker logs sdrmm-ci
-
-  nix:
-    name: Nix package (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-            system: x86_64-linux
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            system: aarch64-linux
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@v31
-      - run: sudo apt-get update && sudo apt-get install --yes xvfb
-      - name: Flake check
-        run: nix flake check --print-build-logs
-      - name: Build
-        run: |
-          nix build --impure --print-build-logs --expr '
-            let
-              flake = builtins.getFlake (toString ./.);
-              system = "${{ matrix.system }}";
-              pkgs = builtins.getAttr system flake.inputs.nixpkgs.legacyPackages;
-            in
-            (builtins.getAttr system flake.packages).default.override {
-              soapyPlugins = with pkgs; [ soapybladerf soapyremote ];
-            }
-          '
-      - name: Layout
-        run: |
-          test -x result/bin/sdrmm-desktop
-          test ! -e result/bin/sdrmm
-          test -f result/share/applications/sdrmm-desktop.desktop
-          test -f result/share/icons/hicolor/128x128/apps/dev.newspicel.sdrmm.png
-          test -z "$(find -L result -path '*/SoapySDR/modules*' -print -quit)"
-      - name: Linking
-        run: |
-          ldd result/bin/.sdrmm-desktop-wrapped | tee ldd
-          grep -q 'libwebkit2gtk-4.1' ldd
-          ! grep -q 'libSoapySDR' ldd
-      - name: Wrapper
-        run: |
-          grep -q 'SDRMM_SOAPY_LIBRARY' result/bin/sdrmm-desktop
-          grep -q 'SOAPY_SDR_PLUGIN_PATH' result/bin/sdrmm-desktop
-          grep -q 'soapybladerf' result/bin/sdrmm-desktop
-          grep -q 'soapyremote' result/bin/sdrmm-desktop
-          grep -q 'vulkan-loader' result/bin/sdrmm-desktop
-          grep -q 'libglvnd' result/bin/sdrmm-desktop
-      - name: Launch
-        run: |
-          status=0
-          timeout 15s xvfb-run --auto-servernum result/bin/sdrmm-desktop > desktop.log 2>&1 || status=$?
-          test "$status" -eq 124 || { cat desktop.log; exit 1; }

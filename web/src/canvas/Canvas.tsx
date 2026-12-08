@@ -7,6 +7,7 @@ import {
   useNodesInitialized,
   useNodesState,
   useReactFlow,
+  type Viewport,
 } from "@xyflow/react";
 import {
   type ReactNode,
@@ -18,20 +19,33 @@ import {
   useState,
 } from "react";
 import { Button } from "../components/BaseControls";
-import { BTN_QUIET, SURFACE } from "../components/controls";
+import { BTN_QUIET, BTN_QUIET_DANGER, SURFACE } from "../components/controls";
 import { CANVAS_MOVED } from "../components/Popover";
+import { zoomSettled } from "../gl/drawLoop";
+import { useUiScale } from "../lib/prefs";
 import { createPointerSender, draggedByOthers, othersOf, usePresenceStore } from "../lib/presence";
+import {
+  isFiniteNumber,
+  isRecord,
+  orNull,
+  readRemembered,
+  rememberedKey,
+  storeRemembered,
+  within,
+} from "../lib/remembered";
+import { useCanEdit } from "../lib/role";
+import { useTouch } from "../lib/touch";
 import type { ClientCommand, PatchGraph, PatchNode, Pointer } from "../lib/types";
 import { CanvasPalette, type ScreenPoint } from "./CanvasPalette";
 import { useClipboard } from "./clipboard";
 import { useWorkspaceContext } from "./context";
-import { toFlowEdges } from "./flowEdges";
+import { keptEdges, toFlowEdges } from "./flowEdges";
 import { movedGeometry, withGeometry } from "./geometry";
 import {
   isPinned,
   isResizable,
+  naturalSize,
   nodeOf,
-  nodeSize,
   patchNode,
   pin,
   removeEdge,
@@ -40,10 +54,12 @@ import {
 } from "./graph";
 import { useGridStep } from "./grid";
 import { useConnections, useGraphChanges } from "./handlers";
+import { KeepInView } from "./KeepInView";
 import { type MenuPlace, menuPlace } from "./menuPlace";
-import { NODE_TYPES } from "./nodes";
+import { flowTypeOf, NODE_TYPES } from "./nodes";
 import { ReplaceDecoder } from "./nodes/ReplaceDecoder";
 import { PeerLayer } from "./PeerLayer";
+import { PanelSlide } from "./placement";
 import { focusNode } from "./selection";
 import { isTyping } from "./useHotkeys";
 
@@ -51,56 +67,49 @@ export interface FlowData extends Record<string, unknown> {
   node: PatchNode;
 }
 
-const FIT_VIEW = { padding: 0.12, maxZoom: 1 } as const;
+const FIT_VIEW = { padding: "5%", maxZoom: 1 } as const;
+const MIN_ZOOM = 0.15;
+const MAX_ZOOM = 2;
+const IS_ZOOM = within(MIN_ZOOM, MAX_ZOOM);
+const IS_SAVED_VIEWPORT = orNull(isViewport);
+
+export function isViewport(value: unknown): value is Viewport {
+  return (
+    isRecord(value) && isFiniteNumber(value.x) && isFiniteNumber(value.y) && IS_ZOOM(value.zoom)
+  );
+}
 
 const DELETE_KEYS = ["Backspace", "Delete"];
+const MOUSE_REACH = 20;
+const TOUCH_REACH = 40;
 
 export function Canvas() {
   const workspace = useWorkspaceContext();
   const grid = useGridStep();
+  const scale = useUiScale();
+  const touch = useTouch();
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<FlowData>>(
-    toFlowNodes(workspace.graph),
+    toFlowNodes(workspace.graph, scale),
   );
   const [edges, setEdges, onEdgesChange] = useEdgesState(
     toFlowEdges(workspace.graph, workspace.context),
   );
 
-  const pasted = useRef<ReadonlySet<string>>(new Set());
+  const { held, heldScale, markPasted } = useGraphSync(
+    workspace.graph,
+    workspace.context,
+    scale,
+    setNodes,
+    setEdges,
+  );
+  const canEdit = useCanEdit();
   const selection = nodes.filter((node) => node.selected).map((node) => node.id);
   useClipboard(
     workspace,
     selection.length > 0 ? selection : workspace.selected === null ? [] : [workspace.selected],
-    useCallback((ids: readonly string[]) => {
-      pasted.current = new Set(ids);
-    }, []),
+    markPasted,
+    canEdit,
   );
-
-  const held = useRef<PatchGraph>(workspace.graph);
-  const context = workspace.context;
-  useEffect(() => {
-    if (sameGraph(held.current, workspace.graph)) {
-      setEdges(toFlowEdges(workspace.graph, context));
-      return;
-    }
-    held.current = workspace.graph;
-    const fresh = pasted.current;
-    const arrived = workspace.graph.nodes.some((node) => fresh.has(node.id));
-    if (arrived) {
-      pasted.current = new Set();
-    }
-    setNodes((previous) =>
-      toFlowNodes(workspace.graph).map((node) => {
-        const mounted = previous.find((candidate) => candidate.id === node.id);
-        const selected = arrived ? fresh.has(node.id) : (mounted?.selected ?? false);
-        if (mounted === undefined) {
-          return { ...node, selected };
-        }
-        const position = mounted.dragging === true ? mounted.position : node.position;
-        return { ...mounted, ...node, position, selected };
-      }),
-    );
-    setEdges(toFlowEdges(workspace.graph, context));
-  }, [workspace.graph, context, setNodes, setEdges]);
 
   const focus = workspace.selected;
   useEffect(() => {
@@ -114,21 +123,19 @@ export function Canvas() {
   });
 
   const edit = workspace.edit;
-  const commitGeometry = useCallback(() => {
-    const moved = movedGeometry(flowRef.current, held.current);
-    if (moved.size === 0) {
-      return;
-    }
-    edit((snapshot) => ({ ...snapshot, graph: withGeometry(snapshot.graph, moved) }));
-  }, [edit]);
+  const commitGeometry = useCallback(
+    (ids: readonly string[]) => {
+      const moved = movedGeometry(flowRef.current, held.current, heldScale.current, new Set(ids));
+      if (moved.size === 0) {
+        return;
+      }
+      edit((snapshot) => ({ ...snapshot, graph: withGeometry(snapshot.graph, moved) }));
+    },
+    [edit, held, heldScale],
+  );
 
   const publish = usePointer(workspace.socket);
-  const selectionKey = (selection.length > 0 ? selection : [workspace.selected ?? ""])
-    .filter((id) => id !== "")
-    .join("\n");
-  useEffect(() => {
-    publish({ selected: selectionKey === "" ? [] : selectionKey.split("\n") });
-  }, [publish, selectionKey]);
+  usePublishSelection(publish, selection.length > 0 ? selection : [workspace.selected ?? ""]);
   usePeerDrags(setNodes);
 
   const { handleNodesChange, handleEdgesChange } = useGraphChanges(
@@ -139,7 +146,10 @@ export function Canvas() {
   );
 
   const { isValidConnection, onConnect, onConnectStart, onConnectEnd } = useConnections(workspace);
-  useFitOnceMeasured();
+  const viewportKey = rememberedKey("viewport", workspace.id);
+  const [saved] = useState(() => readRemembered(viewportKey, null, IS_SAVED_VIEWPORT));
+  const [slide] = useState(() => new PanelSlide());
+  useFitOnceMeasured(saved === null);
   const { screenToFlowPosition } = useReactFlow();
 
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -153,6 +163,167 @@ export function Canvas() {
 
   const select = workspace.select;
   const claimed = menu !== null || adding !== null || workspace.expanded !== null;
+  useEscapeDeselects(claimed, select, setNodes);
+
+  return (
+    <div
+      className="relative flex min-h-0 flex-1 flex-col"
+      onPointerMove={(event) => {
+        if (event.target instanceof Element && event.currentTarget.contains(event.target)) {
+          publish({ at: screenToFlowPosition({ x: event.clientX, y: event.clientY }) });
+        }
+      }}
+      onPointerLeave={() => publish({ at: null })}
+      onDoubleClick={(event) => {
+        if (
+          canEdit &&
+          event.target instanceof Element &&
+          event.target.classList.contains("react-flow__pane")
+        ) {
+          setAdding({ x: event.clientX, y: event.clientY });
+        }
+      }}
+    >
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={NODE_TYPES}
+        onlyRenderVisibleElements
+        onNodesChange={handleNodesChange}
+        onEdgesChange={handleEdgesChange}
+        onNodeDrag={(_event, _node, dragged) =>
+          publish({
+            dragging: dragged.map((node) => ({ node: node.id, position: node.position })),
+          })
+        }
+        onNodeDragStop={(_event, _node, dragged) => {
+          publish({ dragging: [] });
+          commitGeometry(dragged.map((node) => node.id));
+        }}
+        nodesDraggable={canEdit}
+        nodesConnectable={canEdit}
+        onConnect={onConnect}
+        onConnectStart={onConnectStart}
+        onConnectEnd={onConnectEnd}
+        isValidConnection={isValidConnection}
+        connectionRadius={touch ? TOUCH_REACH : MOUSE_REACH}
+        onPaneClick={() => {
+          workspace.select(null);
+          workspace.inspect(null);
+          setMenu(null);
+        }}
+        onNodeClick={(event, node) => {
+          setMenu(null);
+          workspace.inspect(addsToSelection(event) ? null : node.id);
+        }}
+        onMoveStart={(event) => {
+          if (event !== null) {
+            window.dispatchEvent(new Event(CANVAS_MOVED));
+          }
+        }}
+        onMoveEnd={(_event, viewport) => {
+          zoomSettled(viewport.zoom);
+          storeRemembered(viewportKey, slide.own(viewport));
+        }}
+        onNodeContextMenu={
+          canEdit ? (event, node) => openMenu(event, { kind: "node", id: node.id }) : undefined
+        }
+        onEdgeContextMenu={
+          canEdit ? (event, edge) => openMenu(event, { kind: "edge", id: edge.id }) : undefined
+        }
+        onPaneContextMenu={
+          canEdit ? (event) => openMenu(event as React.MouseEvent, { kind: "pane" }) : undefined
+        }
+        deleteKeyCode={canEdit && workspace.expanded === null ? DELETE_KEYS : null}
+        zoomOnDoubleClick={false}
+        snapToGrid
+        snapGrid={grid.snap}
+        panOnScroll
+        panOnScrollSpeed={1}
+        defaultViewport={saved ?? undefined}
+        minZoom={MIN_ZOOM}
+        maxZoom={MAX_ZOOM}
+        proOptions={{ hideAttribution: true }}
+        className="min-h-0 flex-1 !overflow-clip bg-bg"
+      >
+        <Background variant={BackgroundVariant.Dots} gap={grid.step} size={1} className="!bg-bg" />
+        <PeerLayer nodes={nodes} />
+        <KeepInView node={workspace.inspected} slide={slide} />
+      </ReactFlow>
+      {menu !== null && (
+        <ContextMenu
+          menu={menu}
+          onClose={() => setMenu(null)}
+          onReplace={setReplacing}
+          onAdd={setAdding}
+        />
+      )}
+      {adding !== null && <CanvasPalette at={adding} onClose={() => setAdding(null)} />}
+      {replaced !== undefined && (
+        <ReplaceDecoder node={replaced} onClose={() => setReplacing(null)} />
+      )}
+    </div>
+  );
+}
+
+/** Tells peers which nodes this operator has selected, once per change. */
+function useGraphSync(
+  graph: PatchGraph,
+  context: Parameters<typeof toFlowEdges>[1],
+  scale: number,
+  setNodes: ReturnType<typeof useNodesState<Node<FlowData>>>[1],
+  setEdges: ReturnType<typeof useEdgesState>[1],
+) {
+  const pasted = useRef<ReadonlySet<string>>(new Set());
+  const held = useRef<PatchGraph>(graph);
+  const heldScale = useRef(scale);
+  useEffect(() => {
+    if (sameGraph(held.current, graph) && heldScale.current === scale) {
+      setEdges((previous) => keptEdges(previous, toFlowEdges(graph, context)));
+      return;
+    }
+    held.current = graph;
+    heldScale.current = scale;
+    const fresh = pasted.current;
+    const arrived = graph.nodes.some((node) => fresh.has(node.id));
+    if (arrived) {
+      pasted.current = new Set();
+    }
+    setNodes((previous) => {
+      const mountedById = new Map(previous.map((node) => [node.id, node]));
+      return toFlowNodes(graph, scale).map((node) => {
+        const mounted = mountedById.get(node.id);
+        const selected = arrived ? fresh.has(node.id) : (mounted?.selected ?? false);
+        if (mounted === undefined) {
+          return { ...node, selected };
+        }
+        const position = mounted.dragging === true ? mounted.position : node.position;
+        return sameFlowNode(mounted, node, position, selected)
+          ? mounted
+          : { ...mounted, ...node, position, selected };
+      });
+    });
+    setEdges((previous) => keptEdges(previous, toFlowEdges(graph, context)));
+  }, [graph, context, scale, setNodes, setEdges]);
+  const markPasted = useCallback((ids: readonly string[]) => {
+    pasted.current = new Set(ids);
+  }, []);
+  return { held, heldScale, markPasted };
+}
+
+function usePublishSelection(publish: ReturnType<typeof usePointer>, selected: readonly string[]) {
+  const key = selected.filter((id) => id !== "").join("\n");
+  useEffect(() => {
+    publish({ selected: key === "" ? [] : key.split("\n") });
+  }, [publish, key]);
+}
+
+/** Escape clears the selection, unless a menu, palette or full screen face has the keyboard. */
+function useEscapeDeselects(
+  claimed: boolean,
+  select: (id: string | null) => void,
+  setNodes: React.Dispatch<React.SetStateAction<Node<FlowData>[]>>,
+): void {
   useEffect(() => {
     if (claimed) {
       return;
@@ -169,83 +340,10 @@ export function Canvas() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [claimed, select, setNodes]);
+}
 
-  return (
-    <div
-      className="relative flex min-h-0 flex-1 flex-col"
-      onPointerMove={(event) =>
-        publish({ at: screenToFlowPosition({ x: event.clientX, y: event.clientY }) })
-      }
-      onPointerLeave={() => publish({ at: null })}
-      onDoubleClick={(event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.classList.contains("react-flow__pane")
-        ) {
-          setAdding({ x: event.clientX, y: event.clientY });
-        }
-      }}
-    >
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={NODE_TYPES}
-        onNodesChange={handleNodesChange}
-        onEdgesChange={handleEdgesChange}
-        onNodeDrag={(_event, _node, dragged) =>
-          publish({
-            dragging: dragged.map((node) => ({ node: node.id, position: node.position })),
-          })
-        }
-        onNodeDragStop={() => {
-          publish({ dragging: [] });
-          commitGeometry();
-        }}
-        onConnect={onConnect}
-        onConnectStart={onConnectStart}
-        onConnectEnd={onConnectEnd}
-        isValidConnection={isValidConnection}
-        onPaneClick={() => {
-          workspace.select(null);
-          setMenu(null);
-        }}
-        onNodeClick={() => setMenu(null)}
-        onMoveStart={(event) => {
-          if (event !== null) {
-            window.dispatchEvent(new Event(CANVAS_MOVED));
-          }
-        }}
-        onNodeContextMenu={(event, node) => openMenu(event, { kind: "node", id: node.id })}
-        onEdgeContextMenu={(event, edge) => openMenu(event, { kind: "edge", id: edge.id })}
-        onPaneContextMenu={(event) => openMenu(event as React.MouseEvent, { kind: "pane" })}
-        deleteKeyCode={workspace.expanded === null ? DELETE_KEYS : null}
-        zoomOnDoubleClick={false}
-        snapToGrid
-        snapGrid={grid.snap}
-        panOnScroll
-        panOnScrollSpeed={1}
-        minZoom={0.15}
-        maxZoom={2}
-        proOptions={{ hideAttribution: true }}
-        className="min-h-0 flex-1 bg-bg"
-      >
-        <Background variant={BackgroundVariant.Dots} gap={grid.step} size={1} className="!bg-bg" />
-        <PeerLayer nodes={nodes} />
-      </ReactFlow>
-      {menu !== null && (
-        <ContextMenu
-          menu={menu}
-          onClose={() => setMenu(null)}
-          onReplace={setReplacing}
-          onAdd={setAdding}
-        />
-      )}
-      {adding !== null && <CanvasPalette at={adding} onClose={() => setAdding(null)} />}
-      {replaced !== undefined && (
-        <ReplaceDecoder node={replaced} onClose={() => setReplacing(null)} />
-      )}
-    </div>
-  );
+function addsToSelection(event: React.MouseEvent): boolean {
+  return event.shiftKey || event.metaKey || event.ctrlKey;
 }
 
 interface Menu {
@@ -291,10 +389,10 @@ function usePeerDrags(setNodes: ReturnType<typeof useNodesState<Node<FlowData>>>
   }, [dragged, setNodes]);
 }
 
-function useFitOnceMeasured() {
+function useFitOnceMeasured(wanted: boolean) {
   const { fitView } = useReactFlow();
   const measured = useNodesInitialized();
-  const fitted = useRef(false);
+  const fitted = useRef(!wanted);
   useEffect(() => {
     if (measured && !fitted.current) {
       fitted.current = true;
@@ -330,6 +428,7 @@ function ContextMenu({
         }),
       );
     }
+    menuItems(menuRef.current)[0]?.focus();
   }, [menu.x, menu.y]);
   const pinned = node !== undefined && isPinned(workspace.rack, node.id);
 
@@ -362,10 +461,9 @@ function ContextMenu({
     <Button
       key={label}
       type="button"
+      role="menuitem"
       title={extra.title}
-      className={`${BTN_QUIET} w-full justify-start ${
-        extra.danger === true ? "hover:text-danger" : ""
-      }`}
+      className={`${extra.danger === true ? BTN_QUIET_DANGER : BTN_QUIET} w-full justify-start`}
       onClick={() => {
         act();
         onClose();
@@ -401,7 +499,7 @@ function ContextMenu({
         })),
       ),
     );
-    if (node.size != null && isResizable(node.kind)) {
+    if (node.size != null && isResizable(node)) {
       items.push(
         item("Reset size", () =>
           workspace.edit((snapshot) => ({
@@ -431,8 +529,10 @@ function ContextMenu({
     <div
       ref={menuRef}
       role="menu"
+      tabIndex={-1}
       className={`${SURFACE} fixed z-40 flex w-52 flex-col p-1`}
       style={place}
+      onKeyDown={moveMenuFocus}
     >
       {items}
       {node !== undefined && (
@@ -444,15 +544,50 @@ function ContextMenu({
   );
 }
 
-function toFlowNodes(graph: PatchGraph): Node<FlowData>[] {
+const MENU_STEPS: Record<string, number> = { ArrowDown: 1, ArrowUp: -1 };
+
+function moveMenuFocus(event: React.KeyboardEvent<HTMLElement>) {
+  const step = MENU_STEPS[event.key];
+  if (step === undefined) {
+    return;
+  }
+  event.preventDefault();
+  const all = menuItems(event.currentTarget);
+  const at = all.findIndex((item) => item === document.activeElement);
+  const next = at === -1 ? (step > 0 ? 0 : all.length - 1) : (at + step + all.length) % all.length;
+  all[next]?.focus();
+}
+
+function menuItems(menu: HTMLElement | null): HTMLElement[] {
+  return menu === null ? [] : [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+}
+
+/** A node that kept its patch entry, place and size keeps its object, so its face does not redraw
+ * when some other node changed. */
+function sameFlowNode(
+  mounted: Node<FlowData>,
+  next: Node<FlowData>,
+  position: Node["position"],
+  selected: boolean,
+): boolean {
+  return (
+    mounted.data.node === next.data.node &&
+    mounted.position === position &&
+    mounted.width === next.width &&
+    mounted.height === next.height &&
+    (mounted.selected ?? false) === selected
+  );
+}
+
+function toFlowNodes(graph: PatchGraph, scale: number): Node<FlowData>[] {
   return graph.nodes.map((node) => {
-    const size = (isResizable(node.kind) ? node.size : null) ?? nodeSize(node.kind);
+    const size = (isResizable(node) ? node.size : null) ?? naturalSize(node, scale);
     return {
       id: node.id,
-      type: node.kind,
+      type: flowTypeOf(node.kind),
       position: node.position,
       data: { node },
-      width: isResizable(node.kind) ? size.w : undefined,
+      width: isResizable(node) ? size.w : undefined,
       height: size.h,
       dragHandle: ".node-drag",
     };

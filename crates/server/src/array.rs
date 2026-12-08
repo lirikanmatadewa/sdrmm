@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sdrmm_channels::array_processor::processor_descriptor;
+use sdrmm_array::descriptor;
 use sdrmm_engine::{ArraySpec, EngineError, LaneRef, ProcessorSpec};
 use sdrmm_wire::{
     ARRAY_PORT, ArrayCalRecord, ArrayCalSource, ArrayFailure, ArrayNode, ArrayOrientation,
@@ -17,9 +17,18 @@ use sdrmm_wire::{
     WorkspaceState, array::MAX_ARRAY_LANES,
 };
 
-use crate::{AppState, resolved::Resolved, rest::AppError};
+use crate::{
+    AppState,
+    resolved::Resolved,
+    rest::AppError,
+    supervise::Restart,
+    workspace::{self, Turned},
+};
 
 mod pump;
+mod recording;
+
+pub(crate) use recording::FOLLOWER as RECORDINGS;
 
 #[cfg(test)]
 pub(crate) use pump::handle;
@@ -382,7 +391,7 @@ impl Bring<'_> {
             let Some(array) = source_of(patch, &node.id, ARRAY_PORT) else {
                 continue;
             };
-            if !arrays.get(&array).is_some_and(|array| array.spec.is_some()) {
+            if arrays.get(&array).is_none_or(|array| array.spec.is_none()) {
                 continue;
             }
             let lane_ports = wired_lane_ports(patch, node);
@@ -393,7 +402,7 @@ impl Bring<'_> {
                 lane_ports: lane_ports.clone(),
                 steer_from: source_of(patch, &node.id, STEER_PORT),
             };
-            if let Err(error) = self.state.engine.apply_processor(spec) {
+            if let Err(error) = self.state.engine.apply_processor(&spec) {
                 refusals.push((node.id.clone(), error.to_string()));
             }
             processors.insert(node.id.clone(), ProcessorBinding { array, lane_ports });
@@ -443,21 +452,20 @@ pub(crate) fn release(state: &AppState, resolved: &Resolved) {
     for node in state.arrays.keep(&arrays, &processors) {
         state.surfaces.forget(&node);
     }
-    crate::radar::release(state, &resolved.graph);
+    crate::reports::release(state, &resolved.graph);
 }
 
 fn wired_lane_ports(patch: &ResolvedPatch, node: &PatchNode) -> Vec<String> {
     node.body
         .lane_outputs()
-        .iter()
+        .into_iter()
         .filter(|port| !patch.reaches(&node.id, port).is_empty())
-        .map(|port| (*port).to_owned())
         .collect()
 }
 
 fn surface_kind(body: &NodeBody) -> Option<StreamKind> {
     let params = body.processor_params()?;
-    processor_descriptor(params.type_id())?.surface
+    descriptor(params.type_id())?.surface()
 }
 
 pub(crate) fn reconcile(
@@ -520,7 +528,7 @@ fn send_poses(state: &AppState) {
     let now = received_ns();
     for (array, position) in fed {
         let fix = position.as_deref().and_then(|gps| state.gps.fix(gps));
-        pose(state, &array, fix, now);
+        pose(state, &array, fix.as_ref(), now);
     }
 }
 
@@ -528,7 +536,7 @@ fn received_ns() -> i64 {
     i64::try_from(sdrmm_device::now_ns()).unwrap_or(i64::MAX)
 }
 
-fn pose(state: &AppState, array: &str, fix: Option<PositionFix>, received_ns: i64) {
+fn pose(state: &AppState, array: &str, fix: Option<&PositionFix>, received_ns: i64) {
     if let Err(error) = state.engine.update_array_pose(array, fix, received_ns) {
         tracing::debug!(%error, array, "array pose refused");
         if state.arrays.pose_lost_is_news(array, Instant::now()) {
@@ -559,16 +567,20 @@ pub(crate) fn start_pump(state: &AppState) {
     if state.arrays.pumping.swap(true, Ordering::AcqRel) {
         return;
     }
-    let events = state.engine.subscribe_arrays();
-    let positions = state.gps.subscribe();
     let pumped = state.clone();
-    let _detached = crate::spawn_task("sdrmm-arrays", move || pump::run(pumped, events, positions));
+    state.supervisor.keep("arrays", Restart::OnPanic, move || {
+        pump::run(
+            pumped.clone(),
+            pumped.engine.subscribe_arrays(),
+            pumped.gps.subscribe(),
+        )
+    });
 }
 
 fn forward_pose(state: &AppState, position: &str, fix: Option<&PositionFix>) {
     let now = received_ns();
     for array in state.arrays.fed_by(position) {
-        pose(state, &array, fix.cloned(), now);
+        pose(state, &array, fix, now);
     }
 }
 
@@ -632,15 +644,44 @@ fn refusal(state: &AppState, node: &str, error: EngineError) -> AppError {
     }
 }
 
+/// Retunes an Array as one step of `author`'s history, the way a radio's settings are.
 pub(crate) fn tune(
     state: &AppState,
     node: &str,
     request: ArrayTuneRequest,
+    author: Option<&str>,
 ) -> Result<(), AppError> {
-    state
-        .engine
-        .tune_array(node, request)
-        .map_err(|error| refusal(state, node, error))
+    let _serialized = crate::rest::lock_gate(&state.apply_gate);
+    workspace::recorded(state, Turned::Array(node), author, || {
+        state
+            .engine
+            .tune_array(node, request)
+            .map_err(|error| refusal(state, node, error))
+    })
+}
+
+/// Tunes every running Array the canvas draws back to the tune `saved` holds, after undo or redo
+/// reached a step that moved one. An Array not running takes the saved tune when it next binds.
+pub(crate) fn restore_tunes(state: &AppState, graph: &PatchGraph, saved: &WorkspaceState) {
+    for status in state.engine.array_statuses() {
+        let Some(held) = saved.array(&status.node) else {
+            continue;
+        };
+        let live = ArrayTune {
+            center_hz: status.center_hz,
+            gain: status.gain,
+        };
+        if graph.node(&status.node).is_none() || live == held.tune {
+            continue;
+        }
+        let request = ArrayTuneRequest {
+            center_hz: Some(held.tune.center_hz),
+            gain: Some(held.tune.gain),
+        };
+        if let Err(err) = state.engine.tune_array(&status.node, request) {
+            tracing::warn!(%err, node = status.node, "could not step an array back");
+        }
+    }
 }
 
 pub(crate) fn calibrate(state: &AppState, node: &str) -> Result<(), AppError> {
@@ -663,7 +704,7 @@ fn recording(state: &AppState, node: &str) -> Result<bool, AppError> {
 pub(crate) fn start_recording(
     state: &AppState,
     node: &str,
-    request: ArrayRecordingRequest,
+    request: &ArrayRecordingRequest,
 ) -> Result<ArrayRecordingStarted, AppError> {
     if recording(state, node)? {
         return Err(ArrayRefusal::Refused(ALREADY_RECORDING.to_owned()).into());
@@ -672,10 +713,12 @@ pub(crate) fn start_recording(
         .engine
         .start_array_recording(node, request)
         .map_err(|error| refusal(state, node, error))?;
+    recording::remember(state, node, true)?;
     Ok(ArrayRecordingStarted { stem })
 }
 
 pub(crate) fn stop_recording(state: &AppState, node: &str) -> Result<(), AppError> {
+    recording::remember(state, node, false)?;
     if !recording(state, node)? {
         return Err(ArrayRefusal::NotRecording.into());
     }
@@ -683,6 +726,15 @@ pub(crate) fn stop_recording(state: &AppState, node: &str) -> Result<(), AppErro
         .engine
         .stop_array_recording(node)
         .map_err(|error| refusal(state, node, error))
+}
+
+#[cfg(test)]
+pub(crate) fn processor_array(state: &AppState, processor: &str) -> Option<String> {
+    state
+        .arrays
+        .processors()
+        .get(processor)
+        .map(|binding| binding.array.clone())
 }
 
 pub(crate) fn array_pose(state: &AppState, node: &str) -> Option<ArrayPose> {
@@ -709,12 +761,4 @@ pub(crate) fn array_pose(state: &AppState, node: &str) -> Option<ArrayPose> {
         heading_sigma_deg,
         heading_source,
     })
-}
-
-pub(crate) fn processor_array(state: &AppState, processor: &str) -> Option<String> {
-    state
-        .arrays
-        .processors()
-        .get(processor)
-        .map(|binding| binding.array.clone())
 }

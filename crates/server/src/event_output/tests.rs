@@ -9,9 +9,11 @@ use axum::{
     routing::any,
 };
 use reqwest::StatusCode;
+use sdrmm_channels::RttyText;
 use sdrmm_wire::{
-    ChannelNode, DecoderEvent, EventAudio, EventOutputNode, PatchEdge, PatchGraph, PatchNode,
-    PortRef, Position, RackLayout, RttyText, UpdateWorkspaceRequest, VoiceCall, WorkspaceSnapshot,
+    AccountService, ChannelNode, DecoderEvent, EventAudio, EventOutputNode, MatrixLogin, PatchEdge,
+    PatchGraph, PatchNode, PortRef, Position, RackLayout, Secret, UpdateWorkspaceRequest,
+    VoiceCall, WorkspaceSnapshot,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -53,13 +55,18 @@ fn edge(from: (&str, &str), to: (&str, &str)) -> PatchEdge {
 
 fn discord_webhook() -> EventOutputTarget {
     EventOutputTarget::Webhook {
-        url: "https://discord.com/api/webhooks/1/token".to_owned(),
+        account: "hook".to_owned(),
         format: WebhookFormat::Discord,
     }
 }
 
+fn binding(node: &str, target: EventOutputTarget) -> Binding {
+    Binding::plain(node, target)
+}
+
 fn call() -> VoiceCall {
     VoiceCall {
+        talkgroup_name: None,
         id: 7,
         node: "trunk".to_owned(),
         started_at: "2026-08-15T10:00:00Z".to_owned(),
@@ -81,6 +88,9 @@ fn call() -> VoiceCall {
             media_type: "audio/wav".to_owned(),
         }),
         audio_error: None,
+        talker_alias: None,
+        key_id: None,
+        transcript: None,
     }
 }
 
@@ -90,13 +100,13 @@ fn call_record() -> DecodedRecord {
         sinks: Vec::new(),
         callsign: None,
         freq_hz: 451_125_000.0,
-        event: DecoderEvent::Call(call()),
+        event: DecoderEvent::of(&call()),
         ..decoded()
     }
 }
 
 fn message(node: &str, record: &DecodedRecord) -> OutputMessage {
-    decoded_message(node, record, 1, view_of(record), None)
+    decoded_message(node, record, 1, view_of(record), None, "")
 }
 
 fn clip_message(node: &str, bytes: Bytes) -> OutputMessage {
@@ -107,22 +117,22 @@ fn clip_message(node: &str, bytes: Bytes) -> OutputMessage {
         stem: clip_stem(&record, &view),
         duration_ms: view.duration_ms.unwrap_or_default(),
     };
-    decoded_message(node, &record, 1, view, Some(audio))
+    decoded_message(node, &record, 1, view, Some(audio), "")
 }
 
-fn call_text(call: VoiceCall) -> OutputMessage {
+fn call_text(call: &VoiceCall) -> OutputMessage {
     message(
         "chat",
         &DecodedRecord {
-            event: DecoderEvent::Call(call),
+            event: DecoderEvent::of(call),
             ..call_record()
         },
     )
 }
 
-fn stem_of(call: VoiceCall) -> String {
+fn stem_of(call: &VoiceCall) -> String {
     let record = DecodedRecord {
-        event: DecoderEvent::Call(call),
+        event: DecoderEvent::of(call),
         ..call_record()
     };
     clip_stem(&record, &view_of(&record))
@@ -137,7 +147,7 @@ fn decoded() -> DecodedRecord {
         channel: 2,
         at: "2026-08-15T10:00:02Z".to_owned(),
         freq_hz: 14_080_000.0,
-        event: DecoderEvent::Rtty(RttyText {
+        event: DecoderEvent::of(&RttyText {
             text: "CQ TEST".to_owned(),
         }),
         view: None,
@@ -213,6 +223,14 @@ async fn capture(State(captures): State<Captures>, request: Request) -> AxumResp
         )
             .into_response();
     }
+    if uri == "/rate-limited-past-duration" {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(reqwest::header::RETRY_AFTER, "1e30")],
+            r#"{"retry_after_ms":1e300}"#,
+        )
+            .into_response();
+    }
     if uri.contains("/_matrix/media/v3/upload") {
         return (
             StatusCode::OK,
@@ -225,7 +243,7 @@ async fn capture(State(captures): State<Captures>, request: Request) -> AxumResp
 
 #[test]
 fn a_call_message_leads_with_its_mode_and_holds_the_call_facts() {
-    let body = call_text(call()).body;
+    let body = call_text(&call()).body;
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines[0], "DMR call");
     for fact in ["talkgroup 91", "from 1001", "TS2", "1.2 s"] {
@@ -236,7 +254,7 @@ fn a_call_message_leads_with_its_mode_and_holds_the_call_facts() {
 
 #[test]
 fn an_emergency_encrypted_call_names_both_flags() {
-    let body = call_text(VoiceCall {
+    let body = call_text(&VoiceCall {
         emergency: true,
         encrypted: true,
         ..call()
@@ -250,7 +268,7 @@ fn an_emergency_encrypted_call_names_both_flags() {
 
 #[test]
 fn the_html_caption_escapes_the_audio_error() {
-    let message = call_text(VoiceCall {
+    let message = call_text(&VoiceCall {
         audio_error: Some("lost <2> blocks & counting".to_owned()),
         ..call()
     });
@@ -290,11 +308,13 @@ fn resolve_maps_configured_outputs_and_the_events_port() {
                 NodeBody::Channel(ChannelNode {
                     channel_type: "rtty".to_owned(),
                     tuning_locked: false,
+                    audio: Default::default(),
                 }),
             ),
             node(
                 "configured",
                 NodeBody::EventOutput(EventOutputNode {
+                    message: String::new(),
                     target: configured.clone(),
                 }),
             ),
@@ -327,10 +347,7 @@ fn resolve_maps_configured_outputs_and_the_events_port() {
 
 fn routing_for() -> Routing {
     Routing {
-        bindings: vec![Binding {
-            node: "matched".to_owned(),
-            target: discord_webhook(),
-        }],
+        bindings: vec![binding("matched", discord_webhook())],
     }
 }
 
@@ -338,16 +355,7 @@ fn routing_for() -> Routing {
 fn decoded_records_route_only_to_outputs_the_record_reached() {
     let target = discord_webhook();
     let routing = Routing {
-        bindings: vec![
-            Binding {
-                node: "matched".to_owned(),
-                target: target.clone(),
-            },
-            Binding {
-                node: "other".to_owned(),
-                target,
-            },
-        ],
+        bindings: vec![binding("matched", target.clone()), binding("other", target)],
     };
 
     let deliveries = decoded_deliveries(&routing, &decoded(), 9, &Calls::default());
@@ -363,7 +371,7 @@ fn a_completed_call_travels_the_events_wire_like_any_other_decode() {
     let routing = routing_for();
     let record = DecodedRecord {
         origin: None,
-        event: DecoderEvent::Call(call()),
+        event: DecoderEvent::of(&call()),
         ..decoded()
     };
 
@@ -376,10 +384,7 @@ fn a_completed_call_travels_the_events_wire_like_any_other_decode() {
 
 fn recordings_routing() -> Routing {
     Routing {
-        bindings: vec![Binding {
-            node: "matched".to_owned(),
-            target: EventOutputTarget::Recordings,
-        }],
+        bindings: vec![binding("matched", EventOutputTarget::Recordings)],
     }
 }
 
@@ -418,11 +423,11 @@ fn recordings_take_the_clip_the_event_brings() {
         audio: Some(audio),
         ..analog_call()
     };
-    let wired = from_voice(DecoderEvent::Call(clipped.clone()));
+    let wired = from_voice(DecoderEvent::of(&clipped));
     let delivered = decoded_deliveries(&routing, &wired, 1, &calls);
     assert_eq!(delivered.len(), 1);
     assert!(delivered[0].message.audio.is_some());
-    let silent = from_voice(DecoderEvent::Call(VoiceCall {
+    let silent = from_voice(DecoderEvent::of(&VoiceCall {
         audio: None,
         encrypted: true,
         ..call()
@@ -432,10 +437,10 @@ fn recordings_take_the_clip_the_event_brings() {
 
 #[test]
 fn a_call_is_named_by_time_mode_frequency_and_talkgroup() {
-    assert_eq!(stem_of(analog_call()), "20261001T223100Z_AM_144.100MHz");
-    assert_eq!(stem_of(call()), "20260815T100000Z_DMR_451.125MHz_TG91");
+    assert_eq!(stem_of(&analog_call()), "20261001T223100Z_AM_144.100MHz");
+    assert_eq!(stem_of(&call()), "20260815T100000Z_DMR_451.125MHz_TG91");
     assert_eq!(
-        stem_of(VoiceCall {
+        stem_of(&VoiceCall {
             group_call: Some(false),
             ..call()
         }),
@@ -452,7 +457,7 @@ async fn a_saved_call_lands_in_the_audio_library() {
     );
     let calls = Calls::default();
     let (audio, _) = calls.store_clip(&[1, 2, 3]);
-    let record = from_voice(DecoderEvent::Call(VoiceCall {
+    let record = from_voice(DecoderEvent::of(&VoiceCall {
         audio: Some(audio),
         ..analog_call()
     }));
@@ -483,7 +488,7 @@ async fn a_saved_call_lands_in_the_audio_library() {
 #[tokio::test]
 async fn a_call_whose_audio_was_lost_says_why_it_saved_nothing() {
     let engine = Engine::with_registry(sdrmm_device::DeviceRegistry::new(), None);
-    let record = from_voice(DecoderEvent::Call(VoiceCall {
+    let record = from_voice(DecoderEvent::of(&VoiceCall {
         audio: None,
         audio_error: Some("audio stream lost 3 block(s)".to_owned()),
         ..analog_call()
@@ -582,6 +587,55 @@ async fn an_absurd_retry_after_is_capped() {
         error,
         DeliveryError::RateLimited(wait) if wait == MAX_RETRY_DELAY
     ));
+}
+
+#[tokio::test]
+async fn a_retry_after_beyond_any_duration_is_capped_without_a_panic() {
+    let (base, _captures) = server().await;
+    let response = Client::new()
+        .get(format!("{base}/rate-limited-past-duration"))
+        .send()
+        .await
+        .expect("rate limited response");
+
+    let error = checked_response("Test", response)
+        .await
+        .expect_err("rate limited");
+
+    assert!(matches!(
+        error,
+        DeliveryError::RateLimited(wait) if wait == MAX_RETRY_DELAY
+    ));
+    assert_eq!(seconds_to_delay(f64::MAX), Some(MAX_RETRY_DELAY));
+    assert_eq!(
+        retry_after_body(r#"{"retry_after_ms":1e308}"#),
+        Some(MAX_RETRY_DELAY)
+    );
+}
+
+#[tokio::test]
+async fn a_panicking_delivery_fails_its_batch_and_spares_the_worker() {
+    let crashed = guarded(async { panic!("boom") }).await;
+    assert!(
+        matches!(&crashed, Err(DeliveryError::Failed(reason)) if reason == "Delivery crashed: boom"),
+        "{crashed:?}"
+    );
+    assert!(guarded(async { Ok(()) }).await.is_ok());
+}
+
+#[test]
+fn a_stopped_delivery_worker_is_reported_on_its_output() {
+    let statuses = status::Statuses::default();
+    statuses.configure(&[
+        binding("hook", json_webhook("a")),
+        binding("other", json_webhook("b")),
+    ]);
+
+    worker_ended("hook", Ok(()), &statuses);
+
+    let error = statuses.get("hook").and_then(|status| status.error);
+    assert_eq!(error.as_deref(), Some("Delivery worker stopped, restarted"));
+    assert_eq!(statuses.get("other").and_then(|status| status.error), None);
 }
 
 #[tokio::test]
@@ -761,7 +815,7 @@ async fn matrix_sends_one_text_event_without_audio() {
 #[test]
 fn oversized_decoder_summaries_are_bounded_and_surface_truncation() {
     let mut record = decoded();
-    record.event = DecoderEvent::Rtty(RttyText {
+    record.event = DecoderEvent::of(&RttyText {
         text: "x".repeat(MAX_MESSAGE_CHARS * 2),
     });
 
@@ -879,10 +933,17 @@ async fn a_json_webhook_error_does_not_expose_the_endpoint() {
     assert!(!error.contains(secret));
 }
 
-fn json_webhook(url: String) -> EventOutputTarget {
+fn json_webhook(account: &str) -> EventOutputTarget {
     EventOutputTarget::Webhook {
-        url,
+        account: account.to_owned(),
         format: WebhookFormat::Json,
+    }
+}
+
+fn webhook_delivery(node: &str, url: String) -> Delivery {
+    Delivery {
+        login: Ok(Arc::new(Login::Webhook { url })),
+        ..delivery_to(node, json_webhook(node), &decoded())
     }
 }
 
@@ -894,26 +955,18 @@ async fn delivery_outcomes_reach_the_output_status() {
         .expect("test listener");
     let address = closed.local_addr().expect("local address");
     drop(closed);
-    let good = json_webhook(format!("{base}/hook"));
-    let bad = json_webhook(format!("http://{address}/hook"));
     let statuses = status::Statuses::default();
     statuses.configure(&[
-        Binding {
-            node: "good".to_owned(),
-            target: good.clone(),
-        },
-        Binding {
-            node: "bad".to_owned(),
-            target: bad.clone(),
-        },
+        binding("good", json_webhook("good")),
+        binding("bad", json_webhook("bad")),
     ]);
     let (sender, receiver) = mpsc::channel(DELIVERY_QUEUE);
     sender
-        .send(delivery_to("good", good, &decoded()))
+        .send(webhook_delivery("good", format!("{base}/hook")))
         .await
         .expect("queued");
     sender
-        .send(delivery_to("bad", bad, &decoded()))
+        .send(webhook_delivery("bad", format!("http://{address}/hook")))
         .await
         .expect("queued");
     drop(sender);
@@ -927,12 +980,257 @@ async fn delivery_outcomes_reach_the_output_status() {
     assert!(bad.error.expect("failure").starts_with("Webhook request:"));
 }
 
+#[tokio::test]
+async fn a_stalled_output_holds_up_only_its_own_events() {
+    let (base, _) = server().await;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test listener");
+    let address = stalled.local_addr().expect("local address");
+    let silent = tokio::spawn(async move {
+        let _connection = stalled.accept().await;
+        std::future::pending::<()>().await;
+    });
+    let statuses = status::Statuses::default();
+    statuses.configure(&[
+        binding("stalled", json_webhook("stalled")),
+        binding("good", json_webhook("good")),
+    ]);
+    let senders = senders(None);
+    let mut workers = Workers::default();
+
+    workers.enqueue(
+        &senders,
+        &statuses,
+        webhook_delivery("stalled", format!("http://{address}/hook")),
+    );
+    workers.enqueue(
+        &senders,
+        &statuses,
+        webhook_delivery("good", format!("{base}/hook")),
+    );
+    let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+        while statuses
+            .get("good")
+            .is_none_or(|status| status.delivered == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    silent.abort();
+    assert!(delivered.is_ok(), "the stalled output held up the good one");
+}
+
 fn senders(shell: Option<Arc<dyn NativeShell>>) -> Senders {
     Senders {
         client: Client::new(),
         engine: std::sync::Weak::new(),
         shell,
     }
+}
+
+fn account(store: &crate::Store, name: &str, service: AccountService) -> String {
+    store
+        .create_account(sdrmm_wire::Account {
+            id: String::new(),
+            name: name.to_owned(),
+            service,
+        })
+        .expect("account")
+        .id
+}
+
+fn influx_account(store: &crate::Store, url: String) -> String {
+    account(
+        store,
+        "Lab",
+        AccountService::Influx {
+            url,
+            org: String::new(),
+            token: Secret::Inline("kept-token".to_owned()),
+        },
+    )
+}
+
+fn influx_on(account: String) -> EventOutputTarget {
+    EventOutputTarget::Influx {
+        account,
+        bucket: "radio".to_owned(),
+    }
+}
+
+async fn problem_of(store: &Arc<crate::Store>, target: EventOutputTarget) -> Option<String> {
+    let statuses = status::Statuses::default();
+    let mut bindings = [binding("out", target)];
+    statuses.configure(&bindings);
+    resolve_logins(store, &mut bindings, &statuses).await;
+    statuses.get("out").and_then(|status| status.error)
+}
+
+#[tokio::test]
+async fn a_delivery_signs_in_with_its_accounts_credential() {
+    let (base, captures) = server().await;
+    let store = Arc::new(crate::Store::open(None).expect("store"));
+    let target = influx_on(influx_account(&store, format!("{base}/influx")));
+    let statuses = status::Statuses::default();
+    let mut bindings = [binding("influx", target)];
+    statuses.configure(&bindings);
+    resolve_logins(&store, &mut bindings, &statuses).await;
+    let [bound] = bindings;
+    let delivery = Delivery {
+        login: bound.login,
+        ..delivery_to("influx", bound.target, &decoded())
+    };
+    let (sender, receiver) = mpsc::channel(DELIVERY_QUEUE);
+    sender.send(delivery).await.expect("queued");
+    drop(sender);
+
+    deliver_all(senders(None), receiver, statuses.clone()).await;
+
+    assert_eq!(statuses.get("influx").expect("status").delivered, 1);
+    let captured = captures.lock().expect("captures");
+    assert_eq!(
+        captured[0].authorization.as_deref(),
+        Some("Token kept-token")
+    );
+}
+
+#[tokio::test]
+async fn a_missing_account_shows_until_one_is_picked() {
+    let store = Arc::new(crate::Store::open(None).expect("store"));
+
+    assert_eq!(
+        problem_of(&store, influx_on("gone".to_owned()))
+            .await
+            .as_deref(),
+        Some("InfluxDB account is gone")
+    );
+
+    let id = influx_account(&store, "http://127.0.0.1:9".to_owned());
+    assert_eq!(problem_of(&store, influx_on(id)).await, None);
+}
+
+#[tokio::test]
+async fn an_account_of_another_service_is_refused() {
+    let store = Arc::new(crate::Store::open(None).expect("store"));
+    let hook = account(
+        &store,
+        "Hook",
+        AccountService::Webhook {
+            url: Secret::Inline("https://hooks.example/a".to_owned()),
+        },
+    );
+
+    assert_eq!(
+        problem_of(&store, influx_on(hook)).await.as_deref(),
+        Some("Hook is a Webhook account, not InfluxDB")
+    );
+}
+
+fn matrix_bot(login: MatrixLogin, access_token: Secret) -> AccountService {
+    AccountService::Matrix {
+        homeserver_url: "https://matrix.example".to_owned(),
+        user: "@bot:matrix.example".to_owned(),
+        login,
+        access_token,
+        password: Secret::default(),
+        nickname: String::new(),
+        recovery_key: Secret::default(),
+        session: Secret::default(),
+        store_key: Secret::default(),
+    }
+}
+
+fn matrix_room(account: String) -> EventOutputTarget {
+    EventOutputTarget::Matrix {
+        account,
+        room_id: "!radio:matrix.example".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_matrix_account_without_its_token_cannot_send() {
+    let store = Arc::new(crate::Store::open(None).expect("store"));
+    let room = account(
+        &store,
+        "Room",
+        matrix_bot(MatrixLogin::Token, Secret::Inline("tok".to_owned())),
+    );
+    store
+        .hold()
+        .execute("UPDATE secrets SET value = ''", [])
+        .expect("emptied");
+    assert_eq!(
+        problem_of(&store, matrix_room(room)).await.as_deref(),
+        Some("Matrix token is not set")
+    );
+}
+
+#[tokio::test]
+async fn a_voice_matrix_account_cannot_send_events() {
+    let store = Arc::new(crate::Store::open(None).expect("store"));
+    for login in [MatrixLogin::Password, MatrixLogin::Oauth] {
+        let mut service = matrix_bot(login, Secret::default());
+        if let AccountService::Matrix { password, .. } = &mut service {
+            *password = Secret::Inline("pw".to_owned());
+        }
+        let bot = account(&store, "Bot", service);
+        store
+            .set_account_session(
+                &bot,
+                r#"{"kind":"oauth","client_id":"c","user_id":"@bot:matrix.example","device_id":"D","access_token":"session-token"}"#,
+            )
+            .expect("signed in");
+        assert_eq!(
+            problem_of(&store, matrix_room(bot)).await.as_deref(),
+            Some("Event output needs a token login")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stored_webhook_url_still_has_to_be_https() {
+    let store = Arc::new(crate::Store::open(None).expect("store"));
+    let hook = account(
+        &store,
+        "Hook",
+        AccountService::Webhook {
+            url: Secret::Inline("https://hooks.example/a".to_owned()),
+        },
+    );
+    store
+        .hold()
+        .execute("UPDATE secrets SET value = 'http://plain.example/hook'", [])
+        .expect("downgraded");
+
+    assert_eq!(
+        problem_of(&store, json_webhook(&hook)).await.as_deref(),
+        Some("Webhook URL is not valid")
+    );
+}
+
+#[tokio::test]
+async fn a_login_that_does_not_fit_its_output_fails_the_delivery() {
+    let statuses = status::Statuses::default();
+    statuses.configure(&[binding("hook", json_webhook("hook"))]);
+    let (sender, receiver) = mpsc::channel(DELIVERY_QUEUE);
+    let mismatched = Delivery {
+        login: Ok(Arc::new(Login::None)),
+        ..delivery_to("hook", json_webhook("hook"), &decoded())
+    };
+    sender.send(mismatched).await.expect("queued");
+    drop(sender);
+
+    deliver_all(senders(None), receiver, statuses.clone()).await;
+
+    let status = statuses.get("hook").expect("status");
+    assert_eq!(status.failed, 1);
+    assert_eq!(
+        status.error.as_deref(),
+        Some("The account does not fit this output")
+    );
 }
 
 #[derive(Debug, Default)]
@@ -954,10 +1252,7 @@ impl NativeShell for Notifications {
 
 async fn notify_once(shell: Option<Arc<dyn NativeShell>>) -> status::Statuses {
     let statuses = status::Statuses::default();
-    statuses.configure(&[Binding {
-        node: "desk".to_owned(),
-        target: EventOutputTarget::Desktop,
-    }]);
+    statuses.configure(&[binding("desk", EventOutputTarget::Desktop)]);
     let (sender, receiver) = mpsc::channel(DELIVERY_QUEUE);
     sender
         .send(delivery_to("desk", EventOutputTarget::Desktop, &decoded()))
@@ -1002,12 +1297,9 @@ fn a_call_notification_is_titled_by_its_mode() {
 
 #[test]
 fn a_full_delivery_queue_counts_the_dropped_event() {
-    let target = json_webhook("http://127.0.0.1:9/hook".to_owned());
+    let target = json_webhook("hook");
     let statuses = status::Statuses::default();
-    statuses.configure(&[Binding {
-        node: "hook".to_owned(),
-        target: target.clone(),
-    }]);
+    statuses.configure(&[binding("hook", target.clone())]);
     let (sender, _receiver) = mpsc::channel(1);
     enqueue(
         &sender,
@@ -1024,15 +1316,12 @@ fn a_full_delivery_queue_counts_the_dropped_event() {
 #[test]
 fn a_changed_target_starts_a_fresh_status() {
     let statuses = status::Statuses::default();
-    let binding = |url: &str| Binding {
-        node: "hook".to_owned(),
-        target: json_webhook(url.to_owned()),
-    };
-    statuses.configure(&[binding("http://a.test/")]);
+    let bound = |account: &str| binding("hook", json_webhook(account));
+    statuses.configure(&[bound("a")]);
     statuses.failed("hook", 2, "down".to_owned());
-    statuses.configure(&[binding("http://a.test/")]);
+    statuses.configure(&[bound("a")]);
     assert_eq!(statuses.get("hook").expect("kept").failed, 2);
-    statuses.configure(&[binding("http://b.test/")]);
+    statuses.configure(&[bound("b")]);
     assert_eq!(statuses.get("hook").expect("reset").failed, 0);
     statuses.configure(&[]);
     assert!(statuses.get("hook").is_none());
@@ -1046,6 +1335,7 @@ struct Published {
 
 #[derive(Default)]
 struct BrokerLog {
+    connects: usize,
     client_id: String,
     username: Option<String>,
     password: Option<String>,
@@ -1143,6 +1433,7 @@ fn record_connect(log: &Broker, body: &[u8]) {
         .then(|| take_string(body, &mut at))
         .flatten();
     let mut log = log.lock().expect("broker log");
+    log.connects += 1;
     log.client_id = client_id;
     log.username = username;
     log.password = password;
@@ -1160,6 +1451,62 @@ fn record_publish(log: &Broker, header: u8, body: &[u8]) -> Option<u16> {
         payload: body.get(at..)?.to_vec(),
     });
     Some(id)
+}
+
+async fn send_mqtt(target: MqttTarget<'_>, message: &OutputMessage) -> Result<(), DeliveryError> {
+    let mut brokers = MqttSessions::default();
+    let published = brokers.publish("chat", target, message).await;
+    brokers.close().await;
+    published
+}
+
+fn anonymous<'a>(broker_url: &'a str, client_id: &'a str) -> MqttTarget<'a> {
+    MqttTarget {
+        broker_url,
+        topic: "sdrmm/events",
+        username: "",
+        password: "",
+        client_id,
+    }
+}
+
+#[tokio::test]
+async fn mqtt_keeps_one_connection_across_events() {
+    let (broker_url, log) = broker().await;
+    let message = message("chat", &decoded());
+    let mut brokers = MqttSessions::default();
+
+    for _ in 0..3 {
+        brokers
+            .publish("chat", anonymous(&broker_url, "sdrmm-chat"), &message)
+            .await
+            .expect("MQTT delivery");
+    }
+    brokers.close().await;
+
+    let log = log.lock().expect("broker log");
+    assert_eq!(log.connects, 1);
+    assert_eq!(log.published.len(), 3);
+}
+
+#[tokio::test]
+async fn changed_mqtt_settings_open_a_fresh_connection() {
+    let (broker_url, log) = broker().await;
+    let message = message("chat", &decoded());
+    let mut brokers = MqttSessions::default();
+
+    for client_id in ["sdrmm-chat", "sdrmm-other"] {
+        brokers
+            .publish("chat", anonymous(&broker_url, client_id), &message)
+            .await
+            .expect("MQTT delivery");
+    }
+    brokers.close().await;
+
+    let log = log.lock().expect("broker log");
+    assert_eq!(log.connects, 2);
+    assert_eq!(log.client_id, "sdrmm-other");
+    assert_eq!(log.published.len(), 2);
 }
 
 #[tokio::test]
@@ -1254,19 +1601,24 @@ fn the_broker_url_takes_the_default_port_for_its_scheme() {
         password: "",
         client_id: "sdrmm-chat",
     };
-    for (broker_url, port) in [
-        ("mqtt://broker.example", MQTT_PORT),
-        ("mqtts://broker.example", MQTTS_PORT),
-        ("mqtt://broker.example:1884", 1_884),
+    for (broker_url, port, secure) in [
+        ("mqtt://broker.example", MQTT_PORT, false),
+        ("mqtts://broker.example", MQTTS_PORT, true),
+        ("mqtt://broker.example:1884", 1_884, false),
     ] {
-        let options = mqtt_options(&target(broker_url)).expect("broker options");
         assert_eq!(
-            options.broker().tcp_address(),
-            Some(("broker.example", port)),
+            mqtt_broker(broker_url).expect("broker address"),
+            ("broker.example".to_owned(), port, secure),
             "{broker_url}"
         );
     }
-    assert!(mqtt_options(&target("https://broker.example")).is_err());
+    assert!(mqtt_broker("https://broker.example").is_err());
+
+    let options = mqtt_options(&target("mqtt://broker.example:1884")).expect("broker options");
+    assert_eq!(
+        options.broker().tcp_address(),
+        Some(("broker.example", 1_884))
+    );
 }
 
 #[test]
@@ -1288,7 +1640,7 @@ fn spectrum_monitor_audio_is_attached_to_event_deliveries() {
             node: "monitor".to_owned(),
             transmission: 7,
         }),
-        event: DecoderEvent::Transmission(sdrmm_wire::Transmission {
+        event: DecoderEvent::of(&sdrmm_wire::Transmission {
             id: 7,
             state: sdrmm_wire::TransmissionState::Completed,
             signal: Default::default(),
@@ -1302,14 +1654,12 @@ fn spectrum_monitor_audio_is_attached_to_event_deliveries() {
             decoder_confirmed: false,
             audio: Some(audio.clone()),
             error: None,
+            transcript: None,
         }),
         ..decoded()
     };
     let mut plain = routing_for();
-    plain.bindings[0].target = EventOutputTarget::Webhook {
-        url: "https://example.com/hook".to_owned(),
-        format: WebhookFormat::Json,
-    };
+    plain.bindings[0].target = json_webhook("hook");
     let unkept = decoded_deliveries(&plain, &record, 1, &calls);
     assert!(
         unkept[0].message.audio.is_none(),
@@ -1334,7 +1684,9 @@ fn beast_listener_requires_an_event_wire_and_explicit_enable() {
     let active = store.active_workspace().unwrap().unwrap();
     let beast = |enabled| {
         NodeBody::EventOutput(EventOutputNode {
-            target: EventOutputTarget::Beast {
+            message: String::new(),
+            target: EventOutputTarget::Feed {
+                format: "beast".to_owned(),
                 address: "127.0.0.1:30005".to_owned(),
                 enabled,
             },
@@ -1347,6 +1699,7 @@ fn beast_listener_requires_an_event_wire_and_explicit_enable() {
                 NodeBody::Channel(ChannelNode {
                     channel_type: "adsb".to_owned(),
                     tuning_locked: false,
+                    audio: Default::default(),
                 }),
             ),
             node("wired", beast(true)),
@@ -1375,20 +1728,22 @@ fn beast_listener_requires_an_event_wire_and_explicit_enable() {
 }
 
 fn influx_target() -> EventOutputTarget {
-    EventOutputTarget::Influx {
-        url: "http://127.0.0.1:8086".to_owned(),
-        bucket: "radio".to_owned(),
-        org: "home".to_owned(),
-        token: "influx-token".to_owned(),
+    influx_on("db".to_owned())
+}
+
+fn postgres_target(table: &str) -> EventOutputTarget {
+    EventOutputTarget::Postgres {
+        account: "db".to_owned(),
+        table: table.to_owned(),
     }
 }
 
-fn postgres_target(url: &str, table: &str) -> EventOutputTarget {
-    EventOutputTarget::Postgres {
-        url: url.to_owned(),
-        table: table.to_owned(),
-        username: "radio".to_owned(),
-        password: "secret".to_owned(),
+fn postgres_settings<'a>(url: &'a str, table: &'a str) -> postgres::PostgresTarget<'a> {
+    postgres::PostgresTarget {
+        url,
+        table,
+        username: "radio",
+        password: "secret",
     }
 }
 
@@ -1396,6 +1751,7 @@ fn delivery_to(node: &str, target: EventOutputTarget, record: &DecodedRecord) ->
     Delivery {
         node: node.to_owned(),
         target,
+        login: Ok(Arc::new(Login::None)),
         event: "test".to_owned(),
         message: message(node, record),
     }
@@ -1418,7 +1774,7 @@ fn an_influx_point_carries_tags_event_fields_and_the_receive_time() {
 #[test]
 fn an_influx_point_escapes_names_and_strings() {
     let record = DecodedRecord {
-        event: DecoderEvent::Rtty(RttyText {
+        event: DecoderEvent::of(&RttyText {
             text: "say \"hi\"\\\nnow".to_owned(),
         }),
         ..decoded()
@@ -1500,7 +1856,7 @@ fn only_consecutive_database_deliveries_to_one_output_share_a_batch() {
 fn postgres_rows_hold_the_event_columns_and_full_record() {
     let batch = [delivery_to(
         "archive",
-        postgres_target("postgres://127.0.0.1/radio", "sdrmm_events"),
+        postgres_target("sdrmm_events"),
         &decoded(),
     )];
 
@@ -1541,13 +1897,48 @@ fn postgres_takes_credentials_beside_the_url() {
     assert_eq!(config.get_ports(), [5433]);
 }
 
+#[test]
+fn a_remote_postgres_must_speak_tls_unless_the_url_says_otherwise() {
+    use tokio_postgres::config::SslMode;
+    let mode = |url| {
+        postgres::config(&postgres::PostgresTarget {
+            url,
+            table: "sdrmm_events",
+            username: "radio",
+            password: "secret",
+        })
+        .expect("config")
+        .get_ssl_mode()
+    };
+    assert_eq!(mode("postgres://db.example/radio"), SslMode::Require);
+    assert_eq!(
+        mode("postgres://localhost,db.example/radio"),
+        SslMode::Require
+    );
+    assert_eq!(
+        mode("postgres://localhost/radio?hostaddr=192.0.2.7"),
+        SslMode::Require
+    );
+    assert_eq!(mode("postgres://127.0.0.1/radio"), SslMode::Prefer);
+    assert_eq!(mode("postgres://localhost/radio"), SslMode::Prefer);
+    assert_eq!(
+        mode("postgres://db.example/radio?sslmode=disable"),
+        SslMode::Disable
+    );
+    assert_eq!(mode("host=db.example sslmode=prefer"), SslMode::Prefer);
+}
+
 #[tokio::test]
 async fn postgres_refuses_an_unsafe_table_before_connecting() {
-    let target = postgres_target("postgres://127.0.0.1:1/radio", "events; drop");
-    let batch = [delivery_to("archive", target.clone(), &decoded())];
+    let batch = [delivery_to(
+        "archive",
+        postgres_target("events; drop"),
+        &decoded(),
+    )];
+    let settings = postgres_settings("postgres://127.0.0.1:1/radio", "events; drop");
 
     let error = postgres::Connections::default()
-        .insert("archive", &target, &batch)
+        .insert("archive", &settings, &batch)
         .await
         .expect_err("unsafe table")
         .to_string();
@@ -1562,14 +1953,15 @@ async fn an_unreachable_postgres_surfaces_the_failure() {
         .expect("test listener");
     let address = listener.local_addr().expect("local address");
     drop(listener);
-    let target = postgres_target(
-        &format!("postgres://{address}/radio?sslmode=disable"),
-        "sdrmm_events",
-    );
-    let batch = [delivery_to("archive", target.clone(), &decoded())];
+    let url = format!("postgres://{address}/radio?sslmode=disable");
+    let batch = [delivery_to(
+        "archive",
+        postgres_target("sdrmm_events"),
+        &decoded(),
+    )];
 
     let error = postgres::Connections::default()
-        .insert("archive", &target, &batch)
+        .insert("archive", &postgres_settings(&url, "sdrmm_events"), &batch)
         .await
         .expect_err("connection failure")
         .to_string();
@@ -1577,10 +1969,41 @@ async fn an_unreachable_postgres_surfaces_the_failure() {
     assert!(error.starts_with("Postgres connect:"), "{error}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_silent_postgres_times_out_instead_of_holding_the_worker() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test listener");
+    let address = listener.local_addr().expect("local address");
+    let silent = tokio::spawn(async move {
+        let _connection = listener.accept().await;
+        std::future::pending::<()>().await;
+    });
+    let url = format!("postgres://{address}/radio?sslmode=disable");
+    let batch = [delivery_to(
+        "archive",
+        postgres_target("sdrmm_events"),
+        &decoded(),
+    )];
+    let mut connections = postgres::Connections::default();
+
+    let answered = tokio::time::timeout(
+        REQUEST_TIMEOUT * 2,
+        connections.insert("archive", &postgres_settings(&url, "sdrmm_events"), &batch),
+    )
+    .await;
+
+    silent.abort();
+    assert!(
+        matches!(answered, Ok(Err(_))),
+        "a silent server held the insert"
+    );
+}
+
 #[test]
 fn a_csv_row_quotes_text_and_defuses_formulas() {
     let record = DecodedRecord {
-        event: DecoderEvent::Rtty(RttyText {
+        event: DecoderEvent::of(&RttyText {
             text: "=HYPERLINK(\"x\"), hi".to_owned(),
         }),
         ..decoded()
@@ -1612,12 +2035,14 @@ async fn csv_appends_rows_under_one_header() {
     ];
     let weak = Arc::downgrade(&engine);
 
-    csv::append(&weak, "log", &batch).await.expect("first");
-    csv::append(&weak, "log", &batch[..1])
+    file::append(&weak, file::Format::Csv, "log", &batch)
+        .await
+        .expect("first");
+    file::append(&weak, file::Format::Csv, "log", &batch[..1])
         .await
         .expect("second");
 
-    let text = std::fs::read_to_string(csv::events_dir(dir.path()).join("log.csv")).expect("read");
+    let text = std::fs::read_to_string(file::events_dir(dir.path()).join("log.csv")).expect("read");
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 4);
     assert!(lines[0].starts_with("at,kind,output"));
@@ -1639,15 +2064,50 @@ async fn csv_refuses_a_path_and_a_missing_library() {
         &decoded(),
     )];
 
-    let escape = csv::append(&weak, "../log", &batch)
+    let escape = file::append(&weak, file::Format::Csv, "../log", &batch)
         .await
         .expect_err("path");
-    let missing = csv::append(&weak, "log", &batch)
+    let missing = file::append(&weak, file::Format::Csv, "log", &batch)
         .await
         .expect_err("no library");
 
     assert!(escape.to_string().contains("plain name"), "{escape}");
     assert!(missing.to_string().contains("recordings"), "{missing}");
+}
+
+#[tokio::test]
+async fn text_appends_one_line_per_event_without_a_header() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let engine = Engine::with_registry(
+        sdrmm_device::DeviceRegistry::new(),
+        Some(dir.path().to_path_buf()),
+    );
+    let target = EventOutputTarget::Text {
+        file: "log".to_owned(),
+    };
+    let record = DecodedRecord {
+        event: DecoderEvent::of(&RttyText {
+            text: "two\nlines".to_owned(),
+        }),
+        ..decoded()
+    };
+    let batch = [
+        delivery_to("log", target.clone(), &record),
+        delivery_to("log", target, &record),
+    ];
+    let weak = Arc::downgrade(&engine);
+
+    file::append(&weak, file::Format::Text, "log", &batch)
+        .await
+        .expect("append");
+
+    let text = std::fs::read_to_string(file::events_dir(dir.path()).join("log.txt")).expect("read");
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].starts_with("2026-08-15T10:00:02Z  rtty  14.080000 MHz  two lines"),
+        "{text}"
+    );
 }
 
 fn routing_over(store: &crate::Store) -> Routing {
@@ -1658,4 +2118,29 @@ fn routing_over(store: &crate::Store) -> Routing {
         &crate::problems::ProblemBoard::default(),
     );
     routing_of(&hub.current())
+}
+
+#[test]
+fn a_layout_writes_the_message_the_operator_asked_for() {
+    let record = decoded();
+    let layout = "**{headline}** on {freq} MHz ch {record.channel}{nope}";
+    let message = decoded_message("chat", &record, 1, view_of(&record), None, layout);
+    assert_eq!(message.body, "**RTTY decode** on 14.08 MHz ch 2");
+    assert!(message.html.is_none());
+    assert!(message.laid_out);
+    assert_eq!(message.payload["text"], json!(message.body));
+}
+
+#[test]
+fn a_blank_layout_keeps_the_usual_message() {
+    let record = decoded();
+    let blank = decoded_message("chat", &record, 1, view_of(&record), None, "  ");
+    assert_eq!(blank.body, message("chat", &record).body);
+    assert!(blank.html.is_some());
+    assert!(!blank.laid_out);
+}
+
+#[test]
+fn a_laid_out_text_line_stays_on_one_line() {
+    assert_eq!(text::written("a\nb\tc"), "a b c\n");
 }

@@ -1,5 +1,12 @@
+mod growth;
+
+use growth::Growth;
+
 use super::RadarDspError;
-use super::cfar::{Hit, Strongest};
+use super::cfar::Hit;
+use super::strongest::Strongest;
+use crate::math::db::Decibels;
+use crate::math::special::parabolic_peak;
 
 pub const MAX_SNAPSHOTS: usize = 5;
 
@@ -23,73 +30,11 @@ pub struct Cluster {
     pub snapshot_count: u8,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Growth {
-    peak: Hit,
-    weight: f64,
-    row_sum: f64,
-    gate_sum: f64,
-    cells: u32,
-    min_row: u32,
-    max_row: u32,
-    strongest: [(f32, u32, u32); MAX_SNAPSHOTS],
-    held: usize,
-}
-
-impl Growth {
-    fn new(seed: Hit) -> Self {
-        Self {
-            peak: seed,
-            weight: 0.0,
-            row_sum: 0.0,
-            gate_sum: 0.0,
-            cells: 0,
-            min_row: seed.row,
-            max_row: seed.row,
-            strongest: [(0.0, 0, 0); MAX_SNAPSHOTS],
-            held: 0,
-        }
-    }
-
-    fn absorb(&mut self, hit: Hit) {
-        if hit.power > self.peak.power {
-            self.peak = hit;
-        }
-        let weight = f64::from(hit.power.max(0.0));
-        self.weight += weight;
-        self.row_sum += weight * f64::from(hit.row);
-        self.gate_sum += weight * f64::from(hit.gate);
-        self.cells += 1;
-        self.min_row = self.min_row.min(hit.row);
-        self.max_row = self.max_row.max(hit.row);
-        let entry = (hit.power, hit.row, hit.gate);
-        if self.held < MAX_SNAPSHOTS {
-            self.strongest[self.held] = entry;
-            self.held += 1;
-        } else if let Some(weakest) = self.strongest.iter_mut().min_by(|a, b| a.0.total_cmp(&b.0))
-            && weakest.0 < hit.power
-        {
-            *weakest = entry;
-        }
-    }
-
-    fn centroid(&self) -> (f32, f32) {
-        if self.weight > 0.0 {
-            (
-                (self.row_sum / self.weight) as f32,
-                (self.gate_sum / self.weight) as f32,
-            )
-        } else {
-            (self.peak.row as f32, self.peak.gate as f32)
-        }
-    }
-}
-
 pub struct Clusterer {
     gates: usize,
     rows: usize,
     marks: Vec<u32>,
-    stack: Vec<usize>,
+    stack: Vec<(usize, i64)>,
 }
 
 impl Clusterer {
@@ -151,26 +96,45 @@ impl Clusterer {
         let first = hits[self.marks[seed] as usize - 1];
         let mut growth = Growth::new(first);
         self.stack.clear();
-        self.take(seed, hits, &mut growth);
-        while let Some(cell) = self.stack.pop() {
+        self.take(seed, (seed / self.gates) as i64, hits, &mut growth);
+        while let Some((cell, unwrapped)) = self.stack.pop() {
             let (row, gate) = (cell / self.gates, cell % self.gates);
-            for next_row in row.saturating_sub(1)..=(row + 1).min(self.rows - 1) {
+            for step in -1..=1 {
+                let Some(next_row) = self.row_beside(row, step) else {
+                    continue;
+                };
                 for next_gate in gate.saturating_sub(1)..=(gate + 1).min(self.gates - 1) {
-                    self.take(next_row * self.gates + next_gate, hits, &mut growth);
+                    let next = next_row * self.gates + next_gate;
+                    self.take(next, unwrapped + step, hits, &mut growth);
                 }
             }
         }
         growth
     }
 
-    fn take(&mut self, cell: usize, hits: &[Hit], growth: &mut Growth) {
+    /// The row `step` away from `row`. Doppler rows wrap, as they do in the CFAR, once there
+    /// are enough of them for the two neighbours to differ.
+    fn row_beside(&self, row: usize, step: i64) -> Option<usize> {
+        let next = row as i64 + step;
+        if self.rows > 2 {
+            Some(next.rem_euclid(self.rows as i64) as usize)
+        } else {
+            usize::try_from(next)
+                .ok()
+                .filter(|&index| index < self.rows)
+        }
+    }
+
+    /// Takes the hit at `cell`, if one is left there, at `unwrapped`, its row counted on from the
+    /// seed across any Doppler wrap.
+    fn take(&mut self, cell: usize, unwrapped: i64, hits: &[Hit], growth: &mut Growth) {
         let mark = std::mem::take(&mut self.marks[cell]);
         if let Some(hit) = (mark as usize)
             .checked_sub(1)
             .and_then(|index| hits.get(index))
         {
-            growth.absorb(*hit);
-            self.stack.push(cell);
+            growth.absorb(*hit, unwrapped);
+            self.stack.push((cell, unwrapped));
         }
     }
 
@@ -180,7 +144,7 @@ impl Clusterer {
         let level = |r: usize, g: usize| {
             power
                 .get(r * self.gates + g)
-                .map(|value| 10.0 * value.max(INTERPOLATION_FLOOR).log10())
+                .map(|value| value.max(INTERPOLATION_FLOOR).power_to_db())
         };
         let across_gates = parabolic(
             gate.checked_sub(1).and_then(|g| level(row, g)),
@@ -190,11 +154,9 @@ impl Clusterer {
                 .flatten(),
         );
         let across_rows = parabolic(
-            row.checked_sub(1).and_then(|r| level(r, gate)),
+            self.row_beside(row, -1).and_then(|r| level(r, gate)),
             level(row, gate),
-            (row + 1 < self.rows)
-                .then(|| level(row + 1, gate))
-                .flatten(),
+            self.row_beside(row, 1).and_then(|r| level(r, gate)),
         );
         let (centroid_row, centroid_gate) = growth.centroid();
         let mut snapshots = [(0u32, 0u32); MAX_SNAPSHOTS];
@@ -203,7 +165,7 @@ impl Clusterer {
         for (slot, entry) in snapshots.iter_mut().zip(&ranked[..growth.held]) {
             *slot = (entry.1, entry.2);
         }
-        let rows_spanned = growth.max_row - growth.min_row + 1;
+        let rows_spanned = growth.rows_spanned().min(self.rows as u32);
         Cluster {
             gate: gate as f32 + across_gates,
             row: row as f32 + across_rows,
@@ -226,11 +188,7 @@ fn parabolic(minus: Option<f32>, centre: Option<f32>, plus: Option<f32>) -> f32 
     let (Some(minus), Some(centre), Some(plus)) = (minus, centre, plus) else {
         return 0.0;
     };
-    let curvature = minus - 2.0 * centre + plus;
-    if curvature >= 0.0 || curvature.is_nan() {
-        return 0.0;
-    }
-    ((minus - plus) / (2.0 * curvature)).clamp(-0.5, 0.5)
+    parabolic_peak(f64::from(minus), f64::from(centre), f64::from(plus)) as f32
 }
 
 #[cfg(test)]
@@ -271,16 +229,12 @@ mod tests {
         (out, dropped)
     }
 
-    fn db(value: f32) -> f32 {
-        10f32.powf(value / 10.0)
-    }
-
     #[test]
     fn an_elongated_patch_is_one_cluster() {
-        let hits: Vec<Hit> = [10.0, 11.0, 12.0, 11.0, 10.0]
+        let hits: Vec<Hit> = [10.0f32, 11.0, 12.0, 11.0, 10.0]
             .iter()
             .enumerate()
-            .map(|(k, &snr)| hit(8, 20 + k as u32, db(snr)))
+            .map(|(k, &snr)| hit(8, 20 + k as u32, snr.db_to_power()))
             .collect();
         let (clusters, dropped) = run(&hits, &map_of(&hits), 8, 16);
         assert_eq!(dropped, 0);
@@ -379,7 +333,30 @@ mod tests {
     }
 
     #[test]
-    fn edges_skip_interpolation() {
+    fn a_patch_across_the_doppler_wrap_is_one_cluster() {
+        let last = ROWS as u32 - 1;
+        let hits = [
+            hit(last, 12, 40.0),
+            hit(0, 12, 60.0),
+            hit(1, 12, 40.0),
+            hit(last, 13, 20.0),
+        ];
+        let (clusters, _) = run(&hits, &map_of(&hits), 8, 16);
+        assert_eq!(clusters.len(), 1);
+        let cluster = clusters[0];
+        assert_eq!(cluster.cells, 4);
+        assert_eq!(cluster.rows_spanned, 3);
+        assert_eq!(cluster.peak_row, 0);
+        assert!(cluster.row.abs() < 1e-5, "{}", cluster.row);
+        assert!(
+            (cluster.centroid_row + 0.125).abs() < 1e-5,
+            "{}",
+            cluster.centroid_row
+        );
+    }
+
+    #[test]
+    fn gate_edges_skip_interpolation() {
         let hits = [hit(0, 0, 100.0), hit(0, 1, 50.0)];
         let (clusters, _) = run(&hits, &map_of(&hits), 8, 8);
         assert_eq!(clusters[0].gate, 0.0);

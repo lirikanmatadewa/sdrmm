@@ -3,34 +3,49 @@
     "label": "dmr bptc196 hard, phase-3 cpm chain, post-FEC BER over accepted frames, seed 0xd5f, release",
     "points": [
       {
+        "ebn0_db": 10.0,
+        "errors": 15,
+        "trials": 192
+      },
+      {
+        "ebn0_db": 11.0,
+        "errors": 147,
+        "trials": 3168
+      },
+      {
+        "ebn0_db": 12.0,
+        "errors": 1134,
+        "trials": 54528
+      },
+      {
         "ebn0_db": 13.0,
-        "errors": 601,
-        "trials": 53760
+        "errors": 3186,
+        "trials": 401280
       },
       {
         "ebn0_db": 14.0,
-        "errors": 604,
-        "trials": 106272
+        "errors": 2973,
+        "trials": 1209408
       },
       {
         "ebn0_db": 15.0,
-        "errors": 908,
-        "trials": 298464
+        "errors": 1120,
+        "trials": 2084832
       },
       {
         "ebn0_db": 16.0,
-        "errors": 1074,
-        "trials": 902592
+        "errors": 192,
+        "trials": 2577600
       },
       {
         "ebn0_db": 17.0,
-        "errors": 1414,
-        "trials": 1993920
+        "errors": 41,
+        "trials": 2780544
       },
       {
         "ebn0_db": 18.0,
-        "errors": 907,
-        "trials": 2247936
+        "errors": 7,
+        "trials": 2848416
       }
     ]
   },
@@ -38,33 +53,48 @@
     "label": "dmr bptc196 hard, phase-3 cpm chain, FER (refused frames / all frames), seed 0xd5f, release",
     "points": [
       {
+        "ebn0_db": 10.0,
+        "errors": 29998,
+        "trials": 30000
+      },
+      {
+        "ebn0_db": 11.0,
+        "errors": 29967,
+        "trials": 30000
+      },
+      {
+        "ebn0_db": 12.0,
+        "errors": 29432,
+        "trials": 30000
+      },
+      {
         "ebn0_db": 13.0,
-        "errors": 12670,
-        "trials": 13230
+        "errors": 25820,
+        "trials": 30000
       },
       {
         "ebn0_db": 14.0,
-        "errors": 5615,
-        "trials": 6722
+        "errors": 17402,
+        "trials": 30000
       },
       {
         "ebn0_db": 15.0,
-        "errors": 5088,
-        "trials": 8197
+        "errors": 8283,
+        "trials": 30000
       },
       {
         "ebn0_db": 16.0,
-        "errors": 7409,
-        "trials": 16811
+        "errors": 3150,
+        "trials": 30000
       },
       {
         "ebn0_db": 17.0,
-        "errors": 9230,
+        "errors": 1036,
         "trials": 30000
       },
       {
         "ebn0_db": 18.0,
-        "errors": 6584,
+        "errors": 329,
         "trials": 30000
       }
     ]
@@ -73,34 +103,49 @@
     "label": "dmr bptc196 hard, phase-3 cpm chain, undetected-error rate (wrong accepted frames / accepted frames), seed 0xd5f, release",
     "points": [
       {
+        "ebn0_db": 10.0,
+        "errors": 2,
+        "trials": 2
+      },
+      {
+        "ebn0_db": 11.0,
+        "errors": 13,
+        "trials": 33
+      },
+      {
+        "ebn0_db": 12.0,
+        "errors": 158,
+        "trials": 568
+      },
+      {
         "ebn0_db": 13.0,
-        "errors": 90,
-        "trials": 560
+        "errors": 522,
+        "trials": 4180
       },
       {
         "ebn0_db": 14.0,
-        "errors": 110,
-        "trials": 1107
+        "errors": 517,
+        "trials": 12598
       },
       {
         "ebn0_db": 15.0,
-        "errors": 157,
-        "trials": 3109
+        "errors": 221,
+        "trials": 21717
       },
       {
         "ebn0_db": 16.0,
-        "errors": 197,
-        "trials": 9402
+        "errors": 43,
+        "trials": 26850
       },
       {
         "ebn0_db": 17.0,
-        "errors": 266,
-        "trials": 20770
+        "errors": 7,
+        "trials": 28964
       },
       {
         "ebn0_db": 18.0,
-        "errors": 170,
-        "trials": 23416
+        "errors": 2,
+        "trials": 29671
       }
     ]
   }

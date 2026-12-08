@@ -1,8 +1,7 @@
 use super::{ac_cache::AcCache, systable::SystableAssembler};
-use crate::{
-    acars::block::{AcarsBlock, parse as parse_acars},
-    datalink::hex,
-};
+use sdrmm_aviation::acars::block::{AcarsBlock, parse as parse_acars};
+use sdrmm_crypto::hex_string as hex;
+use sdrmm_decoder::Tally;
 use sdrmm_dsp::crc16_x25;
 use serde_json::{Value, json};
 
@@ -199,23 +198,41 @@ fn event(kind: &str, details: Value, raw: &[u8]) -> HfdlEvent {
     }
 }
 
+struct Lpdu {
+    size: usize,
+    aircraft: Option<Value>,
+}
+
 struct MpduHeader {
     len: usize,
-    lpdu_sizes: Vec<usize>,
+    lpdus: Vec<Lpdu>,
     who: Value,
 }
 
+fn addressed(who: &Value, aircraft: Option<&Value>) -> Value {
+    let Some(aircraft) = aircraft else {
+        return who.clone();
+    };
+    let mut only = who.clone();
+    only["aircraft"] = json!([aircraft]);
+    only
+}
+
+fn downlink_len(p: &[u8]) -> Option<usize> {
+    let len = 6 + usize::from((p[0] >> 2) & 0x0F);
+    (p.len() >= len + 2).then_some(len)
+}
+
 fn downlink_header(p: &[u8]) -> Option<MpduHeader> {
-    let count = usize::from((p[0] >> 2) & 0x0F);
-    let len = 6 + count;
-    if p.len() < len + 2 {
-        return None;
-    }
+    let len = downlink_len(p)?;
     Some(MpduHeader {
         len,
-        lpdu_sizes: p[6..len]
+        lpdus: p[6..len]
             .iter()
-            .map(|&size| usize::from(size) + 1)
+            .map(|&size| Lpdu {
+                size: usize::from(size) + 1,
+                aircraft: None,
+            })
             .collect(),
         who: json!({
             "dir": "downlink",
@@ -226,11 +243,11 @@ fn downlink_header(p: &[u8]) -> Option<MpduHeader> {
     })
 }
 
-fn uplink_header(p: &[u8]) -> Option<MpduHeader> {
+/// Walks an uplink MPDU header, handing each addressed aircraft id and its LPDU size octets
+/// to `visit`, and returns the header length.
+fn walk_uplink(p: &[u8], mut visit: impl FnMut(u8, &[u8])) -> Option<usize> {
     let aircraft_count = usize::from((p[0] >> 4) & 0x7) + 1;
-    let mut lpdu_sizes = Vec::new();
     let mut index = 2;
-    let mut aircraft = Vec::new();
     for _ in 0..aircraft_count {
         if index + 2 > p.len() {
             return None;
@@ -238,14 +255,26 @@ fn uplink_header(p: &[u8]) -> Option<MpduHeader> {
         let ac_id = p[index];
         let count = usize::from(p[index + 1] >> 4);
         index += 2;
-        let sizes = p.get(index..index + count)?;
-        lpdu_sizes.extend(sizes.iter().map(|&size| usize::from(size) + 1));
+        visit(ac_id, p.get(index..index + count)?);
         index += count;
-        aircraft.push(json!({ "aircraft_id": ac_id, "lpdus": count }));
     }
+    Some(index)
+}
+
+fn uplink_header(p: &[u8]) -> Option<MpduHeader> {
+    let mut lpdus = Vec::new();
+    let mut aircraft = Vec::new();
+    let len = walk_uplink(p, |ac_id, sizes| {
+        let entry = json!({ "aircraft_id": ac_id, "lpdus": sizes.len() });
+        lpdus.extend(sizes.iter().map(|&size| Lpdu {
+            size: usize::from(size) + 1,
+            aircraft: Some(entry.clone()),
+        }));
+        aircraft.push(entry);
+    })?;
     Some(MpduHeader {
-        len: index,
-        lpdu_sizes,
+        len,
+        lpdus,
         who: json!({
             "dir": "uplink",
             "gs_id": p[1] & 0x7F,
@@ -258,6 +287,8 @@ fn uplink_header(p: &[u8]) -> Option<MpduHeader> {
 pub struct PduParser {
     systable: SystableAssembler,
     ac_cache: AcCache,
+    /// Seconds of signal at the burst being read.
+    now: f64,
 }
 
 impl PduParser {
@@ -265,61 +296,74 @@ impl PduParser {
         Self {
             systable: SystableAssembler::default(),
             ac_cache: AcCache::new(),
+            now: 0.0,
         }
     }
 
     #[cfg(test)]
-    pub fn with_ac_cache_ttl(ttl: std::time::Duration) -> Self {
+    pub fn with_ac_cache_ttl(ttl_s: f64) -> Self {
         Self {
-            systable: SystableAssembler::default(),
-            ac_cache: AcCache::with_ttl(ttl),
+            ac_cache: AcCache::with_ttl(ttl_s),
+            ..Self::new()
         }
     }
 
     #[cfg(test)]
-    pub fn resolve_icao(&self, ac_id: u8) -> Option<&str> {
-        self.ac_cache.lookup(ac_id)
+    pub fn resolve_icao(&self, gs_id: u8, ac_id: u8) -> Option<&str> {
+        self.ac_cache.lookup(gs_id, ac_id, self.now)
     }
 
-    pub fn parse(&mut self, payload: &[u8], bps: u32, out: &mut Vec<HfdlEvent>) {
+    /// Reads one burst's PDU, heard `now` seconds into the signal, into `out`, booking in
+    /// `losses` each unit whose FCS fails.
+    pub fn parse(
+        &mut self,
+        payload: &[u8],
+        bps: u32,
+        now: f64,
+        out: &mut Vec<HfdlEvent>,
+        losses: &mut Tally,
+    ) {
+        self.now = now;
         let Some(&first) = payload.first() else {
             return;
         };
         if first & 1 == 0 {
-            parse_spdu(payload, out);
+            parse_spdu(payload, out, losses);
         } else {
-            self.parse_mpdu(payload, bps, out);
+            self.parse_mpdu(payload, bps, out, losses);
         }
     }
 
-    fn parse_mpdu(&mut self, p: &[u8], bps: u32, out: &mut Vec<HfdlEvent>) {
+    fn parse_mpdu(&mut self, p: &[u8], bps: u32, out: &mut Vec<HfdlEvent>, losses: &mut Tally) {
         let header = if p[0] & 2 != 0 {
             downlink_header(p)
         } else {
             uplink_header(p)
         };
         let Some(header) = header else {
+            losses.reject(1);
             return;
         };
         if p.len() < header.len + 2 || !fcs_ok(&p[..header.len], &p[header.len..]) {
+            losses.reject(1);
             return;
         }
         let mut offset = header.len + 2;
-        for size in header.lpdu_sizes {
-            let Some(lpdu) = p.get(offset..offset + size) else {
+        for lpdu in &header.lpdus {
+            let Some(frame) = p.get(offset..offset + lpdu.size) else {
                 break;
             };
-            self.parse_lpdu(lpdu, &header.who, bps, out);
-            offset += size;
+            let who = addressed(&header.who, lpdu.aircraft.as_ref());
+            self.parse_lpdu(frame, &who, bps, out, losses);
+            offset += lpdu.size;
         }
     }
 
     fn resolved(&self, who: &Value) -> Value {
         if who.get("dir").and_then(Value::as_str) == Some("downlink")
-            && let Some(ac_id) = who.get("aircraft_id").and_then(Value::as_u64)
-            && let Some(found) = u8::try_from(ac_id)
-                .ok()
-                .and_then(|id| self.ac_cache.lookup(id))
+            && let Some(gs_id) = id_in(who, "gs_id")
+            && let Some(ac_id) = id_in(who, "aircraft_id")
+            && let Some(found) = self.ac_cache.lookup(gs_id, ac_id, self.now)
         {
             let mut resolved = who.clone();
             resolved["icao"] = Value::String(found.to_owned());
@@ -328,8 +372,16 @@ impl PduParser {
         who.clone()
     }
 
-    fn parse_lpdu(&mut self, l: &[u8], who: &Value, bps: u32, out: &mut Vec<HfdlEvent>) {
-        if l.len() < 3 || !fcs_ok(&l[..l.len() - 2], &l[l.len() - 2..]) {
+    fn parse_lpdu(
+        &mut self,
+        l: &[u8],
+        who: &Value,
+        bps: u32,
+        out: &mut Vec<HfdlEvent>,
+        losses: &mut Tally,
+    ) {
+        if !lpdu_ok(l) {
+            losses.reject(1);
             return;
         }
         let body = &l[..l.len() - 2];
@@ -350,7 +402,9 @@ impl PduParser {
             )),
             0x9F | 0x5F if body.len() >= 5 => {
                 let icao = icao(&body[1..4]);
-                self.ac_cache.insert(body[4], &icao);
+                if let Some(gs_id) = id_in(who, "gs_id") {
+                    self.ac_cache.insert(gs_id, body[4], &icao, self.now);
+                }
                 out.push(event(
                     "logon-confirm",
                     json!({ "icao": icao, "assigned_id": body[4], "who": who }),
@@ -443,12 +497,74 @@ impl PduParser {
     }
 }
 
-fn parse_spdu(p: &[u8], out: &mut Vec<HfdlEvent>) {
-    if p.len() < SPDU_LEN || !fcs_ok(&p[..SPDU_BODY], &p[SPDU_BODY..SPDU_LEN]) {
+fn id_in(who: &Value, key: &str) -> Option<u8> {
+    who.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|id| u8::try_from(id).ok())
+}
+
+/// True when `PduParser::parse` would emit at least one event for `payload`: the SPDU FCS
+/// holds, or the MPDU header FCS and one LPDU FCS hold. Checks CRCs only and builds nothing.
+pub fn intact(payload: &[u8]) -> bool {
+    match payload.first() {
+        None => false,
+        Some(first) if first & 1 == 0 => spdu_ok(payload),
+        Some(first) => mpdu_ok(payload, first & 2 != 0),
+    }
+}
+
+fn spdu_ok(p: &[u8]) -> bool {
+    p.len() >= SPDU_LEN && fcs_ok(&p[..SPDU_BODY], &p[SPDU_BODY..SPDU_LEN])
+}
+
+fn lpdu_ok(l: &[u8]) -> bool {
+    l.len() >= 3 && fcs_ok(&l[..l.len() - 2], &l[l.len() - 2..])
+}
+
+fn mpdu_ok(p: &[u8], downlink: bool) -> bool {
+    let len = if downlink {
+        downlink_len(p)
+    } else {
+        walk_uplink(p, |_, _| {})
+    };
+    let Some(len) = len else {
+        return false;
+    };
+    if p.len() < len + 2 || !fcs_ok(&p[..len], &p[len..]) {
+        return false;
+    }
+    let mut offset = Some(len + 2);
+    let mut any = false;
+    let mut scan = |sizes: &[u8]| {
+        for &size in sizes {
+            let Some(start) = offset else {
+                return;
+            };
+            let end = start + usize::from(size) + 1;
+            offset = p.get(start..end).map(|frame| {
+                any |= lpdu_ok(frame);
+                end
+            });
+        }
+    };
+    if downlink {
+        scan(&p[6..len]);
+    } else {
+        walk_uplink(p, |_, sizes| scan(sizes));
+    }
+    any
+}
+
+fn parse_spdu(p: &[u8], out: &mut Vec<HfdlEvent>, losses: &mut Tally) {
+    if !spdu_ok(p) {
+        losses.reject(1);
         return;
     }
-    let freq_bitmap =
+    let freqs_from_nibble =
         |a: u8, b: u8, c: u8| -> u32 { u32::from(a >> 4) | u32::from(b) << 4 | u32::from(c) << 12 };
+    let freqs_from_byte = |a: u8, b: u8, c: u8| -> u32 {
+        u32::from(a) | u32::from(b) << 8 | u32::from(c & 0x0F) << 16
+    };
     out.push(event(
         "squitter",
         json!({
@@ -464,10 +580,10 @@ fn parse_spdu(p: &[u8], out: &mut Vec<HfdlEvent>) {
             "slot_assignment_hex": hex(&p[4..52]),
             "min_priority": p[52] & 0x0F,
             "systable_version": u16::from(p[53]) | ((u16::from(p[54]) & 0x0F) << 8),
-            "freqs_in_use": freq_bitmap(p[54], p[55], p[56]),
+            "freqs_in_use": freqs_from_nibble(p[54], p[55], p[56]),
             "neighbor2": {
                 "gs_id": p[57] & 0x7F,
-                "freqs": freq_bitmap(p[58].rotate_right(4), p[59], p[60]),
+                "freqs": freqs_from_byte(p[58], p[59], p[60]),
             },
             "neighbor3_gs_id": u16::from(p[60] >> 4) | ((u16::from(p[61]) & 0x7) << 4),
         }),
@@ -500,7 +616,7 @@ fn performance_data(h: &[u8], who: &Value) -> HfdlEvent {
         "flight": fix.flight,
         "lat": fix.lat, "lon": fix.lon,
         "utc_s": fix.utc_s,
-        "utc": fix.utc.clone(),
+        "utc": fix.utc,
         "version": h[15],
         "flight_leg": h[16],
         "gs_id": h[17] & 0x7F,
@@ -550,7 +666,7 @@ fn frequency_data(h: &[u8], who: &Value) -> HfdlEvent {
         "flight": fix.flight,
         "lat": fix.lat, "lon": fix.lon,
         "utc_s": fix.utc_s,
-        "utc": fix.utc.clone(),
+        "utc": fix.utc,
         "freq_data": freq_data,
         "who": who,
     });

@@ -1,15 +1,17 @@
 import { Button } from "../../components/BaseControls";
-import { broadcastTitle } from "../../components/broadcastStatus";
-import { ChannelControls, ChannelDial } from "../../components/ChannelControls";
+import { ChannelControls, ChannelDial, SquelchMargin } from "../../components/ChannelControls";
 import {
+  bandWidthHz,
+  channelFrequencyHz,
   channelHasAudio,
-  channelWidthHz,
   radioWindowHz,
   reachesHz,
 } from "../../components/channelSettings";
-import { BTN_PRIMARY } from "../../components/controls";
-import { ANY_FREQUENCY, tuningRange } from "../../components/dial";
+import { FACE_BTN } from "../../components/controls";
+import { ANY_FREQUENCY, decoderRange } from "../../components/dial";
 import { dialId } from "../../components/FrequencyDial";
+import { ChipRows } from "../../components/face/Chips";
+import { HealthStats, hasHealth } from "../../components/face/Health";
 import { FaceStats, Stat } from "../../components/face/Stats";
 import {
   DROPS_HINT,
@@ -19,134 +21,155 @@ import {
   SKIPPED_HINT,
 } from "../../components/format";
 import { SignalRow } from "../../components/SignalRow";
-import { useBroadcast } from "../../lib/broadcast";
-import { audioPassing, heardHz, useLevelStore } from "../../lib/levels";
+import { useChannelBand } from "../../lib/channelBand";
+import { statusChoices, useChannelStatus } from "../../lib/channelStatus";
+import { useChannelLevel, useChannelOpen, useChannelShiftHz } from "../../lib/levels";
 import { channelQueueSummary, queueLagging, usePipelineHealth } from "../../lib/pipeline";
 import { controllerOf, heldByOf, runsOf, sweptBy } from "../../lib/resolved";
-import type { BandMiss, BroadcastStatus, PatchNode, PatchNodeOf } from "../../lib/types";
-import { channelSettingsOf, liveChannelOf, useChannelEdit } from "../../lib/useChannelEdit";
+import { namedReadouts } from "../../lib/settingsForm";
+import type {
+  BandMiss,
+  ChannelStatus,
+  Field,
+  PatchNode,
+  PatchNodeOf,
+  Squelch,
+} from "../../lib/types";
+import {
+  channelSettingsOf,
+  type LiveChannel,
+  liveChannelOf,
+  useChannelEdit,
+} from "../../lib/useChannelEdit";
 import type { ChannelEdit } from "../../lib/useChannelPatch";
-import { useWorkspaceContext } from "../context";
+import { keyedFields } from "../../sinks/Fields";
+import { formatValue } from "../../sinks/values";
+import { useWorkspaceNow, useWorkspaceSelect, type Workspace } from "../context";
 import { nodeOf, patchNode } from "../graph";
+import { Inspect, InspectSection } from "../inspector";
 import { iqLanesOf } from "../lanes";
 import { laneOf, runningSetOf } from "../workspaceDevice";
 import { bandMissOf, bandMissSaid } from "./bandMiss";
 import { type Unbound, unboundOf } from "./channelNode";
 import { laneCenterHz, laneRateHz } from "./deviceNode";
-import { FaceBody, FaceFooter, NodeShell } from "./NodeShell";
-
-const AUDIO_FACE_W = 460;
+import { StatusGrid } from "./NodeForm";
+import { FaceBody, FaceEmpty, FaceFooter, NodeShell } from "./NodeShell";
 
 type ChannelNodeData = PatchNodeOf<"channel">["data"];
 
 export function ChannelFace({ node }: { node: PatchNode }) {
-  const workspace = useWorkspaceContext();
-  const set = runningSetOf(workspace, node.id);
-  const levels = useLevelStore((state) => (set === null ? undefined : state.byDeviceSet[set.id]));
+  const now = useWorkspaceNow();
+  const typeId = node.kind === "channel" ? node.data.channel_type : null;
+  const view = useWorkspaceSelect((workspace) => channelView(workspace, node.id, typeId));
   const editChannel = useChannelEdit();
-  const live = liveChannelOf(workspace, node.id);
-  const broadcast = useBroadcast(node.id);
+  const channelStatus = useChannelStatus(node.id);
+  const band = useChannelBand(view.settings, view.channel);
+  const shiftHz = useChannelShiftHz(view.live);
+  const passing = useChannelOpen(view.live);
   if (node.kind !== "channel") {
     return null;
   }
 
-  const typeId = node.data.channel_type;
-  const descriptor = workspace.context.channelTypes.find((type) => type.type_id === typeId);
-  const name = descriptor?.name ?? typeId.toUpperCase();
-  const channel = workspace.channels.get(node.id) ?? null;
-  const lanes = iqLanesOf(workspace.resolved, node.id);
-  const source = laneOf(workspace, node.id);
-  const unbound = unboundOf(runsOf(workspace.resolved, node.id));
-  const centerHz = set === null ? null : laneCenterHz(set, source?.stream ?? 0);
-  const settings = channelSettingsOf(workspace, node.id);
+  const { live, channel, settings, descriptor, radio, unbound } = view;
+  const name = descriptor?.name ?? node.data.channel_type.toUpperCase();
+  const centerHz = radio?.centerHz ?? null;
   const onEdit = (edit: ChannelEdit): void => editChannel(node.id, edit);
-  const level = live === null ? undefined : levels?.[live.id];
-  const frequencyHz = settings === null ? null : heardHz(settings.frequency_hz, level);
-  const spanHz = set === null ? undefined : laneRateHz(set, source?.stream ?? 0);
-  const window = radioWindowHz(centerHz, spanHz, descriptor);
+  const frequencyHz = settings === null ? null : channelFrequencyHz(settings) + shiftHz;
+  const spanHz = radio?.spanHz;
+  const window = radioWindowHz(centerHz, spanHz, band);
   const miss = bandMissOf({
     reported: channel === null ? undefined : (channel.out_of_band ?? null),
-    reaches: set === null || frequencyHz === null || reachesHz(frequencyHz, window),
+    reaches: radio === null || frequencyHz === null || reachesHz(frequencyHz, window),
   });
   const locked = node.data.tuning_locked ?? false;
-  const scanned = sweptBy(workspace.resolved, node.id);
-  const controller = controllerOf(workspace.resolved, node.id);
   const editNode = (next: Partial<ChannelNodeData>): void =>
-    workspace.edit((snapshot) => ({
+    now().edit((snapshot) => ({
       ...snapshot,
       graph: patchNode(snapshot.graph, node.id, (current) =>
         current.kind === "channel" ? { ...current, data: { ...current.data, ...next } } : current,
       ),
     }));
 
-  const carrier =
-    lanes.length > 1 && source !== null && set !== null
-      ? (nodeOf(workspace.graph, source.source)?.label ?? set.device.label)
-      : null;
   const status = faceStatus({
     live: live !== null,
     unbound,
     miss,
-    driver: scanned ? "scanning" : controller,
-    carrier,
+    driver: view.scanned ? "scanning" : view.controller,
+    carrier: view.carrier,
   });
-  const widthHz = channelWidthHz(settings?.params, descriptor);
+  const widthHz = bandWidthHz(band);
   const action = live === null ? (unbound?.action ?? null) : null;
+  const standing = unbound?.standing === true ? unbound.hint : null;
 
   return (
     <NodeShell
       node={node}
       title={name}
       category="channel"
-      subtitle={status}
+      subtitle={status ?? "Decoder"}
       badge={
         widthHz === null ? undefined : <span title="Channel bandwidth">{formatHz(widthHz)}</span>
       }
-      live={audioPassing(level)}
-      width={channelHasAudio(descriptor) ? AUDIO_FACE_W : undefined}
+      live={passing}
     >
       <FaceBody>
         {settings !== null && (
-          <div className="@container flex flex-col gap-1 border-b border-line p-2">
+          <div className="@container flex flex-col gap-1 p-2">
             <ChannelDial
-              hz={heardHz(settings.frequency_hz, level)}
-              descriptor={descriptor}
+              hz={channelFrequencyHz(settings) + shiftHz}
+              band={band}
               spanHz={spanHz ?? null}
               centerHz={centerHz}
-              range={set === null ? ANY_FREQUENCY : tuningRange(set.capabilities)}
+              range={radio?.range ?? ANY_FREQUENCY}
               dialId={dialId(node.id)}
-              wheelTunes={workspace.selected === node.id}
+              wheelTunes={view.selected}
               locked={locked}
-              heldBy={heldByOf(workspace.resolved, node.id)}
+              heldBy={view.heldBy}
               onTune={(frequency_hz) => onEdit({ frequency_hz })}
               onLock={(tuning_locked) => editNode({ tuning_locked })}
             />
-            {live !== null && (
-              <SignalRow
-                level={levels?.[live.id]}
-                squelch={settings.squelch}
-                onSquelch={
-                  channelHasAudio(descriptor) ? (squelch) => onEdit({ squelch }) : undefined
-                }
-              />
-            )}
+            <ChannelSignal live={live} />
           </div>
         )}
-        {settings !== null && (
-          <ChannelControls
-            settings={settings}
-            descriptor={descriptor}
-            broadcast={broadcast}
-            onEdit={onEdit}
-          />
-        )}
+        {standing !== null && <FaceEmpty hint={standing} />}
       </FaceBody>
+      <Inspect node={node.id}>
+        {settings !== null && (
+          <InspectSection>
+            {channelHasAudio(descriptor) && (
+              <div className="flex flex-col gap-2">
+                <ChannelSignal
+                  live={live}
+                  squelch={settings.squelch}
+                  onSquelch={(squelch) => onEdit({ squelch })}
+                />
+                <ChipRows>
+                  <SquelchMargin settings={settings} onEdit={onEdit} />
+                </ChipRows>
+              </div>
+            )}
+            <ChannelControls
+              settings={settings}
+              descriptor={descriptor}
+              band={band}
+              status={channelStatus}
+              onEdit={onEdit}
+            />
+          </InspectSection>
+        )}
+        {(channelStatus?.readouts ?? []).length > 0 && (
+          <InspectSection label="Status">
+            <StatusGrid readouts={channelStatus?.readouts ?? []} />
+          </InspectSection>
+        )}
+      </Inspect>
       <FaceFooter>
         {live !== null && (
-          <ChannelHealth
+          <ChannelFooterStats
             deviceSet={live.deviceSet}
             channel={live.id}
-            broadcast={broadcast}
+            status={channelStatus}
+            named={namedReadouts(descriptor?.settings ?? [], statusChoices(channelStatus))}
             rejected={channel?.rejected ?? 0}
             skipped={channel?.skipped ?? 0}
           />
@@ -154,9 +177,9 @@ export function ChannelFace({ node }: { node: PatchNode }) {
         {action !== null && (
           <Button
             type="button"
-            className={BTN_PRIMARY}
+            className={FACE_BTN}
             title={unbound?.hint}
-            onClick={workspace.apply}
+            onClick={() => now().apply()}
           >
             {action}
           </Button>
@@ -164,6 +187,56 @@ export function ChannelFace({ node }: { node: PatchNode }) {
       </FaceFooter>
     </NodeShell>
   );
+}
+
+/** Everything the face shows from the workspace, picked as plain values so a change elsewhere
+ * leaves the face alone. */
+function channelView(workspace: Workspace, id: string, typeId: string | null) {
+  const set = runningSetOf(workspace, id);
+  const source = laneOf(workspace, id);
+  const stream = source?.stream ?? 0;
+  const lanes = iqLanesOf(workspace.resolved, id);
+  return {
+    live: liveChannelOf(workspace, id),
+    channel: workspace.channels.get(id) ?? null,
+    settings: channelSettingsOf(workspace, id),
+    descriptor: workspace.context.channelTypes.find((type) => type.type_id === typeId),
+    radio:
+      set === null
+        ? null
+        : {
+            centerHz: laneCenterHz(set, stream),
+            spanHz: laneRateHz(set, stream),
+            range: decoderRange(
+              set.capabilities,
+              laneCenterHz(set, stream),
+              laneRateHz(set, stream),
+            ),
+          },
+    unbound: unboundOf(runsOf(workspace.resolved, id)),
+    carrier:
+      lanes.length > 1 && source !== null && set !== null
+        ? (nodeOf(workspace.graph, source.source)?.label ?? set.device.label)
+        : null,
+    scanned: sweptBy(workspace.resolved, id),
+    controller: controllerOf(workspace.resolved, id),
+    heldBy: heldByOf(workspace.resolved, id),
+    selected: workspace.selected === id,
+  };
+}
+
+/** The meter reads its own level, so the face does not redraw ten times a second. */
+function ChannelSignal({
+  live,
+  squelch,
+  onSquelch,
+}: {
+  live: LiveChannel | null;
+  squelch?: Squelch;
+  onSquelch?: (squelch: Squelch) => void;
+}) {
+  const level = useChannelLevel(live);
+  return <SignalRow level={level} squelch={squelch} onSquelch={onSquelch} />;
 }
 
 function faceStatus({
@@ -201,26 +274,30 @@ function faceStatus({
   return undefined;
 }
 
-function ChannelHealth({
+function ChannelFooterStats({
   deviceSet,
   channel,
-  broadcast,
+  status,
+  named,
   rejected,
   skipped,
 }: {
   deviceSet: number;
   channel: number;
-  broadcast: BroadcastStatus | undefined;
+  status: ChannelStatus | undefined;
+  named: ReadonlySet<string>;
   rejected: number;
   skipped: number;
 }) {
-  const health = usePipelineHealth((state) => state.health);
-  const summary = channelQueueSummary(health, deviceSet, channel);
+  const pipeline = usePipelineHealth((state) => state.health);
+  const summary = channelQueueSummary(pipeline, deviceSet, channel);
   const dropped = summary?.dropped ?? 0;
+  const readouts = (status?.readouts ?? []).filter((field) => !named.has(field.key));
   if (
     !queueLagging(summary) &&
     dropped === 0 &&
-    broadcast === undefined &&
+    !hasHealth(status?.health) &&
+    readouts.length === 0 &&
     rejected === 0 &&
     skipped === 0
   ) {
@@ -228,7 +305,8 @@ function ChannelHealth({
   }
   return (
     <FaceStats>
-      {broadcast !== undefined && <BroadcastStats status={broadcast} />}
+      <HealthStats health={status?.health} />
+      <StatusReadouts readouts={readouts} />
       {queueLagging(summary) && (
         <Stat label="Queue" title={summary.detail} tone="warn">
           {summary.oldestMs.toFixed(0)} ms
@@ -253,14 +331,10 @@ function ChannelHealth({
   );
 }
 
-function BroadcastStats({ status }: { status: BroadcastStatus }) {
-  const title = broadcastTitle(status);
-  if (!status.locked) {
-    return <Stat label="No lock" title={title} tone="warn" />;
-  }
-  return (
-    <Stat label="SNR" title={title} tone="ok">
-      {status.snr_db.toFixed(1)} dB
+export function StatusReadouts({ readouts }: { readouts: readonly Field[] }) {
+  return keyedFields(readouts).map(([key, field]) => (
+    <Stat key={key} label={field.label} title={field.label}>
+      {formatValue(field.value)}
     </Stat>
-  );
+  ));
 }

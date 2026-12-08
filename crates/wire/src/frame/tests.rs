@@ -92,7 +92,7 @@ fn surfaces() -> [SurfaceFrame; 4] {
 fn spectrum_roundtrip() {
     let bins: Vec<u8> = (0..64u16).map(|i| (i * 4) as u8).collect();
     let frame = spectrum(&bins);
-    let buf = frame.encode();
+    let buf = frame.encode().expect("encode");
     assert_eq!(buf.len(), frame.encoded_len());
     assert_eq!(SpectrumFrame::decode(&buf), Ok(frame));
 }
@@ -108,7 +108,7 @@ fn audio_roundtrip_in_both_layouts() {
             ch_layout,
             opus: &opus,
         };
-        let buf = frame.encode();
+        let buf = frame.encode().expect("encode");
         assert_eq!(buf.len(), frame.encoded_len());
         assert_eq!(AudioFrame::decode(&buf), Ok(frame));
     }
@@ -131,7 +131,7 @@ fn symbols_roundtrip_carrying_both_the_cloud_and_its_reference() {
         reference: &reference,
         symbols: &symbols,
     };
-    let buf = frame.encode();
+    let buf = frame.encode().expect("encode");
     assert_eq!(buf.len(), frame.encoded_len());
     let header = peek_header(&buf).expect("header");
     assert_eq!(header.kind, FrameKind::Symbols);
@@ -170,26 +170,47 @@ fn a_level_plane_frame_needs_no_reference_pairs() {
         reference: &symbols,
         symbols: &symbols,
     };
-    let buf = frame.encode();
+    let buf = frame.encode().expect("encode");
     assert_eq!(buf.len(), frame.encoded_len());
     assert_eq!(SymbolPlane::from_u8(buf[16]), Some(SymbolPlane::Level));
 }
 
 #[test]
-fn iq_roundtrip() {
-    let samples: Vec<f32> = (0..32).map(|i| i as f32 * 0.03125 - 0.5).collect();
+fn every_plane_reads_back_from_its_byte() {
+    for plane in SymbolPlane::ALL {
+        assert_eq!(SymbolPlane::from_u8(plane as u8), Some(plane));
+    }
+    assert_eq!(SymbolPlane::from_u8(SymbolPlane::ALL.len() as u8), None);
+    assert_eq!(SymbolPlane::Carriers.width(), SymbolPlane::Complex.width());
+    assert_eq!(SymbolPlane::Level.width(), 1);
+}
+
+#[test]
+fn typescript_planes_follow_the_byte_order() {
+    let ts = typescript_frames();
+    assert!(
+        ts.contains(
+            "export const SYMBOL_PLANES = [\"complex\", \"level\", \"carriers\"] as const;"
+        )
+    );
+}
+
+#[test]
+fn iq_samples_travel_as_sixteen_bits_beside_their_scale() {
+    let samples: Vec<i16> = (0..32).map(|i| i * 1000 - 16_000).collect();
     let frame = IqFrame {
         stream_id: 0x8100,
         seq: 3,
         timestamp: 48_000,
         sample_rate: 24_000.0,
         center_hz: 145_800_000.0,
+        scale: 0.5,
         samples: &samples,
     };
-    let buf = frame.encode();
+    let buf = frame.encode().expect("encode");
     assert_eq!(buf.len(), frame.encoded_len());
     let header = peek_header(&buf).expect("header");
-    assert_eq!(header.kind, FrameKind::IqF32);
+    assert_eq!(header.kind, FrameKind::IqI16);
     assert_eq!(
         f64::from_le_bytes(buf[16..24].try_into().unwrap()),
         145_800_000.0
@@ -198,50 +219,73 @@ fn iq_roundtrip() {
         f32::from_le_bytes(buf[24..28].try_into().unwrap()),
         24_000.0
     );
-    let (chunks, _) = buf[28..].as_chunks::<4>();
-    let out: Vec<f32> = chunks.iter().copied().map(f32::from_le_bytes).collect();
+    assert_eq!(f32::from_le_bytes(buf[28..32].try_into().unwrap()), 0.5);
+    let (chunks, rest) = buf[32..].as_chunks::<2>();
+    assert!(rest.is_empty());
+    let out: Vec<i16> = chunks.iter().copied().map(i16::from_le_bytes).collect();
     assert_eq!(out, samples);
 }
 
+fn iq(samples: &[i16]) -> IqFrame<'_> {
+    IqFrame {
+        stream_id: 0x8100,
+        seq: 1,
+        timestamp: 0,
+        sample_rate: 24_000.0,
+        center_hz: 145_800_000.0,
+        scale: 1.0,
+        samples,
+    }
+}
+
 #[test]
-fn video_roundtrip() {
-    let luma: Vec<u8> = (0..(8u32 * 4)).map(|i| (i * 7) as u8).collect();
-    let frame = VideoFrame {
+fn an_iq_frame_without_whole_pairs_is_refused() {
+    assert_eq!(iq(&[]).encode(), Err(FrameError::Shape));
+    assert_eq!(iq(&[1, 2, 3]).encode(), Err(FrameError::Shape));
+    assert!(iq(&[1, 2]).encode().is_ok());
+}
+
+fn video(channels: u8, jpeg: &[u8]) -> VideoFrame<'_> {
+    VideoFrame {
         stream_id: 0x8001,
         seq: 9,
         timestamp: 2_000_000,
         width: 8,
         height: 4,
-        data: VideoData::Gray(&luma),
-    };
-    let buf = frame.encode();
-    assert_eq!(buf.len(), frame.encoded_len());
-    assert_eq!(VideoFrame::decode(&buf), Ok(frame));
+        channels,
+        jpeg,
+    }
 }
 
 #[test]
-fn rgb_video_roundtrip() {
-    let rgb: Vec<u8> = (0..(3 * 3 * 2)).map(|i| (i * 11) as u8).collect();
-    let frame = VideoFrame {
-        stream_id: 12,
-        seq: 4,
-        timestamp: 99,
-        width: 3,
-        height: 2,
-        data: VideoData::Rgb(&rgb),
+fn video_roundtrip() {
+    for channels in [VIDEO_GRAY, VIDEO_RGB] {
+        let frame = video(channels, &[0xff, 0xd8, 0xff, 0xd9]);
+        let buf = frame.encode().expect("encode");
+        assert_eq!(buf.len(), frame.encoded_len());
+        assert_eq!(
+            peek_header(&buf).expect("header").kind,
+            FrameKind::VideoJpeg
+        );
+        assert_eq!(VideoFrame::decode(&buf), Ok(frame));
+    }
+}
+
+#[test]
+fn a_video_frame_without_a_picture_or_with_odd_channels_is_refused() {
+    assert_eq!(video(VIDEO_GRAY, &[]).encode(), Err(FrameError::Shape));
+    assert_eq!(video(2, &[0xff]).encode(), Err(FrameError::Shape));
+    let empty = VideoFrame {
+        width: 0,
+        ..video(VIDEO_RGB, &[0xff])
     };
-    let buf = frame.encode();
-    let decoded = VideoFrame::decode(&buf).expect("decode");
-    assert_eq!(decoded.data, VideoData::Rgb(&rgb));
-    let mut short = buf.clone();
-    short.pop();
-    assert_eq!(VideoFrame::decode(&short), Err(FrameError::Shape));
+    assert_eq!(empty.encode(), Err(FrameError::Shape));
 }
 
 #[test]
 fn a_range_doppler_surface_encodes_its_shape_ahead_of_its_cells() {
     let owned = range_doppler();
-    let buf = owned.frame().encode();
+    let buf = owned.frame().encode().expect("encode");
     assert_eq!(buf.len(), owned.frame().encoded_len());
     assert_eq!(FrameKind::from_u8(buf[1]), Some(FrameKind::RangeDoppler));
     assert_eq!(u16::from_le_bytes([buf[16], buf[17]]), 4);
@@ -255,17 +299,23 @@ fn a_range_doppler_surface_encodes_its_shape_ahead_of_its_cells() {
 fn range_doppler_frame_round_trips() {
     let owned = range_doppler();
     let frame = owned.frame();
-    assert_eq!(RangeDopplerFrame::decode(&frame.encode()), Ok(frame));
+    assert_eq!(
+        RangeDopplerFrame::decode(&frame.encode().expect("encode")),
+        Ok(frame)
+    );
     let surface = SurfaceFrame::RangeDoppler(owned.clone());
-    assert_eq!(surface.encode(9), owned.frame().encode());
+    assert_eq!(
+        surface.encode(9).expect("encode"),
+        owned.frame().encode().expect("encode")
+    );
 }
 
 #[test]
 fn range_doppler_frame_decode_checks_shape() {
     let owned = range_doppler();
-    let buf = owned.frame().encode();
+    let buf = owned.frame().encode().expect("encode");
     assert_eq!(RangeDopplerFrame::decode(&buf), Ok(owned.frame()));
-    let mut short = buf.clone();
+    let mut short = buf;
     short.pop();
     assert_eq!(RangeDopplerFrame::decode(&short), Err(FrameError::Shape));
     let empty = RangeDopplerOwned {
@@ -274,56 +324,86 @@ fn range_doppler_frame_decode_checks_shape() {
         cells: Vec::new(),
         ..range_doppler()
     };
-    assert_eq!(
-        RangeDopplerFrame::decode(&empty.frame().encode()),
-        Err(FrameError::Shape)
-    );
+    assert_eq!(empty.frame().encode(), Err(FrameError::Shape));
 }
 
 #[test]
 fn spatial_visibility_and_fusion_frames_round_trip() {
     let spatial = spatial();
-    let buf = spatial.frame().encode();
+    let buf = spatial.frame().encode().expect("encode");
     assert_eq!(SpatialSpectrumFrame::decode(&buf), Ok(spatial.frame()));
     let visibility = visibility();
-    let buf = visibility.frame().encode();
+    let buf = visibility.frame().encode().expect("encode");
     assert_eq!(VisibilityFrame::decode(&buf), Ok(visibility.frame()));
     let grid = fusion_grid();
-    let buf = grid.frame().encode();
+    let buf = grid.frame().encode().expect("encode");
     assert_eq!(FusionGridFrame::decode(&buf), Ok(grid.frame()));
 }
 
 #[test]
 fn a_frame_with_short_cells_is_refused() {
+    let whole = spatial().frame().encode().expect("encode");
+    assert_eq!(
+        SpatialSpectrumFrame::decode(&whole[..whole.len() - 1]),
+        Err(FrameError::Shape)
+    );
     let mut spatial = spatial();
     spatial.cells.pop();
-    assert_eq!(
-        SpatialSpectrumFrame::decode(&spatial.frame().encode()),
-        Err(FrameError::Shape)
-    );
+    assert_eq!(spatial.frame().encode(), Err(FrameError::Shape));
     let mut visibility = visibility();
     visibility.phase.pop();
-    assert_eq!(
-        VisibilityFrame::decode(&visibility.frame().encode()),
-        Err(FrameError::Shape)
-    );
+    assert_eq!(visibility.frame().encode(), Err(FrameError::Shape));
     let big = FusionGridOwned {
         cols: FUSION_FRAME_CELLS + 1,
         rows: 1,
         cells: vec![0; usize::from(FUSION_FRAME_CELLS) + 1],
         ..fusion_grid()
     };
-    assert_eq!(
-        FusionGridFrame::decode(&big.frame().encode()),
-        Err(FrameError::Shape)
-    );
+    assert_eq!(big.frame().encode(), Err(FrameError::Shape));
+}
+
+#[test]
+fn a_visibility_frame_past_the_length_prefix_is_refused_at_encode() {
+    let bins = u16::MAX;
+    let over = VisibilityOwned {
+        baselines: 2,
+        bins,
+        amplitude: vec![0; usize::from(bins) * 2],
+        phase: vec![0; usize::from(bins) * 2],
+        ..visibility()
+    };
+    let cells = usize::from(bins) * 2;
+    assert_eq!(over.frame().encode(), Err(FrameError::Oversize(cells)));
+}
+
+#[test]
+fn a_symbol_reference_past_the_length_prefix_is_refused_at_encode() {
+    let reference = vec![0.0f32; usize::from(u16::MAX) + 1];
+    let symbols = [0.5f32, -0.5];
+    let frame = SymbolFrame {
+        stream_id: 1,
+        seq: 0,
+        timestamp: 0,
+        plane: SymbolPlane::Complex,
+        symbol_rate: 4800.0,
+        evm: 0.0,
+        mer_db: 0.0,
+        margin: 0.0,
+        freq_error_hz: 0.0,
+        reference: &reference,
+        symbols: &symbols,
+    };
+    assert_eq!(frame.encode(), Err(FrameError::Oversize(reference.len())));
 }
 
 #[test]
 fn every_decodable_frame_round_trips() {
     let bins = [0u8, 127, 255];
     let spectrum = spectrum(&bins);
-    assert_eq!(SpectrumFrame::decode(&spectrum.encode()), Ok(spectrum));
+    assert_eq!(
+        SpectrumFrame::decode(&spectrum.encode().expect("encode")),
+        Ok(spectrum)
+    );
     let opus = [1u8, 2, 3];
     let audio = AudioFrame {
         stream_id: 1,
@@ -332,19 +412,12 @@ fn every_decodable_frame_round_trips() {
         ch_layout: 2,
         opus: &opus,
     };
-    assert_eq!(AudioFrame::decode(&audio.encode()), Ok(audio));
-    let pixels = [1u8, 2];
-    let video = VideoFrame {
-        stream_id: 1,
-        seq: 2,
-        timestamp: 3,
-        width: 2,
-        height: 1,
-        data: VideoData::Gray(&pixels),
-    };
-    assert_eq!(VideoFrame::decode(&video.encode()), Ok(video));
+    assert_eq!(
+        AudioFrame::decode(&audio.encode().expect("encode")),
+        Ok(audio)
+    );
     for surface in surfaces() {
-        let buf = surface.encode(31);
+        let buf = surface.encode(31).expect("encode");
         let header = peek_header(&buf).expect("header");
         assert_eq!(header.stream_id, 31);
         let decoded = match &surface {
@@ -400,20 +473,20 @@ fn surfaces_name_their_stream_kind() {
 #[test]
 fn a_short_frame_is_short() {
     let bins = [1u8, 2, 3];
-    let buf = spectrum(&bins).encode();
+    let buf = spectrum(&bins).encode().expect("encode");
     for len in 0..HEADER_LEN {
         assert_eq!(SpectrumFrame::decode(&buf[..len]), Err(FrameError::Short));
         assert_eq!(peek_header(&buf[..len]), Err(FrameError::Short));
     }
     assert_eq!(SpectrumFrame::decode(&buf[..20]), Err(FrameError::Short));
-    let grid = fusion_grid().frame().encode();
+    let grid = fusion_grid().frame().encode().expect("encode");
     assert_eq!(FusionGridFrame::decode(&grid[..30]), Err(FrameError::Short));
 }
 
 #[test]
 fn a_wrong_kind_is_refused() {
     let bins = [1u8, 2, 3];
-    let buf = spectrum(&bins).encode();
+    let buf = spectrum(&bins).encode().expect("encode");
     assert_eq!(
         RangeDopplerFrame::decode(&buf),
         Err(FrameError::Kind(FrameKind::Spectrum as u8))
@@ -430,13 +503,13 @@ fn a_wrong_kind_is_refused() {
 #[test]
 fn a_bad_bytes16_length_is_length() {
     let bins = [1u8, 2, 3];
-    let mut buf = spectrum(&bins).encode();
+    let mut buf = spectrum(&bins).encode().expect("encode");
     buf[40] = 9;
     assert_eq!(SpectrumFrame::decode(&buf), Err(FrameError::Length));
-    let mut trailing = spectrum(&bins).encode();
+    let mut trailing = spectrum(&bins).encode().expect("encode");
     trailing.push(0);
     assert_eq!(SpectrumFrame::decode(&trailing), Err(FrameError::Length));
-    let mut visibility = visibility().frame().encode();
+    let mut visibility = visibility().frame().encode().expect("encode");
     let at = HEADER_LEN + 8 + 4 + 2 + 2 + 4 + 4;
     visibility[at] = 200;
     assert_eq!(
@@ -447,7 +520,7 @@ fn a_bad_bytes16_length_is_length() {
 
 #[test]
 fn peek_header_reads_without_decoding() {
-    let mut buf = range_doppler().frame().encode();
+    let mut buf = range_doppler().frame().encode().expect("encode");
     buf.truncate(HEADER_LEN);
     let header = peek_header(&buf).expect("header");
     assert_eq!(
@@ -467,19 +540,20 @@ fn every_frame_kind_survives_the_byte_it_is_written_as() {
     for (byte, kind) in [
         (0u8, FrameKind::Spectrum),
         (1, FrameKind::AudioOpus),
-        (2, FrameKind::IqF32),
-        (3, FrameKind::VideoGray),
-        (4, FrameKind::VideoRgb),
         (5, FrameKind::Symbols),
         (6, FrameKind::RangeDoppler),
         (7, FrameKind::SpatialSpectrum),
         (8, FrameKind::Visibility),
         (9, FrameKind::FusionGrid),
+        (10, FrameKind::IqI16),
+        (11, FrameKind::VideoJpeg),
     ] {
         assert_eq!(FrameKind::from_u8(byte), Some(kind));
         assert_eq!(kind as u8, byte);
     }
-    assert_eq!(FrameKind::from_u8(10), None);
+    for retired in [2, 3, 4, 12] {
+        assert_eq!(FrameKind::from_u8(retired), None);
+    }
 }
 
 #[test]
@@ -505,4 +579,22 @@ fn typescript_frames_include_the_new_kinds() {
         assert!(ts.contains(needle), "missing {needle}");
     }
     assert!(!ts.contains("rangeStepUs"));
+}
+
+#[test]
+fn a_surface_slot_takes_an_encoded_frame_of_its_kind() {
+    let sent = SurfaceFrame::RangeDoppler(RangeDopplerOwned {
+        stream_id: 0,
+        ..range_doppler()
+    });
+    let bytes = sent.encode(0).expect("encodes");
+    let mut slot = SurfaceFrame::RangeDoppler(RangeDopplerOwned {
+        cells: Vec::with_capacity(4_096),
+        ..RangeDopplerOwned::default()
+    });
+    slot.assign(&bytes).expect("a range-Doppler frame");
+    assert_eq!(slot, sent);
+    let mut other = SurfaceFrame::SpatialSpectrum(spatial());
+    assert!(other.assign(&bytes).is_err());
+    assert_eq!(other, SurfaceFrame::SpatialSpectrum(spatial()));
 }

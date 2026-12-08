@@ -29,11 +29,15 @@ export function formatIds(ids: readonly number[] | undefined): string {
   return (ids ?? []).join(", ");
 }
 
+export function textLength(text: string): number {
+  return Array.from(text).length;
+}
+
 export function parseWords(text: string): string[] {
   const seen = new Set<string>();
   for (const token of text.split(/[\s,]+/)) {
     const word = token.trim();
-    if (word !== "" && word.length <= MAX_FILTER_TEXT_LEN) {
+    if (word !== "" && textLength(word) <= MAX_FILTER_TEXT_LEN) {
       seen.add(word);
     }
   }
@@ -88,6 +92,12 @@ export function offeredBy(feeds: readonly Feed[]): string[] {
   return [...kinds].toSorted();
 }
 
+/** The kinds given a chip: each offered one, and each held one so a stale kind can be cleared. */
+export function kindChoices(offered: readonly string[], held: readonly string[]): string[] {
+  const kinds = [...new Set([...offered, ...held])].toSorted();
+  return kinds.length > 1 || held.length > 0 ? kinds : [];
+}
+
 export const FILTER_MODES: readonly { value: FilterMode; label: string; title: string }[] = [
   { value: "keep", label: "Keep", title: "Only events matching every rule pass" },
   { value: "drop", label: "Drop", title: "Events matching every rule are removed" },
@@ -97,38 +107,24 @@ export function filterMode(filter: EventFilterNode): FilterMode {
   return filter.mode ?? "keep";
 }
 
-export function filterSaid(filter: EventFilterNode): string {
-  const parts: string[] = [];
-  const kinds = filter.kinds ?? [];
-  parts.push(kinds.length === 0 ? "every event" : kinds.join(", "));
-  if ((filter.stations ?? []).length > 0) {
-    parts.push(formatWords(filter.stations));
-  }
-  if ((filter.contains ?? "") !== "") {
-    parts.push(`"${filter.contains}"`);
-  }
-  if (filter.has_position != null) {
-    parts.push(filter.has_position ? "with a fix" : "without a fix");
-  }
-  if ((filter.talkgroups ?? []).length > 0) {
-    parts.push(`TG ${formatIds(filter.talkgroups)}`);
-  }
-  if ((filter.radios ?? []).length > 0) {
-    parts.push(`radio ${formatIds(filter.radios)}`);
-  }
-  if (filter.encrypted != null) {
-    parts.push(filter.encrypted ? "encrypted" : "clear");
-  }
-  if (filter.emergency != null) {
-    parts.push(filter.emergency ? "emergency" : "routine");
-  }
-  if ((filter.min_duration_ms ?? 0) > 0) {
-    parts.push(`over ${((filter.min_duration_ms ?? 0) / 1000).toFixed(1)} s`);
-  }
-  if (filterMode(filter) === "drop" && parts.length === 1 && kinds.length === 0) {
-    return "drop nothing";
-  }
-  return `${filterMode(filter)} ${parts.join(" · ")}`;
+export function filterModeLabel(filter: EventFilterNode): string {
+  const mode = filterMode(filter);
+  return FILTER_MODES.find((option) => option.value === mode)?.label ?? mode;
+}
+
+/** How many rules narrow the filter: each set predicate counts once. */
+export function ruleCount(filter: EventFilterNode): number {
+  const set = [
+    (filter.stations ?? []).length > 0,
+    (filter.contains ?? "") !== "",
+    filter.has_position != null,
+    (filter.talkgroups ?? []).length > 0,
+    (filter.radios ?? []).length > 0,
+    filter.encrypted != null,
+    filter.emergency != null,
+    (filter.min_duration_ms ?? 0) > 0,
+  ];
+  return set.filter(Boolean).length;
 }
 
 export type PredicateKey =

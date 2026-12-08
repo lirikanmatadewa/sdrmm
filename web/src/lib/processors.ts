@@ -1,46 +1,50 @@
-import { create } from "zustand";
 import { omitNodes } from "./byNode";
-import type { ProcessorKind, ProcessorReading, ReadingOf, ServerEvent } from "./types";
+import { defineLiveStore } from "./liveStore";
+import type { ChannelStatus, Field, ProcessorView } from "./types";
 
 export interface ProcessorState {
-  reading: ProcessorReading;
+  view: ProcessorView;
+  status?: ChannelStatus;
   receivedAt: number;
-}
-
-export interface ProcessorStore {
-  byNode: Readonly<Record<string, ProcessorState>>;
-  observe: (event: ServerEvent) => void;
-  forget: (nodes: readonly string[]) => void;
-  reset: () => void;
+  /** The gap before this reading, so staleness follows each processor's own pace. */
+  periodMs: number;
 }
 
 export const STALE_FLOOR_MS = 2_000;
+const NO_VIEW: ProcessorView = {};
 
-export const useProcessorStore = create<ProcessorStore>((set) => ({
-  byNode: {},
-  observe: (event) => {
+export const useProcessorStore = defineLiveStore<{
+  byNode: Readonly<Record<string, ProcessorState>>;
+}>({
+  name: "processors",
+  lifetime: "workspace",
+  initial: () => ({ byNode: {} }),
+  observe: (event, set) => {
     if (event.type !== "ProcessorUpdate") {
       return;
     }
-    const { node, reading } = event.data;
-    set((state) => ({
-      byNode: { ...state.byNode, [node]: { reading, receivedAt: Date.now() } },
-    }));
+    const { node, status, view } = event.data;
+    const receivedAt = Date.now();
+    set((state) => {
+      const previous = state.byNode[node];
+      const periodMs = previous === undefined ? 0 : receivedAt - previous.receivedAt;
+      return {
+        byNode: {
+          ...state.byNode,
+          [node]: { view: view ?? NO_VIEW, status, receivedAt, periodMs },
+        },
+      };
+    });
   },
-  forget: (nodes) => set((state) => ({ byNode: omitNodes(state.byNode, nodes) })),
-  reset: () => set({ byNode: {} }),
-}));
-
-export function readingOf<T extends ProcessorKind>(
-  state: ProcessorState | undefined,
-  type: T,
-): ReadingOf<T> | null {
-  if (state === undefined || state.reading.type !== type) {
-    return null;
-  }
-  return state.reading.reading as ReadingOf<T>;
-}
+  forgetNodes: (state, nodes) => ({ byNode: omitNodes(state.byNode, nodes) }),
+});
 
 export function isStale(receivedAt: number, now: number, periodMs: number): boolean {
   return now - receivedAt > Math.max(3 * periodMs, STALE_FLOOR_MS);
+}
+
+const NO_READOUTS: readonly Field[] = [];
+
+export function readoutsOf(state: ProcessorState | undefined): readonly Field[] {
+  return state?.status?.readouts ?? NO_READOUTS;
 }

@@ -1,18 +1,19 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button, Form, Input } from "../../components/BaseControls";
-import { BTN, FIELD, LABEL } from "../../components/controls";
+import { BTN, BTN_ROW, FIELD, LABEL } from "../../components/controls";
 import { NumberField } from "../../components/NumberField";
 import { Segmented } from "../../components/Segmented";
 import { nmeaDevicesQuery, phonesQuery } from "../../lib/api";
+import { POSITION_LIMITS } from "../../lib/limits";
 import { STANDING_LABEL } from "../../lib/phones";
 import type { PositionSource } from "../../lib/types";
 import {
   filterNmeaDevices,
   type GpsTab,
   gpsTabs,
-  nmeaDetail,
   nmeaSource,
+  serialDetail,
   validHostPort,
 } from "./gpsSource";
 
@@ -57,12 +58,12 @@ function ReceiverChoices({ onChoose }: { onChoose: Choose }) {
 
       <div className="flex flex-col gap-1">
         {found.map((device) => {
-          const detail = nmeaDetail(device);
+          const detail = serialDetail(device);
           return (
             <Button
               key={device.path}
               type="button"
-              className={`${BTN} h-auto min-h-7 justify-start py-1.5 text-left`}
+              className={BTN_ROW}
               onClick={() => onChoose(nmeaSource(device.path))}
             >
               <span className="flex w-full min-w-0 flex-col gap-0.5">
@@ -77,7 +78,7 @@ function ReceiverChoices({ onChoose }: { onChoose: Choose }) {
       </div>
 
       {devices.isPending && <p className="text-ink-dim text-sm">Looking for receivers…</p>}
-      {!devices.isPending && found.length === 0 && (
+      {devices.isSuccess && found.length === 0 && (
         <p className="text-ink-dim text-sm">
           {listed.length > 0 ? "No receiver matches that." : "No serial receiver found."}
         </p>
@@ -162,7 +163,7 @@ function SerialPathForm({ onChoose }: { onChoose: Choose }) {
 }
 
 function GpsdForm({ onChoose }: { onChoose: Choose }) {
-  const [address, setAddress] = useState("127.0.0.1:2947");
+  const [address, setAddress] = useState(POSITION_LIMITS.gpsd_address);
   const valid = validHostPort(address.trim());
   return (
     <Form
@@ -180,7 +181,7 @@ function GpsdForm({ onChoose }: { onChoose: Choose }) {
         type="text"
         aria-label="GPSD address"
         title="Host and port of a gpsd daemon, on this machine or another one"
-        placeholder="127.0.0.1:2947"
+        placeholder={POSITION_LIMITS.gpsd_address}
         value={address}
         onChange={(event) => setAddress(event.target.value)}
       />

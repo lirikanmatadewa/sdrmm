@@ -1,22 +1,23 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { useSinkStore } from "../../lib/sinks";
-import type { CapturedImage, PatchNode } from "../../lib/types";
+import type { CapturedImage, ChannelDescriptor, ChannelInfo, PatchNode } from "../../lib/types";
 import { catalogBody } from "../../test/catalog";
 import { renderFace } from "../../test/faceHarness";
-import { placed } from "../../test/fixtures";
+import { deviceSet, placed } from "../../test/fixtures";
+import { resolvedNodeOf, resolvedPatch, resolvedPort } from "../../test/resolved";
 import { VideoFace } from "./VideoFace";
 
 const NODE: PatchNode = placed("screen", catalogBody("video"));
 
 const PICTURE: CapturedImage = {
   id: 4,
-  node: "sstv",
+  node: "picture",
   sinks: ["screen"],
   device_set: 1,
   channel: 2,
   at: "2026-08-16T10:00:00Z",
   freq_hz: 14_230_000,
-  source: "sstv",
+  source: "picture",
   mode: "Martin M1",
   width: 320,
   height: 256,
@@ -53,5 +54,60 @@ describe("video face", () => {
 
   it("shows no gallery before a picture arrives", () => {
     expect(render([])).not.toContain("<img");
+  });
+
+  it("keeps an empty screen and its picture stat while unwired", () => {
+    const html = render([]);
+    expect(html).toContain('aria-label="No picture"');
+    expect(html).toContain(">Picture<");
+  });
+});
+
+const TV: ChannelInfo = {
+  id: 2,
+  node: "tv",
+  stream: 0,
+  settings: { frequency_hz: 514_000_000, params: { type: "dvbt", settings: {} } },
+};
+
+function fedByTelevision(): string {
+  const descriptor: ChannelDescriptor = {
+    type_id: "dvbt",
+    name: "DVB-T/T2",
+    band: { low_hz: -4_000_000, high_hz: 4_000_000 },
+    input_rate_hz: 9_142_857,
+    has_audio: true,
+    has_video: true,
+    settings: [],
+  };
+  const resolved = resolvedPatch([
+    resolvedNodeOf("screen", "video", [
+      resolvedPort(
+        { name: "video", port_type: "video", direction: "in", multi: "many" },
+        {
+          feeds: [
+            {
+              source: "tv",
+              port: "video",
+              tap: { tap: "channels", channels: [{ device_set: 1, channel: 2 }] },
+            },
+          ],
+        },
+      ),
+    ]),
+  ]);
+  return renderFace(VideoFace, NODE, {
+    graph: { nodes: [NODE], edges: [] },
+    devices: new Map([["radio", deviceSet({ id: 1, channels: [TV] })]]),
+    channelTypes: [descriptor],
+    resolved,
+  });
+}
+
+describe("video sound", () => {
+  it("leaves a television's sound to its audio wire", () => {
+    const html = fedByTelevision();
+    expect(html).not.toContain(">Sound<");
+    expect(html).not.toContain('aria-label="Play"');
   });
 });

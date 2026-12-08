@@ -12,6 +12,11 @@ describe("unboundOf", () => {
     expect(unboundOf({ runs: "unbound", reason: "not_placed" })?.action).toBe("Start channel");
     expect(unboundOf({ runs: "unbound", reason: "radio_absent" })?.action).toBeNull();
     expect(unboundOf({ runs: "unbound", reason: "not_wired" })?.status).toBeNull();
+    expect(unboundOf({ runs: "unbound", reason: "stopped" })).toEqual({
+      status: "stopped",
+      hint: "Start it on the node that feeds this one",
+      action: null,
+    });
     expect(unboundOf({ runs: "channel", device_set: 1, channel: 2, stream: 0 })).toBeNull();
     expect(unboundOf(undefined)).toBeNull();
   });
@@ -19,15 +24,15 @@ describe("unboundOf", () => {
 
 describe("lockedChannels", () => {
   const resolved = resolvedPatch([
-    { ...resolvedNodeOf("nfm", "channel"), held: { by: "hand" } },
-    { ...resolvedNodeOf("am", "channel"), held: { by: "wire", node: "scan" } },
+    { ...resolvedNodeOf("voice", "channel"), held: { by: "hand" } },
+    { ...resolvedNodeOf("talk", "channel"), held: { by: "wire", node: "scan" } },
     { ...resolvedNodeOf("scan", "scanner"), label: "Scanner" },
-    resolvedNodeOf("wfm", "channel"),
+    resolvedNodeOf("broad", "channel"),
   ]);
   const faces = new Map<number, string>([
-    [1, "nfm"],
-    [2, "am"],
-    [3, "wfm"],
+    [1, "voice"],
+    [2, "talk"],
+    [3, "broad"],
     [4, "gone"],
   ]);
 

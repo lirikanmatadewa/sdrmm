@@ -8,12 +8,19 @@ import type {
   PatchNode,
   PortSpec,
 } from "../lib/types";
-import { catalogBody, channelPortsNamed, CATALOG as REAL_CATALOG } from "../test/catalog";
+import {
+  catalogBody,
+  channelPortsNamed,
+  processorBody,
+  CATALOG as REAL_CATALOG,
+} from "../test/catalog";
 import { portName, resolvedNodeOf, resolvedPatch, resolvedPort } from "../test/resolved";
 import {
   addEdge,
   addNode,
   clampCells,
+  dragCorner,
+  dragEdge,
   echoesWire,
   edgeKey,
   type GraphContext,
@@ -50,9 +57,9 @@ const CATALOG: PatchCatalog = {
 
 const TYPES: ChannelDescriptor[] = [
   {
-    type_id: "nfm",
-    name: "NFM",
-    bandwidth_hz: 12_500,
+    type_id: "voice",
+    name: "Voice",
+    band: { low_hz: -6_250, high_hz: 6_250 },
     input_rate_hz: 48_000,
     has_audio: true,
     emits: ["tone", "scrambler"],
@@ -60,19 +67,19 @@ const TYPES: ChannelDescriptor[] = [
     ports: channelPortsNamed("iq", "control", "baseband", "audio", "events"),
   },
   {
-    type_id: "adsb",
+    type_id: "plane",
     name: "ADS-B",
-    bandwidth_hz: 2_000_000,
+    band: { low_hz: -1_000_000, high_hz: 1_000_000 },
     input_rate_hz: 2_400_000,
     has_audio: false,
-    emits: ["adsb"],
+    emits: ["plane"],
     needs_position: true,
     ports: channelPortsNamed("iq", "control", "position", "baseband", "events"),
   },
   {
     type_id: "atv",
     name: "ATV",
-    bandwidth_hz: 6_000_000,
+    band: { low_hz: -3_000_000, high_hz: 3_000_000 },
     input_rate_hz: 16_000_000,
     has_audio: false,
     has_video: true,
@@ -91,12 +98,12 @@ function workspace(): PatchGraph {
     nodes: [
       node("dev", { kind: "device", data: {} }),
       node("scope", { kind: "scope" }),
-      node("nfm", { kind: "channel", data: { channel_type: "nfm" } }),
+      node("voice", { kind: "channel", data: { channel_type: "voice" } }),
       node("spk", { kind: "speaker" }),
     ],
     edges: [
       { from: { node: "dev", port: "iq" }, to: { node: "scope", port: "iq" } },
-      { from: { node: "dev", port: "iq" }, to: { node: "nfm", port: "iq" } },
+      { from: { node: "dev", port: "iq" }, to: { node: "voice", port: "iq" } },
     ],
   };
 }
@@ -157,7 +164,7 @@ describe("echoesWire", () => {
 
 describe("nodeSize", () => {
   it("holds the satellite face at the dial floor", () => {
-    expect(nodeSize("satellite").w).toBe(420);
+    expect(nodeSize("satellite").w).toBe(320);
   });
 });
 
@@ -193,7 +200,7 @@ describe("ports", () => {
   it("draws an unresolved channel with the ports the server serves for its type", () => {
     const graph = workspace();
     const nfm = graph.nodes[2];
-    const adsb = node("adsb", { kind: "channel", data: { channel_type: "adsb" } });
+    const adsb = node("plane", { kind: "channel", data: { channel_type: "plane" } });
     const atv = node("atv", { kind: "channel", data: { channel_type: "atv" } });
     expect(nfm && nodePorts(context, nfm).map((p) => p.name)).toEqual([
       "iq",
@@ -225,7 +232,7 @@ describe("ports", () => {
   it("draws the ports the server resolved, and catalog ports until it has", () => {
     const graph = workspace();
     const dev = deviceNode(graph);
-    expect(nodePorts(context, dev).map((p) => p.name)).toEqual(["iq"]);
+    expect(nodePorts(context, dev).map((p) => p.name)).toEqual(["iq", "control", "transmit"]);
     const four = { ...context, resolved: radioResolved(["iq", "iq2", "iq3", "iq4"]) };
     const ports = nodePorts(four, dev);
     expect(ports.map((p) => p.name)).toEqual(["iq", "iq2", "iq3", "iq4"]);
@@ -235,7 +242,11 @@ describe("ports", () => {
   it("falls back to catalog ports when the resolved node has another kind", () => {
     const dev = deviceNode(workspace());
     const stale = resolvedPatch([resolvedNodeOf("dev", "scope", [])]);
-    expect(nodePorts({ ...context, resolved: stale }, dev).map((p) => p.name)).toEqual(["iq"]);
+    expect(nodePorts({ ...context, resolved: stale }, dev).map((p) => p.name)).toEqual([
+      "iq",
+      "control",
+      "transmit",
+    ]);
   });
 
   it("grows the resize floor with the port count", () => {
@@ -283,7 +294,7 @@ describe("ports", () => {
   });
 
   it("gives a content-sized kind one fixed width", () => {
-    expect(nodeSize("device")).toEqual({ w: 420 });
+    expect(nodeSize("device")).toEqual({ w: 320 });
     expect(nodeSize("speaker")).toEqual({ w: 320 });
     expect(nodeSize("scanner")).toEqual({ w: 400 });
   });
@@ -325,7 +336,7 @@ describe("node ids", () => {
 
 describe("editing", () => {
   it("removing a node takes its wires with it", () => {
-    const graph = removeNode(workspace(), "nfm");
+    const graph = removeNode(workspace(), "voice");
     expect(graph.nodes.map((n) => n.id)).toEqual(["dev", "scope", "spk"]);
     expect(graph.edges?.map(edgeKey)).toEqual(["dev.iq->scope.iq"]);
   });
@@ -345,7 +356,7 @@ describe("editing", () => {
       sameGraph(
         workspace(),
         addEdge(workspace(), {
-          from: { node: "nfm", port: "audio" },
+          from: { node: "voice", port: "audio" },
           to: { node: "spk", port: "audio" },
         }),
       ),
@@ -357,14 +368,14 @@ describe("the rack", () => {
   it("pins into the first free cell and unpins", () => {
     let rack = pin({ slots: [] }, "scope");
     expect(rack.slots).toEqual([{ node: "scope", x: 0, y: 0, w: 6, h: 4 }]);
-    rack = pin(rack, "nfm");
-    expect(rack.slots?.[1]).toEqual({ node: "nfm", x: 6, y: 0, w: 6, h: 4 });
+    rack = pin(rack, "voice");
+    expect(rack.slots?.[1]).toEqual({ node: "voice", x: 6, y: 0, w: 6, h: 4 });
     rack = pin(rack, "spk");
     expect(rack.slots?.[2]).toEqual({ node: "spk", x: 0, y: 4, w: 6, h: 4 });
 
-    expect(isPinned(rack, "nfm")).toBe(true);
-    rack = unpin(rack, "nfm");
-    expect(isPinned(rack, "nfm")).toBe(false);
+    expect(isPinned(rack, "voice")).toBe(true);
+    rack = unpin(rack, "voice");
+    expect(isPinned(rack, "voice")).toBe(false);
     expect(pin(rack, "scope")).toBe(rack);
   });
 
@@ -420,6 +431,40 @@ describe("the rack", () => {
     ]);
   });
 
+  it("stops a dragged edge at the last legal cell instead of snapping back", () => {
+    const rack = pin(pin({ slots: [] }, "a"), "b");
+    expect(dragEdge(rack, "a", "e", 9).slots).toEqual([
+      { node: "a", x: 0, y: 0, w: 11, h: 4 },
+      { node: "b", x: 11, y: 0, w: 1, h: 4 },
+    ]);
+    const tall = placeSlot(rack, "b", { x: 6, y: 0, w: 6, h: 8 });
+    const below = placeSlot(pin(tall, "d"), "d", { x: 0, y: 4, w: 4, h: 4 });
+    expect(dragEdge(below, "a", "e", -3).slots?.slice(0, 2)).toEqual([
+      { node: "a", x: 0, y: 0, w: 4, h: 4 },
+      { node: "b", x: 4, y: 0, w: 8, h: 8 },
+    ]);
+    expect(dragEdge(rack, "gone", "e", 2)).toBe(rack);
+  });
+
+  it("grows a corner to the nearest size that fits", () => {
+    const rack = pin(pin({ slots: [] }, "a"), "b");
+    expect(dragCorner(rack, "a", { w: 9, h: 6 }).slots?.[0]).toEqual({
+      node: "a",
+      x: 0,
+      y: 0,
+      w: 6,
+      h: 6,
+    });
+    expect(dragCorner(rack, "a", { w: 3, h: 2 }).slots?.[0]).toEqual({
+      node: "a",
+      x: 0,
+      y: 0,
+      w: 3,
+      h: 2,
+    });
+    expect(dragCorner(rack, "gone", { w: 2, h: 2 })).toBe(rack);
+  });
+
   it("says how far an edge can travel before the grid or a neighbour stops it", () => {
     const rack = pin(pin({ slots: [] }, "a"), "b");
 
@@ -438,12 +483,14 @@ describe("the rack", () => {
   });
 
   it("drops slots whose node is gone and re-places ones the grid no longer holds", () => {
-    const rack = pin({ slots: [] }, "nfm");
-    expect(pruneRack(rack, removeNode(workspace(), "nfm")).slots).toEqual([]);
+    const rack = pin({ slots: [] }, "voice");
+    expect(pruneRack(rack, removeNode(workspace(), "voice")).slots).toEqual([]);
     expect(pruneRack(rack, workspace())).toBe(rack);
 
-    const stale = { slots: [{ node: "nfm", x: 12, y: 12, w: 12, h: 8 }] };
-    expect(pruneRack(stale, workspace()).slots).toEqual([{ node: "nfm", x: 0, y: 0, w: 6, h: 4 }]);
+    const stale = { slots: [{ node: "voice", x: 12, y: 12, w: 12, h: 8 }] };
+    expect(pruneRack(stale, workspace()).slots).toEqual([
+      { node: "voice", x: 0, y: 0, w: 6, h: 4 },
+    ]);
   });
 });
 
@@ -490,19 +537,45 @@ function laneInputs(graph: PatchGraph, lanes: number): string[] {
     .map((spec) => portLabel(spec.name, ports));
 }
 
+function running(type: string): PatchNode {
+  return { id: type, position: { x: 0, y: 0 }, ...processorBody(type) };
+}
+
 describe("arrays", () => {
   it("labels the resolved lane inputs from one", () => {
     expect(laneInputs(lanesWired([]), 1)).toEqual(["lane"]);
     expect(laneInputs(lanesWired([0, 1]), 3)).toEqual(["lane1", "lane2", "lane3"]);
   });
 
-  it("sizes new processor kinds", () => {
+  it("sizes a processor node by the face its type declares", () => {
     expect(nodeSize("array")).toEqual({ w: 460 });
-    expect(nodeSize("passive_radar")).toEqual({ w: 560, h: 540 });
-    expect(isResizable("spatial_spectrum")).toBe(true);
-    expect(isResizable("polarimeter")).toBe(false);
-    expect(nodeMinSize("passive_radar", []).w).toBe(420);
-    expect(nodeMinSize("spatial_spectrum", [])).toEqual({ w: 400, h: 300 });
-    expect(nodeMinSize("correlator", [])).toEqual({ w: 380, h: 340 });
+    expect(nodeSize(running("passive_radar"))).toEqual({ w: 560, h: 540 });
+    expect(isResizable(running("spatial_spectrum"))).toBe(true);
+    expect(isResizable(running("polarimeter"))).toBe(false);
+    expect(nodeMinSize(running("passive_radar"), []).w).toBe(420);
+    expect(nodeMinSize(running("spatial_spectrum"), [])).toEqual({ w: 400, h: 300 });
+    expect(nodeMinSize(running("correlator"), [])).toEqual({ w: 380, h: 340 });
+  });
+});
+
+describe("sameGraph", () => {
+  const graph = {
+    nodes: [placedNode("scope1", { kind: "scope", data: {} })],
+    edges: [],
+  };
+
+  it("reads a reordered node body as the same graph", () => {
+    const reordered = {
+      edges: [],
+      nodes: [{ kind: "scope", data: {}, id: "scope1", position: { y: 0, x: 0 } }],
+    } as unknown as typeof graph;
+
+    expect(sameGraph(graph, reordered)).toBe(true);
+  });
+
+  it("still catches a moved node", () => {
+    const moved = { ...graph, nodes: [{ ...graph.nodes[0], position: { x: 9, y: 0 } }] };
+
+    expect(sameGraph(graph, moved as typeof graph)).toBe(false);
   });
 });

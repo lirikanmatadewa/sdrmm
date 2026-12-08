@@ -23,11 +23,22 @@ const GAIN_LABEL: Record<GainKind, string> = {
 };
 
 export function gainLabel(stage: Pick<GainStage, "kind" | "name">): string {
-  return GAIN_LABEL[stage.kind] || settingLabel(stage.name);
+  const kind = GAIN_LABEL[stage.kind];
+  if (kind === "") return settingLabel(stage.name);
+  const index = /\d+$/.exec(stage.name)?.[0];
+  return index === undefined ? kind : `${kind} ${index}`;
 }
 
 export function gainUnit(stage: Pick<GainStage, "unit">): string {
   return (stage.unit ?? "db") === "index" ? "" : "dB";
+}
+
+export function switchReadout(stage: Pick<GainStage, "unit" | "range">, on: boolean): string {
+  if (!on) {
+    return "0";
+  }
+  const top = Math.round(stage.range.max);
+  return gainUnit(stage) === "" ? `${top}` : `+${top}`;
 }
 
 export function formatGain(stage: Pick<GainStage, "unit">, value: number): string {

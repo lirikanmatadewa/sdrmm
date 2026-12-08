@@ -1,6 +1,10 @@
+use sdrmm_wire::{DeviceBackend, DfBearing};
 use std::sync::atomic::AtomicU32;
 
 use super::*;
+
+/// Far enough off the marker that no plan holding both fits one window, so the scan sweeps.
+const BEYOND_ONE_WINDOW_HZ: f64 = 5_000_000.0;
 
 fn nfm_decoder(engine: &Engine, ds: u32, frequency_hz: f64) -> u32 {
     engine
@@ -10,8 +14,9 @@ fn nfm_decoder(engine: &Engine, ds: u32, frequency_hz: f64) -> u32 {
             ChannelSettings {
                 frequency_hz,
                 squelch: sdrmm_wire::Squelch::Off,
-                params: ChannelParams::Nfm(NfmParams::default()),
+                params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .expect("a decoder to scan with")
@@ -22,7 +27,7 @@ async fn scan_finds_a_carrier_and_holds() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
 
     let settings = sdrmm_wire::ScanSettings {
@@ -31,7 +36,6 @@ async fn scan_finds_a_carrier_and_holds() {
             stop_hz: 100_200_000.0,
             step_hz: 25_000.0,
         }],
-        dwell_ms: 60,
         resume_ms: 60_000,
         ..sdrmm_wire::ScanSettings::for_channel(ch)
     };
@@ -140,7 +144,7 @@ async fn a_radio_tuned_by_hand_stays_put_and_the_scan_searches_only_its_window()
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     hold_tuning(&engine, ds);
     let held_hz = engine.snapshot().device_sets[0].settings.center_hz;
@@ -150,7 +154,6 @@ async fn a_radio_tuned_by_hand_stays_put_and_the_scan_searches_only_its_window()
             ds,
             sdrmm_wire::ScanSettings {
                 frequencies: vec![SIGNAL_HZ, beyond],
-                dwell_ms: 40,
                 resume_ms: 60_000,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -203,7 +206,7 @@ async fn the_decoder_follows_the_sweep_and_stays_where_the_scan_stops() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     let targets = [110_000_000.0, 110_025_000.0, 110_050_000.0];
     engine
@@ -212,7 +215,6 @@ async fn the_decoder_follows_the_sweep_and_stays_where_the_scan_stops() {
             sdrmm_wire::ScanSettings {
                 frequencies: targets.to_vec(),
                 margin_db: 200.0,
-                dwell_ms: 40,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
         )
@@ -252,7 +254,7 @@ async fn skipping_a_held_frequency_resumes_and_never_holds_there_again() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     assert!(
         engine.skip_scan(ds, ch).is_err(),
@@ -263,7 +265,6 @@ async fn skipping_a_held_frequency_resumes_and_never_holds_there_again() {
             ds,
             sdrmm_wire::ScanSettings {
                 frequencies: vec![SIGNAL_HZ, SIGNAL_HZ + 25_000.0],
-                dwell_ms: 40,
                 resume_ms: 60_000,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -342,11 +343,120 @@ async fn scanner_once(
 }
 
 #[tokio::test]
+async fn a_plan_inside_the_window_is_watched_live_without_moving_the_radio() {
+    let mut registry = DeviceRegistry::new();
+    registry.register(50, Box::new(SignalDriver));
+    let engine = Engine::with_registry(registry, None);
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
+    let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
+    engine
+        .start_scan(
+            ds,
+            sdrmm_wire::ScanSettings {
+                frequencies: vec![SIGNAL_HZ - 50_000.0, SIGNAL_HZ, SIGNAL_HZ + 50_000.0],
+                resume_ms: 60_000,
+                ..sdrmm_wire::ScanSettings::for_channel(ch)
+            },
+        )
+        .unwrap();
+
+    let held = scanner_once(&engine, |s| s.state == ScanState::Holding).await;
+    assert!(
+        held.live,
+        "three channels 100 kHz apart fit a 240 kHz window"
+    );
+    assert_eq!(held.current_hz, SIGNAL_HZ);
+    assert_eq!(held.heard.first().map(|h| h.hz), Some(SIGNAL_HZ));
+    let center = engine.snapshot().device_sets[0].settings.center_hz;
+    let frames = held.sweeps;
+    let later = scanner_once(&engine, |s| s.sweeps >= frames + 5).await;
+    assert_eq!(later.state, ScanState::Holding);
+    assert_eq!(later.hits, 1, "one call, held once");
+    assert_eq!(
+        engine.snapshot().device_sets[0].settings.center_hz,
+        center,
+        "the radio moved while every target was already in view"
+    );
+    engine.stop_scan(ds, ch).unwrap();
+    engine.remove_device_set(ds).unwrap();
+}
+
+#[tokio::test]
+async fn a_jump_moves_the_decoder_off_a_live_call_and_holds_there() {
+    let mut registry = DeviceRegistry::new();
+    registry.register(50, Box::new(SignalDriver));
+    let engine = Engine::with_registry(registry, None);
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
+    let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
+    let quiet = SIGNAL_HZ + 50_000.0;
+    engine
+        .start_scan(
+            ds,
+            sdrmm_wire::ScanSettings {
+                frequencies: vec![SIGNAL_HZ - 50_000.0, SIGNAL_HZ, quiet],
+                ..sdrmm_wire::ScanSettings::for_channel(ch)
+            },
+        )
+        .unwrap();
+    scanner_once(&engine, |s| s.state == ScanState::Holding && s.live).await;
+
+    assert!(engine.jump_scan(ds, ch, SIGNAL_HZ + 10_000_000.0).is_err());
+    engine.jump_scan(ds, ch, quiet).unwrap();
+    let jumped = scanner_once(&engine, |s| s.current_hz == quiet).await;
+    let frames = jumped.sweeps;
+    let later = scanner_once(&engine, |s| s.sweeps >= frames + 5).await;
+    assert_eq!(
+        later.current_hz, quiet,
+        "the jump outlasts the resume delay"
+    );
+    assert_eq!(later.state, ScanState::Holding);
+    assert_eq!(later.hits, 1, "a jump is not a call");
+    engine.stop_scan(ds, ch).unwrap();
+    engine.remove_device_set(ds).unwrap();
+}
+
+#[tokio::test]
+async fn a_jump_while_stepping_parks_the_decoder_where_asked() {
+    let mut registry = DeviceRegistry::new();
+    registry.register(50, Box::new(SignalDriver));
+    let engine = Engine::with_registry(registry, None);
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
+    let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
+    let quiet = SIGNAL_HZ - 50_000.0;
+    engine
+        .start_scan(
+            ds,
+            sdrmm_wire::ScanSettings {
+                frequencies: vec![quiet, SIGNAL_HZ, SIGNAL_HZ + BEYOND_ONE_WINDOW_HZ],
+                resume_ms: 200,
+                ..sdrmm_wire::ScanSettings::for_channel(ch)
+            },
+        )
+        .unwrap();
+    scanner_once(&engine, |s| s.state == ScanState::Holding).await;
+
+    engine.jump_scan(ds, ch, quiet).unwrap();
+    let jumped = scanner_once(&engine, |s| {
+        s.current_hz == quiet && s.state == ScanState::Holding
+    })
+    .await;
+    assert!(!jumped.live);
+    let frames = jumped.sweeps;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let later = engine.snapshot().device_sets[0].scanners.clone();
+    let later = later.first().unwrap();
+    assert_eq!(later.current_hz, quiet, "held past the resume delay");
+    assert_eq!(later.sweeps, frames);
+    engine.stop_scan(ds, ch).unwrap();
+    engine.remove_device_set(ds).unwrap();
+}
+
+#[tokio::test]
 async fn an_all_scan_visits_each_busy_frequency_once_and_finishes() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     engine
         .start_scan(
@@ -354,7 +464,6 @@ async fn an_all_scan_visits_each_busy_frequency_once_and_finishes() {
             sdrmm_wire::ScanSettings {
                 mode: sdrmm_wire::ScanMode::All,
                 frequencies: vec![SIGNAL_HZ - 50_000.0, SIGNAL_HZ, SIGNAL_HZ + 50_000.0],
-                dwell_ms: 40,
                 hold_ms: 300,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -383,7 +492,7 @@ async fn a_busy_priority_frequency_is_held_while_the_sweep_finds_nothing() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     engine
         .start_scan(
@@ -392,7 +501,6 @@ async fn a_busy_priority_frequency_is_held_while_the_sweep_finds_nothing() {
                 frequencies: vec![SIGNAL_HZ + 300_000.0],
                 priority: vec![SIGNAL_HZ],
                 lockouts: Vec::new(),
-                dwell_ms: 40,
                 resume_ms: 60_000,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -427,7 +535,7 @@ async fn a_firmware_sweep_finds_a_carrier_without_the_scanner_retuning() {
             stop_hz: marker + 200_000.0,
             step_hz: 50_000.0,
         }],
-        dwell_ms: 40,
+        frequencies: vec![marker + BEYOND_ONE_WINDOW_HZ],
         resume_ms: 60_000,
         measure_bw_hz: Some(25_000.0),
         ..sdrmm_wire::ScanSettings::for_channel(ch)
@@ -494,9 +602,8 @@ async fn a_radio_sweeping_in_firmware_refuses_a_retune_by_name() {
         .start_scan(
             ds,
             sdrmm_wire::ScanSettings {
-                frequencies: vec![marker],
+                frequencies: vec![marker, marker + BEYOND_ONE_WINDOW_HZ],
                 margin_db: 200.0,
-                dwell_ms: 40,
                 measure_bw_hz: Some(25_000.0),
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -540,7 +647,7 @@ async fn a_hunt_streams_a_strength_a_walker_can_follow() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, SIGNAL_HZ);
     let mut events = engine.subscribe_events();
 
@@ -609,8 +716,9 @@ async fn a_hunt_streams_a_strength_a_walker_can_follow() {
             ChannelSettings {
                 frequency_hz: SIGNAL_HZ + 50_000.0,
                 squelch: sdrmm_wire::Squelch::Off,
-                params: ChannelParams::Nfm(NfmParams::default()),
+                params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .expect("the decoder retunes under a hunt");
@@ -647,7 +755,7 @@ async fn a_hunt_leaves_the_dial_alone_and_says_so_when_the_radio_is_off_the_deco
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, SIGNAL_HZ);
     engine
         .start_hunt(ds, sdrmm_wire::HuntSettings::for_channel(ch))
@@ -689,7 +797,7 @@ async fn a_hunt_does_not_start_on_a_decoder_its_radio_cannot_hear() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, SIGNAL_HZ);
     engine
         .patch_device(
@@ -717,7 +825,7 @@ async fn a_hunt_and_a_scan_do_not_share_a_decoder() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, SIGNAL_HZ);
     engine
         .start_hunt(ds, sdrmm_wire::HuntSettings::for_channel(ch))
@@ -763,8 +871,8 @@ async fn close_call_holds_on_the_loudest_carrier_nobody_named() {
                     stop_hz: marker + 400_000.0,
                     step_hz: 200_000.0,
                 }],
+                frequencies: vec![marker + BEYOND_ONE_WINDOW_HZ],
                 margin_db: 12.0,
-                dwell_ms: 60,
                 resume_ms: 60_000,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -801,7 +909,7 @@ async fn close_call_stays_quiet_on_an_empty_band() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     engine
         .start_scan(
@@ -814,7 +922,6 @@ async fn close_call_stays_quiet_on_an_empty_band() {
                     step_hz: 50_000.0,
                 }],
                 margin_db: 40.0,
-                dwell_ms: 40,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
         )
@@ -841,7 +948,7 @@ async fn a_refused_firmware_sweep_falls_back_to_retuning_without_losing_the_radi
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(RefusedSweepDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:refuses-sweep").unwrap();
+    let ds = engine.create_device_set("rtlsdr:refuses-sweep").unwrap();
     assert!(
         engine.sweeps_in_firmware(ds),
         "this radio has to claim a firmware sweep for the fallback to be exercised"
@@ -854,10 +961,9 @@ async fn a_refused_firmware_sweep_falls_back_to_retuning_without_losing_the_radi
             sdrmm_wire::ScanSettings {
                 ranges: vec![sdrmm_wire::ScanRange {
                     start_hz: 100_000_000.0,
-                    stop_hz: 100_200_000.0,
+                    stop_hz: 100_300_000.0,
                     step_hz: 25_000.0,
                 }],
-                dwell_ms: 60,
                 resume_ms: 60_000,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -911,6 +1017,96 @@ async fn a_refused_firmware_sweep_falls_back_to_retuning_without_losing_the_radi
 }
 
 #[tokio::test]
+async fn a_radio_lost_on_the_way_back_from_a_firmware_sweep_faults_its_set() {
+    let mut registry = DeviceRegistry::new();
+    registry.register(50, Box::new(LostOnReturnDriver));
+    let engine = Engine::with_registry(registry, None);
+    let ds = engine.create_device_set("rtlsdr:lost-on-return").unwrap();
+    let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
+    engine
+        .start_scan(
+            ds,
+            sdrmm_wire::ScanSettings {
+                ranges: vec![sdrmm_wire::ScanRange {
+                    start_hz: 100_000_000.0,
+                    stop_hz: 100_300_000.0,
+                    step_hz: 25_000.0,
+                }],
+                resume_ms: 60_000,
+                ..sdrmm_wire::ScanSettings::for_channel(ch)
+            },
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let set = &engine.snapshot().device_sets[0];
+        if set.status == DeviceSetStatus::Error {
+            assert!(set.error.is_some(), "the fault must be named");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a radio lost on the way back left its set listed as running"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    engine.remove_device_set(ds).unwrap();
+}
+
+#[tokio::test]
+async fn a_plan_wider_than_the_radio_steps_window_by_window_and_times_each_round() {
+    let mut registry = DeviceRegistry::new();
+    registry.register(50, Box::new(SignalDriver));
+    let engine = Engine::with_registry(registry, None);
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
+    let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
+    let status = engine
+        .start_scan(
+            ds,
+            sdrmm_wire::ScanSettings {
+                ranges: vec![sdrmm_wire::ScanRange {
+                    start_hz: TEST_CENTER_HZ,
+                    stop_hz: TEST_CENTER_HZ + BEYOND_ONE_WINDOW_HZ,
+                    step_hz: 25_000.0,
+                }],
+                margin_db: 200.0,
+                hardware_sweep: false,
+                ..sdrmm_wire::ScanSettings::for_channel(ch)
+            },
+        )
+        .unwrap();
+    assert_eq!(status.round_ms, None, "no round finished yet");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let scanner = loop {
+        let scanner = engine.snapshot().device_sets[0]
+            .scanners
+            .first()
+            .cloned()
+            .expect("scan listed");
+        assert_eq!(scanner.error, None, "scan failed");
+        assert!(!scanner.live, "the plan cannot fit one window");
+        if scanner.sweeps >= 2 {
+            break scanner;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the scan never finished two rounds"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let round_ms = scanner.round_ms.expect("a finished round is timed");
+    assert!(
+        (1..10_000).contains(&round_ms),
+        "a round over {} targets took {round_ms} ms",
+        scanner.targets
+    );
+    engine.stop_scan(ds, ch).unwrap();
+    engine.remove_device_set(ds).unwrap();
+}
+
+#[tokio::test]
 async fn stopping_mid_sweep_hands_the_radio_back() {
     let engine = virtual_engine();
     let ds = engine.create_device_set("virtual:band").unwrap();
@@ -926,7 +1122,6 @@ async fn stopping_mid_sweep_hands_the_radio_back() {
                     step_hz: 50_000.0,
                 }],
                 margin_db: 200.0,
-                dwell_ms: 40,
                 measure_bw_hz: Some(25_000.0),
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
@@ -982,7 +1177,6 @@ async fn a_sweep_hands_back_a_working_channel() {
             ds,
             sdrmm_wire::ScanSettings {
                 frequencies: vec![marker, marker + 100_000.0],
-                dwell_ms: 40,
                 resume_ms: 60_000,
                 measure_bw_hz: Some(25_000.0),
                 ..sdrmm_wire::ScanSettings::for_channel(channel)
@@ -1021,7 +1215,7 @@ async fn removing_a_scanning_set_tears_the_scan_down() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     engine
         .start_scan(
@@ -1033,7 +1227,6 @@ async fn removing_a_scanning_set_tears_the_scan_down() {
                     step_hz: 25_000.0,
                 }],
                 margin_db: 200.0,
-                dwell_ms: 40,
                 ..sdrmm_wire::ScanSettings::for_channel(ch)
             },
         )
@@ -1048,7 +1241,7 @@ async fn scan_rejects_targets_the_tuner_cannot_reach() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, TEST_CENTER_HZ);
     let err = engine
         .start_scan(
@@ -1086,8 +1279,8 @@ struct SweptDriver {
 }
 
 impl DeviceDriver for SweptDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -1185,9 +1378,9 @@ fn swing_heading(t: f64) -> f64 {
 
 fn antenna_gain_db(offset_deg: f64) -> f64 {
     let half = 30f64.to_radians().cos();
-    let power = 0.5f64.ln() / ((1.0 + half) / 2.0).ln();
+    let power = 0.5f64.ln() / f64::midpoint(1.0, half).ln();
     let cosine = offset_deg.to_radians().cos();
-    (10.0 * power * ((1.0 + cosine) / 2.0).log10()).max(-15.0)
+    (10.0 * power * f64::midpoint(1.0, cosine).log10()).max(-15.0)
 }
 
 fn pose_facing(heading_deg: f64) -> sdrmm_wire::PositionFix {
@@ -1199,6 +1392,7 @@ fn pose_facing(heading_deg: f64) -> sdrmm_wire::PositionFix {
         speed_mps: None,
         track_deg: None,
         time: jiff::Timestamp::now().to_string(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude {
             heading_deg: Some(heading_deg.rem_euclid(360.0)),
             heading_accuracy_deg: Some(2.0),
@@ -1222,7 +1416,7 @@ async fn hunt_sweep_publishes_a_df_event() {
         }),
     );
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:swept").unwrap();
+    let ds = engine.create_device_set("rtlsdr:swept").unwrap();
     let ch = nfm_decoder(&engine, ds, SIGNAL_HZ);
     let mut decoded = engine.subscribe_decoded();
     assert!(
@@ -1262,11 +1456,10 @@ async fn hunt_sweep_publishes_a_df_event() {
     let deadline = Instant::now() + Duration::from_secs(3);
     let (origin, bearing) = loop {
         match decoded.try_recv() {
-            Ok(DecodedRecord {
-                origin,
-                event: DecoderEvent::Df(bearing),
-                ..
-            }) => break (origin, bearing),
+            Ok(record) if record.event.is::<DfBearing>() => {
+                let bearing = record.event.read::<DfBearing>().expect("a bearing");
+                break (record.origin, bearing);
+            }
             Ok(_) => {}
             Err(_) => {
                 assert!(Instant::now() < deadline, "the sweep sent no bearing");
@@ -1305,7 +1498,7 @@ async fn a_scan_or_hunt_watching_another_lane_is_refused() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(SignalDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:signal").unwrap();
+    let ds = engine.create_device_set("rtlsdr:signal").unwrap();
     let ch = nfm_decoder(&engine, ds, SIGNAL_HZ);
     let elsewhere = Some(sdrmm_wire::WatchedLane {
         device_set: ds,

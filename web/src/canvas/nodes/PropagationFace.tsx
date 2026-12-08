@@ -1,12 +1,13 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { ConfirmButton } from "../../components/ConfirmButton";
 import { TABLE_CELL, TABLE_HEAD } from "../../components/controls";
 import { Chips, ChoiceChip, ToggleChip } from "../../components/face/Chips";
 import { FaceFault } from "../../components/face/Fault";
 import { Readout, Readouts } from "../../components/face/Readouts";
 import { formatMhz } from "../../components/format";
-import { MapPanel } from "../../components/MapPanel";
+import { MapPanel } from "../../components/LazyMapPanel";
+import { MapSettings } from "../../components/map/MapSettings";
 import { clearSink, ionosondeQuery } from "../../lib/api";
 import {
   type CellComparison,
@@ -15,12 +16,14 @@ import {
   forecastAt,
 } from "../../lib/ionosonde";
 import { mufColor, type PropagationLayer } from "../../lib/map/propagation";
+import { oneOf } from "../../lib/remembered";
 import { useFeeds } from "../../lib/resolved";
 import { useSinkFeed } from "../../lib/sinks";
-import { toastError } from "../../lib/toasts";
 import type { PatchNode, PatchNodeOf, PropagationCell, PropagationView } from "../../lib/types";
-import { useWorkspaceContext } from "../context";
+import { useWorkspaceNow } from "../context";
 import { patchNode } from "../graph";
+import { Inspect, InspectSection } from "../inspector";
+import { useNodeRemembered } from "../useNodeRemembered";
 import { FaceBody, FaceFooter, NodeShell, useFaceActive } from "./NodeShell";
 
 const NO_POSITIONS: readonly string[] = [];
@@ -49,6 +52,7 @@ const LAYER_OPTIONS = [
   { value: "activity" as const, label: "Activity" },
   { value: "muf" as const, label: "MUF" },
 ];
+const IS_LAYER = oneOf(LAYER_OPTIONS.map((option) => option.value));
 
 const EMPTY_VIEW: PropagationView = {
   cells: [],
@@ -69,18 +73,23 @@ export function PropagationFace({ node }: { node: PatchNode }) {
 }
 
 function Propagation({ node }: { node: PatchNodeOf<"propagation"> }) {
-  const workspace = useWorkspaceContext();
+  const now = useWorkspaceNow();
   const active = useFaceActive();
   const positionNode = useFeeds(node.id, "position")[0]?.source ?? null;
   const view = useSinkFeed(node.id).propagation ?? EMPTY_VIEW;
-  const [layer, setLayer] = useState<PropagationLayer>("activity");
+  const [layer, setLayer] = useNodeRemembered<PropagationLayer>(
+    node.id,
+    "propagationLayer",
+    "activity",
+    IS_LAYER,
+  );
   const clear = useMutation({
     mutationFn: () => clearSink(node.id),
-    onError: (error: Error) => toastError(error),
   });
   const settings = node.data;
   const { cells, summary } = view;
   const paths = view.paths ?? EMPTY_PATHS;
+  const stations = view.stations ?? EMPTY_CELLS;
   const receiver = view.receiver;
   const station = useMemo<[number, number]>(
     () => (receiver == null ? NO_RECEIVER : [receiver.lat, receiver.lon]),
@@ -99,10 +108,13 @@ function Propagation({ node }: { node: PatchNodeOf<"propagation"> }) {
 
   const forecastError = ionosonde.data?.error ?? (ionosonde.isError ? "no answer" : null);
 
-  const overlay = useMemo(() => ({ cells, paths, sondes, layer }), [cells, paths, sondes, layer]);
+  const overlay = useMemo(
+    () => ({ cells, stations, paths, sondes, layer }),
+    [cells, stations, paths, sondes, layer],
+  );
 
   const update = (patch: Partial<PatchNodeOf<"propagation">["data"]>): void => {
-    workspace.edit((snapshot) => ({
+    now().edit((snapshot) => ({
       ...snapshot,
       graph: patchNode(snapshot.graph, node.id, (current) =>
         current.kind === "propagation"
@@ -114,6 +126,15 @@ function Propagation({ node }: { node: PatchNodeOf<"propagation"> }) {
 
   return (
     <>
+      <Inspect node={node.id}>
+        <PropagationSections
+          settings={settings}
+          layer={layer}
+          onLayer={setLayer}
+          onChange={update}
+        />
+        <MapSettings />
+      </Inspect>
       <FaceBody scroll={false}>
         <MapPanel
           positionNodes={positionNode === null ? NO_POSITIONS : [positionNode]}
@@ -121,7 +142,6 @@ function Propagation({ node }: { node: PatchNodeOf<"propagation"> }) {
           active={active}
           className="min-h-0 w-full flex-1"
         />
-        <PropagationChips settings={settings} layer={layer} onLayer={setLayer} onChange={update} />
         <Readouts columns="fit">
           <Readout label="Decodes">{summary.decodes}</Readout>
           <Readout label="Grids">{summary.grids}</Readout>
@@ -134,7 +154,7 @@ function Propagation({ node }: { node: PatchNodeOf<"propagation"> }) {
             title="Measured MUF is a floor: the highest frequency decoded over each path, projected onto a 3000 km hop"
           >
             {summary.best_muf3000_mhz == null
-              ? "-"
+              ? null
               : `≥ ${summary.best_muf3000_mhz.toFixed(1)} MHz`}
           </Readout>
           <Readout label="Farthest">{Math.round(summary.farthest_km)} km</Readout>
@@ -173,7 +193,7 @@ function Propagation({ node }: { node: PatchNodeOf<"propagation"> }) {
 
 type PropagationSettings = PatchNodeOf<"propagation">["data"];
 
-function PropagationChips({
+function PropagationSections({
   settings,
   layer,
   onLayer,
@@ -185,41 +205,49 @@ function PropagationChips({
   onChange: (patch: Partial<PropagationSettings>) => void;
 }) {
   return (
-    <Chips className="shrink-0 border-t border-line">
-      <ChoiceChip
-        label="Half-life"
-        title="Decay half-life"
-        value={settings.half_life_minutes}
-        options={HALF_LIFE_OPTIONS}
-        onChange={(half_life_minutes) => onChange({ half_life_minutes })}
-      />
-      <ChoiceChip
-        label="Height"
-        title="Reflecting layer height"
-        value={settings.reflection_height_km}
-        options={HEIGHT_OPTIONS}
-        onChange={(reflection_height_km) => onChange({ reflection_height_km })}
-      />
-      <ChoiceChip
-        label="Map"
-        title="Map layer"
-        value={layer}
-        options={LAYER_OPTIONS}
-        onChange={onLayer}
-      />
-      <ToggleChip
-        label="Paths"
-        title="Draw the path to every station heard"
-        on={settings.show_paths}
-        onChange={(show_paths) => onChange({ show_paths })}
-      />
-      <ToggleChip
-        label="Ionosondes"
-        title="Compare against the ionosonde network"
-        on={settings.compare_forecast}
-        onChange={(compare_forecast) => onChange({ compare_forecast })}
-      />
-    </Chips>
+    <>
+      <InspectSection>
+        <Chips inset="none">
+          <ChoiceChip
+            label="Half-life"
+            title="Decay half-life"
+            value={settings.half_life_minutes}
+            options={HALF_LIFE_OPTIONS}
+            onChange={(half_life_minutes) => onChange({ half_life_minutes })}
+          />
+          <ChoiceChip
+            label="Height"
+            title="Reflecting layer height"
+            value={settings.reflection_height_km}
+            options={HEIGHT_OPTIONS}
+            onChange={(reflection_height_km) => onChange({ reflection_height_km })}
+          />
+          <ToggleChip
+            label="Ionosondes"
+            title="Compare against the ionosonde network"
+            on={settings.compare_forecast}
+            onChange={(compare_forecast) => onChange({ compare_forecast })}
+          />
+        </Chips>
+      </InspectSection>
+      <InspectSection label="Map">
+        <Chips inset="none">
+          <ChoiceChip
+            label="Layer"
+            title="Map layer"
+            value={layer}
+            options={LAYER_OPTIONS}
+            onChange={onLayer}
+          />
+          <ToggleChip
+            label="Paths"
+            title="Draw the path to every station heard"
+            on={settings.show_paths}
+            onChange={(show_paths) => onChange({ show_paths })}
+          />
+        </Chips>
+      </InspectSection>
+    </>
   );
 }
 
@@ -242,7 +270,7 @@ function ForecastReadouts({
   return (
     <>
       <Readout label="Forecast" title="The ionosonde MUF(3000) over your location">
-        {overheadMhz === null ? "-" : `${overheadMhz.toFixed(1)} MHz`}
+        {overheadMhz === null ? null : `${overheadMhz.toFixed(1)} MHz`}
       </Readout>
       <Readout label="Sites" title={`Sounding sites, from ${source ?? "the ionosonde network"}`}>
         {stations === 0 ? "waiting" : stations}
@@ -264,6 +292,8 @@ function ForecastReadouts({
 
 const EMPTY_PATHS: never[] = [];
 
+const EMPTY_CELLS: never[] = [];
+
 function PathTable({
   comparisons,
   cells,
@@ -277,9 +307,7 @@ function PathTable({
     ? comparisons.toSorted((a, b) => b.cell.weight - a.cell.weight).slice(0, 12)
     : [];
   const plain = rows.length === 0 ? cells.slice(0, 12) : [];
-  if (rows.length === 0 && plain.length === 0) {
-    return <p className="px-2 py-2 font-mono text-2xs text-ink-faint">No reflection points yet.</p>;
-  }
+  const withForecast = rows.length > 0 || (compareForecast && plain.length === 0);
   return (
     <table className="w-full border-collapse">
       <thead className="sticky top-0 bg-panel-2">
@@ -288,8 +316,8 @@ function PathTable({
           <th className={TABLE_HEAD}>Decodes</th>
           <th className={TABLE_HEAD}>Highest</th>
           <th className={TABLE_HEAD}>Measured MUF</th>
-          {rows.length > 0 && <th className={TABLE_HEAD}>Forecast</th>}
-          {rows.length > 0 && <th className={TABLE_HEAD}>Δ</th>}
+          {withForecast && <th className={TABLE_HEAD}>Forecast</th>}
+          {withForecast && <th className={TABLE_HEAD}>Δ</th>}
         </tr>
       </thead>
       <tbody>
@@ -314,9 +342,11 @@ function PathTable({
             <td className={TABLE_CELL}>{cell.decodes}</td>
             <td className={TABLE_CELL}>{formatMhz(cell.best_freq_hz)}</td>
             <td className={TABLE_CELL}>
-              {cell.measured_muf3000_mhz == null
-                ? "-"
-                : `≥ ${cell.measured_muf3000_mhz.toFixed(1)}`}
+              {cell.measured_muf3000_mhz == null ? (
+                <span className="text-ink-faint">–</span>
+              ) : (
+                `≥ ${cell.measured_muf3000_mhz.toFixed(1)}`
+              )}
             </td>
           </tr>
         ))}

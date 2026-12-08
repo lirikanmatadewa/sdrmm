@@ -1,18 +1,16 @@
 import { useEffect } from "react";
-import { create } from "zustand";
+import { omitNodes } from "./byNode";
 import type { Listener, Unsubscribe } from "./listeners";
+import { defineLiveStore } from "./liveStore";
 import type {
   CapturedImage,
   ClientCommand,
   DecodedRecord,
-  DecoderEventOf,
-  DecoderKind,
   Entity,
   EntityKey,
   EventKind,
   PositionTrack,
   PropagationView,
-  ServerEvent,
   SinkFeed,
   SinkUpdate,
   SurfaceRef,
@@ -30,10 +28,6 @@ export interface SinkView {
   propagation: PropagationView | null;
   lost: number;
 }
-
-export type EntityOf<K extends DecoderKind> = Omit<Entity, "event"> & {
-  event: DecoderEventOf<K>;
-};
 
 export interface SinkGroup {
   source: string;
@@ -105,16 +99,13 @@ export function updatedView(view: SinkView, update: SinkUpdate): SinkView {
   };
 }
 
-interface SinkStore {
-  sinks: Readonly<Record<string, SinkView>>;
-  observe: (event: ServerEvent) => void;
-  forget: (node: string) => void;
-  reset: () => void;
-}
+type Sinks = { sinks: Readonly<Record<string, SinkView>> };
 
-export const useSinkStore = create<SinkStore>((set) => ({
-  sinks: {},
-  observe: (event) => {
+export const useSinkStore = defineLiveStore<Sinks, { clear: (node: string) => void }>({
+  name: "sinks",
+  lifetime: "server",
+  initial: () => ({ sinks: {} }),
+  observe: (event, set) => {
     if (event.type === "SinkSnapshot") {
       const { node, feed } = event.data;
       set((state) => ({ sinks: { ...state.sinks, [node]: snapshotView(feed) } }));
@@ -125,13 +116,14 @@ export const useSinkStore = create<SinkStore>((set) => ({
       }));
     }
   },
-  forget: (node) =>
-    set((state) => {
-      const { [node]: _gone, ...rest } = state.sinks;
-      return { sinks: rest };
-    }),
-  reset: () => set({ sinks: {} }),
-}));
+  forgetNodes: (state, nodes) => ({ sinks: omitNodes(state.sinks, nodes) }),
+  actions: (set) => ({
+    clear: (node) =>
+      set((state) => ({
+        sinks: { ...state.sinks, [node]: { ...EMPTY_SINK, lost: state.sinks[node]?.lost ?? 0 } },
+      })),
+  }),
+});
 
 export interface SinkSocket {
   send(command: ClientCommand): void;
@@ -151,7 +143,6 @@ export class SinkHub {
     this.detach();
     this.socket = socket;
     this.unsubscribes = [
-      socket.on("event", useSinkStore.getState().observe),
       socket.on("status", (connected) => {
         if (connected) {
           this.resubscribe();
@@ -183,7 +174,7 @@ export class SinkHub {
       }
       this.watchers.delete(node);
       this.send({ type: "UnsubscribeSink", data: { node } });
-      useSinkStore.getState().forget(node);
+      useSinkStore.getState().forget([node]);
     };
   }
 

@@ -7,11 +7,15 @@ use std::{
 };
 
 use mfsk_core::{
+    decoder::{Decodable, DecodeParams, Decoder, SlotInput},
+    ft4::Ft4,
     ft8::Ft8,
-    msg::{decode_request::DecodeRequest, wsjt77::unpack77},
 };
 
+use sdrmm_modem_test_support::ber::rng::Rng;
+
 use super::{FT8, FtxDecoder};
+use crate::weak_signal::fixture::below;
 
 struct Recording {
     name: String,
@@ -128,32 +132,38 @@ fn score(recording: &Recording, decode: impl FnOnce(&[f32]) -> BTreeSet<String>)
     }
 }
 
-fn reference(samples: &[f32]) -> BTreeSet<String> {
-    let pcm: Vec<i16> = samples
-        .iter()
-        .map(|sample| (sample * 32_768.0).round() as i16)
-        .collect();
-    DecodeRequest::<Ft8>::new(&pcm, 200.0, 3_000.0, 1.0, 200)
-        .sic_rounds(2)
-        .decode()
-        .results
-        .iter()
-        .filter_map(|result| unpack77(result.message77()))
+fn mfsk<P: Decodable>(samples: &[f32]) -> BTreeSet<String> {
+    Decoder::<P>::new(DecodeParams::for_band((200.0, 3_000.0)))
+        .decode(&SlotInput::f32(samples))
+        .rows
+        .into_iter()
+        .map(|row| row.decoded.text)
         .collect()
+}
+
+fn reference(samples: &[f32]) -> BTreeSet<String> {
+    mfsk::<Ft8>(samples)
 }
 
 #[test]
 #[ignore = "needs FT8_CORPUS=<dir of WSJT-X referenced wav files>; run in release"]
 fn ft8_corpus_against_mfsk_core() {
-    let dir = PathBuf::from(std::env::var_os("FT8_CORPUS").expect("FT8_CORPUS"));
+    let Some(dir) = sdrmm_test_support::reference_data::ft8_corpus() else {
+        return;
+    };
     let mut all = Vec::new();
     recordings(&dir, &mut all);
+    assert!(
+        !all.is_empty(),
+        "{} holds no 12 kHz mono wav beside a published .txt",
+        dir.display()
+    );
     let mut decoder = FtxDecoder::new(&FT8);
     let (mut published, mut ours_total, mut theirs_total) = (0, (0, 0, 0.0), (0, 0, 0.0));
     for recording in &all {
         let ours = score(recording, |samples| {
             decoder
-                .decode(samples, 200.0, 3_000.0, 200)
+                .decode(samples, 0, 200.0, 3_000.0, 200)
                 .into_iter()
                 .map(|found| found.text)
                 .collect()
@@ -193,7 +203,7 @@ fn ft8_corpus_against_mfsk_core() {
 
 fn noise_false_decodes(protocol: &'static super::Protocol) {
     let mut decoder = FtxDecoder::new(protocol);
-    let mut noise = Noise(0x1234_5678);
+    let mut noise = Rng::new(0x1234_5678);
     let mut ours = Vec::new();
     let mut theirs = Vec::new();
     let slots: usize = std::env::var("SLOTS")
@@ -202,11 +212,11 @@ fn noise_false_decodes(protocol: &'static super::Protocol) {
         .unwrap_or(40);
     for _ in 0..slots {
         let samples: Vec<f32> = (0..protocol.slot_samples)
-            .map(|_| 0.1 * noise.gaussian())
+            .map(|_| 0.1 * noise.normal() as f32)
             .collect();
         ours.extend(
             decoder
-                .decode(&samples, 200.0, 3_000.0, 200)
+                .decode(&samples, 0, 200.0, 3_000.0, 200)
                 .into_iter()
                 .map(|found| found.text),
         );
@@ -231,30 +241,6 @@ fn ft4_noise_false_decodes() {
     noise_false_decodes(&super::FT4);
 }
 
-struct Noise(u64);
-
-impl Noise {
-    fn gaussian(&mut self) -> f32 {
-        let mut total = 0.0;
-        for _ in 0..12 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            total += (self.0 >> 40) as f32 / (1u64 << 24) as f32;
-        }
-        total - 6.0
-    }
-
-    fn below(&mut self, limit: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 33) % limit
-    }
-}
-
 const CALLS: [&str; 8] = [
     "K1ABC", "W9XYZ", "G4ABC", "JA1XYZ", "DL1ABC", "VK2DEF", "PY2GHI", "ZS6JKL",
 ];
@@ -263,19 +249,19 @@ const GRIDS: [&str; 4] = ["FN42", "EN37", "JO22", "QF56"];
 fn slot_with_signals(
     protocol: &'static super::Protocol,
     snr_db: f32,
-    noise: &mut Noise,
+    noise: &mut Rng,
     messages: &[String],
 ) -> Vec<f32> {
     let sigma = 1.0f32;
     let noise_in_2500 = sigma * sigma * 2_500.0 / 6_000.0;
     let amplitude = (2.0 * noise_in_2500 * 10f32.powf(snr_db / 10.0)).sqrt();
     let mut audio: Vec<f32> = (0..protocol.slot_samples)
-        .map(|_| sigma * noise.gaussian())
+        .map(|_| sigma * noise.normal() as f32)
         .collect();
     for (index, message) in messages.iter().enumerate() {
         let payload = super::pack(message).unwrap();
-        let frequency = 400.0 + 500.0 * index as f64 + noise.below(100) as f64 * 0.37;
-        let start = 6_000 + noise.below(6_000) as usize;
+        let frequency = 400.0 + 500.0 * index as f64 + below(noise, 100) as f64 * 0.37;
+        let start = 6_000 + below(noise, 6_000) as usize;
         for (sample, value) in audio[start..]
             .iter_mut()
             .zip(super::waveform(protocol, payload, frequency))
@@ -287,29 +273,15 @@ fn slot_with_signals(
 }
 
 fn reference_decode(protocol: &'static super::Protocol, samples: &[f32]) -> BTreeSet<String> {
-    let pcm: Vec<i16> = samples
-        .iter()
-        .map(|sample| (sample * 32_768.0).round() as i16)
-        .collect();
-    let results = if protocol.tones == 8 {
-        DecodeRequest::<Ft8>::new(&pcm, 200.0, 3_000.0, 1.0, 200)
-            .sic_rounds(2)
-            .decode()
-            .results
+    if protocol.tones == 8 {
+        mfsk::<Ft8>(samples)
     } else {
-        DecodeRequest::<mfsk_core::ft4::Ft4>::new(&pcm, 200.0, 3_000.0, 1.0, 200)
-            .sic_rounds(2)
-            .decode()
-            .results
-    };
-    results
-        .iter()
-        .filter_map(|result| unpack77(result.message77()))
-        .collect()
+        mfsk::<Ft4>(samples)
+    }
 }
 
 fn sweep(protocol: &'static super::Protocol, snrs: &[f32]) {
-    let mut noise = Noise(0xfeed);
+    let mut noise = Rng::new(0xfeed);
     let mut decoder = FtxDecoder::new(protocol);
     let slots = 20;
     for &snr in snrs {
@@ -320,16 +292,16 @@ fn sweep(protocol: &'static super::Protocol, snrs: &[f32]) {
                 .map(|_| {
                     format!(
                         "{} {} {}",
-                        CALLS[noise.below(8) as usize],
-                        CALLS[noise.below(8) as usize],
-                        GRIDS[noise.below(4) as usize]
+                        CALLS[below(&mut noise, 8) as usize],
+                        CALLS[below(&mut noise, 8) as usize],
+                        GRIDS[below(&mut noise, 4) as usize]
                     )
                 })
                 .collect();
             let audio = slot_with_signals(protocol, snr, &mut noise, &messages);
             let started = Instant::now();
             let found: BTreeSet<String> = decoder
-                .decode(&audio, 200.0, 3_000.0, 200)
+                .decode(&audio, 0, 200.0, 3_000.0, 200)
                 .into_iter()
                 .map(|found| found.text)
                 .collect();

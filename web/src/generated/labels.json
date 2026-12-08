@@ -1,14 +1,4 @@
 {
-  "broadcast_system": {
-    "dab": "DAB",
-    "dab_plus": "DAB+",
-    "drm30": "DRM30",
-    "drm_plus": "DRM+",
-    "dvb_s": "DVB-S",
-    "dvb_s2": "DVB-S2",
-    "dvb_t": "DVB-T",
-    "dvb_t2": "DVB-T2"
-  },
   "cal": {
     "failed": "Cal failed",
     "measuring": "Calibrating",
@@ -51,10 +41,10 @@
     "tuning_mode": "Wrong tuning"
   },
   "phone": {
-    "not_paired": "phone not paired",
-    "offline": "phone offline",
+    "not_paired": "Phone not paired",
+    "offline": "Phone offline",
     "port_in_use": "port in use",
-    "silent": "phone silent"
+    "silent": "Phone silent"
   },
   "radar_problem": {
     "no_array": "No array",
@@ -74,22 +64,9 @@
     "lanes_only": "Only radio lanes share an input",
     "one_target": "That output drives one node",
     "one_wire": "That input takes one wire",
+    "radio_full": "That radio holds {held} channels",
     "shared_clock": "This radio's lanes share no clock",
     "takes": "{node} takes {what}"
-  },
-  "stanag_interleave": {
-    "long": "long",
-    "short": "short",
-    "zero": "zero"
-  },
-  "stanag_modem": {
-    "ale_2g": "2G ALE",
-    "mil_std_188_110a": "MIL-STD-188-110A",
-    "sixteen_tone": "16-tone",
-    "stanag_4285": "STANAG 4285",
-    "stanag_4529": "STANAG 4529",
-    "stanag_4539": "STANAG 4539",
-    "thirty_nine_tone": "39-tone"
   },
   "surface_refusal": {
     "fit_not_positive": "Fit must be positive",

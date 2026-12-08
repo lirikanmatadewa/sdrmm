@@ -1,15 +1,14 @@
+use crate::wefax::WefaxIoc;
+use crate::wefax::WefaxLpm;
+use crate::wefax::WefaxParams;
+use crate::wefax::WefaxPicture;
 use num_complex::Complex;
-use sdrmm_wire::{ChannelParams, NfmParams, WefaxIoc, WefaxLpm, WefaxParams, WefaxPicture};
+use sdrmm_wire::ChannelParams;
 
 use super::*;
-use crate::{
-    VideoPicture,
-    synth::{
-        self,
-        wefax::{Chart, Plan, bars, transmission, transmission_with},
-    },
-    testutil::{complex_noise, settings},
-};
+use crate::synth::wefax::{Chart, Plan, bars, transmission, transmission_with};
+use sdrmm_decoder::VideoPicture;
+use sdrmm_decoder_test_support::{complex_noise, settings};
 
 const RATE: f64 = INPUT_RATE_HZ;
 const BLOCKS: [usize; 6] = [4_096, 1, 997, 65_536, 33, 12_288];
@@ -23,8 +22,8 @@ const SHORT: Plan = Plan {
 
 fn channel(p: WefaxParams) -> WefaxChannel {
     WefaxChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Wefax(p)),
+        ChannelCtx::at(RATE),
+        settings(ChannelParams::of(&p).expect("settings")),
     )
     .expect("builds")
 }
@@ -36,6 +35,7 @@ fn fast() -> WefaxParams {
     }
 }
 
+#[derive(Default)]
 struct Received {
     images: Vec<DecodedImage>,
     events: Vec<WefaxPicture>,
@@ -43,35 +43,49 @@ struct Received {
 }
 
 fn run(chan: &mut WefaxChannel, iq: &[Complex<f32>], lens: &[usize]) -> Received {
-    let mut out = ChannelOutputs::default();
-    let mut received = Received {
-        images: Vec::new(),
-        events: Vec::new(),
-        progress: 0,
-    };
+    run_after(chan, ChannelOutputs::default(), iq, lens)
+}
+
+/// Reads `iq` block by block as the engine does: `out` already holds what a hook between
+/// blocks handed on, and it goes out with the first block.
+fn run_after(
+    chan: &mut WefaxChannel,
+    mut out: ChannelOutputs,
+    iq: &[Complex<f32>],
+    lens: &[usize],
+) -> Received {
+    let mut received = Received::default();
     let mut at = 0;
     for len in lens.iter().cycle() {
         if at >= iq.len() {
             break;
         }
         let end = (at + len).min(iq.len());
-        out.reset();
         chan.process(&iq[at..end], &mut out);
-        received.progress += out.video.len();
-        received.images.append(&mut out.images);
-        for event in &out.events {
-            match event {
-                DecoderEvent::Wefax(picture) => received.events.push(*picture),
-                other => panic!("unexpected event {other:?}"),
-            }
-        }
+        received.take(&mut out);
+        out.reset();
         at = end;
     }
+    received.take(&mut out);
     received
 }
 
+impl Received {
+    fn take(&mut self, out: &mut ChannelOutputs) {
+        out.drain_live(|_| self.progress += 1);
+        self.images.extend(out.drain_images());
+        for event in out.events.drain(..) {
+            self.events.push(
+                event
+                    .read::<WefaxPicture>()
+                    .unwrap_or_else(|| panic!("unexpected event {event:?}")),
+            );
+        }
+    }
+}
+
 fn tail(ms: f64) -> Vec<Complex<f32>> {
-    synth::silence(samples(ms, RATE) as usize)
+    sdrmm_modem::synth::silence(samples(ms, RATE) as usize)
 }
 
 fn short(ioc: WefaxIoc, chart: &Chart) -> Vec<Complex<f32>> {
@@ -233,7 +247,7 @@ fn phasing_corrects_a_slanted_clock() {
     let column = 900;
     let sent = marked(ioc, 120, column);
     let straight = transmission_with(ioc, WefaxLpm::Lpm240, &sent, RATE, &SHORT);
-    let mut iq = synth::resample(&straight, RATE, RATE * 1.0003);
+    let mut iq = sdrmm_modem::synth::resample(&straight, RATE, RATE * 1.0003);
     iq.extend_from_slice(&tail(1_000.0));
     let image = single(run(&mut channel(fast()), &iq, &BLOCKS));
     assert!(image.complete);
@@ -291,10 +305,9 @@ fn decodes_through_additive_noise() {
     let ioc = WefaxIoc::Ioc576;
     let sent = bars(ioc, LINES);
     let mut iq = short(ioc, &sent);
-    synth::add_noise(&mut iq, 0xabad_1dea, 0.25);
+    sdrmm_modem::synth::add_noise(&mut iq, 0xabad_1dea, 0.25);
     let mut filtered = Vec::new();
-    channel_filter(&fast())
-        .expect("filter")
+    sdrmm_decoder_test_support::built_filter(channel_filter(), super::INPUT_RATE_HZ)
         .process(&iq, &mut filtered);
     let image = single(run(&mut channel(fast()), &filtered, &BLOCKS));
     assert!(image.complete);
@@ -308,8 +321,7 @@ fn pure_noise_decodes_to_nothing() {
     for seed in [0x1234_5678, 0xdead_beef, 0x0f0f_0f0f] {
         let noise = complex_noise(seed, 0.4, 600_000);
         let mut filtered = Vec::new();
-        channel_filter(&fast())
-            .expect("filter")
+        sdrmm_decoder_test_support::built_filter(channel_filter(), super::INPUT_RATE_HZ)
             .process(&noise, &mut filtered);
         for iq in [&noise, &filtered] {
             let mut chan = channel(fast());
@@ -335,20 +347,46 @@ fn ragged_block_splits_decode_identically() {
     assert_eq!(whole.images[0], ragged.images[0]);
 }
 
-#[test]
-fn retuning_drops_the_picture_in_flight() {
+fn retuned_midway(p: WefaxParams) -> Received {
     let ioc = WefaxIoc::Ioc576;
     let iq = short(ioc, &bars(ioc, LINES));
     let split = samples(SHORT.start_ms + 20.0 * 250.0 + 30.0 * 250.0, RATE) as usize;
-    let mut chan = channel(fast());
+    let mut chan = channel(p);
     let mut out = ChannelOutputs::default();
     chan.process(&iq[..split], &mut out);
     assert!(chan.picture.active);
-    chan.retuned();
-    assert!(!chan.picture.active);
+    assert!(out.images().is_empty());
     out.reset();
-    chan.process(&iq[split..], &mut out);
-    assert!(out.images.is_empty(), "a retuned channel still emitted");
+    chan.retuned(&mut out);
+    assert!(!chan.picture.active);
+    run_after(&mut chan, out, &iq[split..], &BLOCKS)
+}
+
+#[test]
+fn retuning_keeps_the_picture_in_flight_as_a_partial() {
+    let received = retuned_midway(fast());
+    assert_eq!(received.events.len(), 1);
+    assert!(!received.events[0].complete);
+    let image = single(received);
+    assert!(!image.complete);
+    assert!(
+        (27..=30).contains(&image.lines),
+        "kept {} lines of 30",
+        image.lines
+    );
+}
+
+#[test]
+fn retuning_without_partials_drops_the_picture_in_flight() {
+    let received = retuned_midway(WefaxParams {
+        keep_partial: false,
+        ..fast()
+    });
+    assert!(
+        received.images.is_empty(),
+        "a retuned channel still emitted"
+    );
+    assert!(received.events.is_empty());
 }
 
 #[test]
@@ -360,9 +398,81 @@ fn changing_the_line_rate_abandons_the_picture() {
     let mut out = ChannelOutputs::default();
     chan.process(&iq[..split], &mut out);
     assert!(chan.picture.active);
-    chan.apply(settings(ChannelParams::Wefax(WefaxParams::default())))
-        .expect("applies");
+    out.reset();
+    chan.apply(
+        settings(ChannelParams::new("wefax", &WefaxParams::default()).expect("wefax settings")),
+        &mut out,
+    )
+    .expect("applies");
     assert!(!chan.picture.active);
+    let received = run_after(&mut chan, out, &iq[split..], &BLOCKS);
+    let cut = received.images.first().expect("the cut picture");
+    assert!(!cut.complete);
+    assert_eq!(cut.mode, "IOC 576 · 240 LPM");
+}
+
+/// A long chart read with a viewer who hands every live picture back, and its finished picture.
+fn watched_long_chart(lines: u16) -> (sdrmm_decoder_test_support::Viewer, DecodedImage) {
+    let ioc = WefaxIoc::Ioc288;
+    let iq = short(ioc, &bars(ioc, lines));
+    let mut chan = channel(fast());
+    let mut out = ChannelOutputs::default();
+    let mut viewer = sdrmm_decoder_test_support::Viewer::default();
+    let mut images = Vec::new();
+    for block in iq.chunks(4_096) {
+        chan.process(block, &mut out);
+        viewer.watch(&mut out);
+        images.extend(out.drain_images());
+        out.reset();
+    }
+    assert_eq!(images.len(), 1, "expected one picture");
+    (viewer, images.remove(0))
+}
+
+#[test]
+fn progress_on_a_long_chart_keeps_its_cadence() {
+    let lines = 400;
+    let (viewer, image) = watched_long_chart(lines);
+    let due = usize::from(image.lines / PROGRESS_LINES);
+    assert!(
+        (due - 1..=due).contains(&viewer.redraws),
+        "{} redraws for {} lines",
+        viewer.redraws,
+        image.lines
+    );
+    assert!(image.complete);
+}
+
+#[test]
+fn a_redraw_draws_only_the_lines_that_came_since_the_last() {
+    let (viewer, image) = watched_long_chart(400);
+    let lines = usize::from(image.lines);
+    let copied = viewer.drawn - viewer.black;
+    assert!(viewer.shown > 8 * lines, "showed {} lines", viewer.shown);
+    assert!(copied <= 2 * lines, "copied {copied} lines of {lines}");
+}
+
+#[test]
+fn the_live_view_carries_the_chart_as_scanned() {
+    let ioc = WefaxIoc::Ioc288;
+    let iq = short(ioc, &bars(ioc, LINES));
+    let mut chan = channel(fast());
+    let mut out = ChannelOutputs::default();
+    let (mut live, mut images) = (Vec::new(), Vec::new());
+    for block in iq.chunks(4_096) {
+        out.reset();
+        chan.process(block, &mut out);
+        live.extend(out.video().iter().cloned());
+        images.extend(out.drain_images());
+    }
+    let done = &images[0].picture;
+    assert!(!live.is_empty());
+    for (redraw, shown) in live.iter().enumerate() {
+        let scanned = shown.luma.len();
+        assert_eq!(shown.width, done.width, "redraw {redraw}");
+        assert_eq!(shown.luma[..], done.luma[..scanned], "redraw {redraw}");
+        assert_eq!(shown.rgb[..], done.rgb[..3 * scanned], "redraw {redraw}");
+    }
 }
 
 #[test]
@@ -383,22 +493,20 @@ fn a_second_transmission_follows_the_first() {
 #[test]
 fn mismatched_params_variant_is_rejected() {
     let mut chan = channel(WefaxParams::default());
-    let err = chan.apply(settings(ChannelParams::Nfm(NfmParams::default())));
-    assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
-    let built = WefaxChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Nfm(NfmParams::default())),
+    let err = chan.apply(
+        settings(ChannelParams::bare("nfm")),
+        &mut ChannelOutputs::default(),
     );
+    assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
+    let built = WefaxChannel::new(ChannelCtx::at(RATE), settings(ChannelParams::bare("nfm")));
     assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
 }
 
 #[test]
 fn wrong_input_rate_is_rejected() {
     let built = WefaxChannel::new(
-        ChannelCtx {
-            input_rate: 48_000.0,
-        },
-        settings(ChannelParams::Wefax(WefaxParams::default())),
+        ChannelCtx::at(48_000.0),
+        settings(ChannelParams::new("wefax", &WefaxParams::default()).expect("wefax settings")),
     );
     assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
 }

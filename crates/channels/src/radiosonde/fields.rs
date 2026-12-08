@@ -1,11 +1,12 @@
+use crate::radiosonde::RadiosondeFrame;
+use crate::radiosonde::SondeType;
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
-use sdrmm_wire::{RadiosondeFrame, SondeType};
+use sdrmm_dsp::math::geodesy;
 
-pub(crate) const WGS84_A: f64 = 6_378_137.0;
-pub(crate) const WGS84_B: f64 = 6_356_752.314_245_18;
 pub(crate) const GPS_EPOCH_UNIX: i64 = 315_964_800;
 pub(crate) const GPS_UTC_LEAP_SECONDS: i64 = 18;
 pub(crate) const SECONDS_PER_WEEK: i64 = 604_800;
+pub(crate) const GPS_WEEK_CYCLE: i64 = 1_024;
 
 const MIN_ALTITUDE_M: f64 = -1_000.0;
 const MAX_ALTITUDE_M: f64 = 80_000.0;
@@ -34,27 +35,32 @@ impl Motion {
     }
 }
 
-pub(crate) fn ecef_to_geodetic(x: f64, y: f64, z: f64) -> Geodetic {
-    let e2 = (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_A * WGS84_A);
-    let ee2 = (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS84_B);
-    let lon = y.atan2(x);
-    let p = x.hypot(y);
-    let t = (z * WGS84_A).atan2(p * WGS84_B);
-    let lat = (z + ee2 * WGS84_B * t.sin().powi(3)).atan2(p - e2 * WGS84_A * t.cos().powi(3));
-    let radius = WGS84_A / (1.0 - e2 * lat.sin().powi(2)).sqrt();
-    Geodetic {
-        lat: lat.to_degrees(),
-        lon: lon.to_degrees(),
-        alt: p / lat.cos() - radius,
+impl From<geodesy::Geodetic> for Geodetic {
+    fn from(point: geodesy::Geodetic) -> Self {
+        Self {
+            lat: point.lat_deg,
+            lon: point.lon_deg,
+            alt: point.alt_m,
+        }
     }
 }
 
+impl From<Geodetic> for geodesy::Geodetic {
+    fn from(point: Geodetic) -> Self {
+        Self {
+            lat_deg: point.lat,
+            lon_deg: point.lon,
+            alt_m: point.alt,
+        }
+    }
+}
+
+pub(crate) fn ecef_to_geodetic(x: f64, y: f64, z: f64) -> Geodetic {
+    geodesy::geodetic([x, y, z]).into()
+}
+
 pub(crate) fn ecef_velocity_to_enu(at: Geodetic, v: [f64; 3]) -> [f64; 3] {
-    let (phi, lam) = (at.lat.to_radians(), at.lon.to_radians());
-    let north = -v[0] * phi.sin() * lam.cos() - v[1] * phi.sin() * lam.sin() + v[2] * phi.cos();
-    let east = -v[0] * lam.sin() + v[1] * lam.cos();
-    let up = v[0] * phi.cos() * lam.cos() + v[1] * phi.cos() * lam.sin() + v[2] * phi.sin();
-    [east, north, up]
+    geodesy::ecef_vector_to_enu(at.into(), v)
 }
 
 pub(crate) fn plausible(position: Geodetic) -> bool {
@@ -63,6 +69,16 @@ pub(crate) fn plausible(position: Geodetic) -> bool {
         && position.lat.abs() <= 90.0
         && position.lon.abs() <= 180.0
         && (MIN_ALTITUDE_M..=MAX_ALTITUDE_M).contains(&position.alt)
+}
+
+pub(crate) fn current_gps_week() -> i64 {
+    (Timestamp::now().as_second() - GPS_EPOCH_UNIX).div_euclid(SECONDS_PER_WEEK)
+}
+
+pub(crate) fn unrolled_gps_week(raw: u16, reference_week: i64) -> i64 {
+    let truncated = i64::from(raw).rem_euclid(GPS_WEEK_CYCLE);
+    let cycles = (reference_week - truncated + GPS_WEEK_CYCLE / 2).div_euclid(GPS_WEEK_CYCLE);
+    truncated + cycles * GPS_WEEK_CYCLE
 }
 
 pub(crate) fn gps_time(week: i64, seconds_of_week: i64, leap_seconds: i64) -> Option<String> {
@@ -80,12 +96,12 @@ pub(crate) fn civil_time(
     second: i8,
 ) -> Option<String> {
     let civil = DateTime::new(year, month, day, hour, minute, second, 0).ok()?;
-    let stamp = civil.to_zoned(TimeZone::UTC).ok()?.timestamp();
+    let stamp = civil.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp();
     Some(stamp.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 pub(crate) fn today_at(hour: u8, minute: u8, second: u8) -> Option<String> {
-    let now = Timestamp::now().to_zoned(TimeZone::UTC);
+    let now = Timestamp::now().to_zoned_datetime(TimeZone::UTC);
     let seconds_now = i64::from(now.hour()) * 3_600 + i64::from(now.minute()) * 60;
     let seconds_then = i64::from(hour) * 3_600 + i64::from(minute) * 60;
     let shift_days = match seconds_then - seconds_now {

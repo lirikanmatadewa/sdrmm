@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { Capabilities } from "../lib/types";
 import {
+  decoderRange,
   dialDigits,
   dialPlaces,
+  digitDirection,
   formatStep,
   inTuningRange,
   isTunable,
@@ -14,6 +17,28 @@ import {
 import { dialId } from "./FrequencyDial";
 
 const WIDE = { min: 0, max: 6e9 };
+
+function pinned(hz: number): Capabilities {
+  return { freq_ranges: [{ min: hz, max: hz, step: null }] } as unknown as Capabilities;
+}
+
+describe("decoderRange", () => {
+  it("lets a decoder move inside the band a pinned radio hears", () => {
+    expect(decoderRange(pinned(100e6), 100e6, 2e6)).toEqual({ min: 99e6, max: 101e6 });
+  });
+
+  it("keeps a tuner's whole reach", () => {
+    const tuner = {
+      freq_ranges: [{ min: 24e6, max: 1.7e9, step: null }],
+    } as unknown as Capabilities;
+    expect(decoderRange(tuner, 100e6, 2e6)).toEqual({ min: 24e6, max: 1.7e9 });
+    expect(decoderRange(tuner, 24e6, 2e6)).toEqual({ min: 23e6, max: 1.7e9 });
+  });
+
+  it("is the tuning range while the radio has no rate yet", () => {
+    expect(decoderRange(pinned(100e6), 100e6, null)).toEqual({ min: 100e6, max: 100e6 });
+  });
+});
 
 describe("isTunable", () => {
   it("is true for a radio with somewhere to go", () => {
@@ -192,5 +217,19 @@ describe("dialId", () => {
   it("names each lane of a multi-stream radio apart", () => {
     expect(dialId("radio", 1)).toBe("frequency-dial:radio:1");
     expect(dialId("radio", 0)).toBe(dialId("radio"));
+  });
+});
+
+describe("digitDirection", () => {
+  const rect = { top: 100, height: 40 };
+
+  it("steps up from the top half and down from the bottom", () => {
+    expect(digitDirection({ button: 0, clientY: 110 }, rect)).toBe(1);
+    expect(digitDirection({ button: 0, clientY: 130 }, rect)).toBe(-1);
+  });
+
+  it("ignores a right or middle click, so a context menu never retunes", () => {
+    expect(digitDirection({ button: 1, clientY: 110 }, rect)).toBeNull();
+    expect(digitDirection({ button: 2, clientY: 130 }, rect)).toBeNull();
   });
 });

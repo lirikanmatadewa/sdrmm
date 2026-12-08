@@ -32,8 +32,8 @@ function fakeSocket() {
         timestamp: 0n,
         width,
         height,
-        format: "gray",
-        pixels: new Uint8Array(width * height),
+        channels: 1,
+        jpeg: new Uint8Array(width * height),
       }),
     reconnect: () => registry.emit("status", true),
     attached: () => registry.count("video") > 0,
@@ -88,7 +88,7 @@ describe("VideoHub", () => {
   it("asks for the port once for every watcher and lets go after the last", () => {
     const { fake, hub } = bench();
     const first = hub.subscribe(input("atv"), () => {});
-    const second = hub.subscribe(input("sstv"), () => {});
+    const second = hub.subscribe(input("picture"), () => {});
     expect(subscribes(fake.sent)).toHaveLength(1);
     first();
     waitOutGrace();
@@ -114,9 +114,9 @@ describe("VideoHub", () => {
     const one: number[] = [];
     const two: number[] = [];
     hub.subscribe(input("atv"), (frame) => one.push(frame.width));
-    hub.subscribe(input("sstv"), (frame) => two.push(frame.width));
+    hub.subscribe(input("picture"), (frame) => two.push(frame.width));
     fake.started(0x8000, "atv");
-    fake.started(0x8001, "sstv");
+    fake.started(0x8001, "picture");
     fake.push(0x8000, 104);
     fake.push(0x8001, 164);
     fake.push(0x9999, 8);
@@ -166,5 +166,49 @@ describe("VideoHub", () => {
     fake.sent.length = 0;
     hub.setVisible(true);
     expect(fake.sent).toEqual([{ type: "SubscribePort", data: { node: "video", port: "video" } }]);
+  });
+});
+
+describe("VideoHub pending frames", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("counts the frames it throws away so a face can show them", () => {
+    const { fake, hub } = bench();
+    const remove = registerMediaLatency("picture", () => 5_000);
+    const scope = input("picture");
+    fake.started(1, "picture");
+    hub.subscribe(scope, () => {});
+    expect(hub.droppedFrames(scope)).toBe(0);
+
+    const drops: number[] = [];
+    const stop = hub.onDrop(() => drops.push(hub.droppedFrames(scope)));
+    for (let frame = 0; frame < 40; frame++) {
+      fake.push(1);
+    }
+    stop();
+    remove();
+
+    expect(hub.droppedFrames(scope)).toBe(8);
+    expect(drops).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+
+  it("holds no more than its byte budget of pictures", () => {
+    const { fake, hub } = bench();
+    const remove = registerMediaLatency("atv", () => 5_000);
+    const scope = input("atv");
+    fake.started(2, "atv");
+    hub.subscribe(scope, () => {});
+    for (let frame = 0; frame < 8; frame++) {
+      fake.push(2, 2_048, 2_048);
+    }
+    remove();
+
+    expect(hub.droppedFrames(scope)).toBe(4);
   });
 });

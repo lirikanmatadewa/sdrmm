@@ -1,8 +1,11 @@
+use crate::wmbus::WMBUS_SAMPLE_RATE_HZ;
+use crate::wmbus::WmbusFormat;
+use crate::wmbus::WmbusMode;
 use num_complex::Complex;
-use sdrmm_wire::{WMBUS_SAMPLE_RATE_HZ, WmbusFormat, WmbusMode};
+use sdrmm_modem::symbolcode::three_of_six_decode;
 
 use super::{
-    coding::{manchester, nrz, three_of_six},
+    coding::{manchester, nrz},
     link::{self, FIRST_BLOCK, MAX_RAW},
 };
 
@@ -39,6 +42,10 @@ pub(super) struct Burst<'a> {
     pub(super) raw: &'a [u8],
     pub(super) repaired: u32,
     pub(super) snr_db: f32,
+    /// Every chip of the frame as sliced, the threshold taken off and the swing scaled to one.
+    pub(super) chips: &'a [f32],
+    pub(super) chip_rate: f64,
+    pub(super) offset_hz: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -183,12 +190,6 @@ impl Lane {
         }
     }
 
-    pub(super) fn reset(&mut self) {
-        self.stage = Stage::Hunt;
-        self.shift = 0;
-        self.dc = 0.0;
-    }
-
     pub(super) fn push(&mut self, sample: Complex<f32>, sink: &mut dyn FnMut(Burst<'_>)) {
         let level = self.tones.push(sample, matches!(self.stage, Stage::Hunt));
         let previous = self.last - self.dc;
@@ -198,7 +199,7 @@ impl Lane {
             let error = wrap(self.period * 0.5 + fraction - self.countdown, self.period);
             let gain = match self.stage {
                 Stage::Hunt => HUNT_GAIN,
-                _ => TRACK_GAIN,
+                Stage::Collect(_) => TRACK_GAIN,
             };
             self.countdown += gain * error;
         }
@@ -251,7 +252,7 @@ impl Lane {
             }
         }
         let (high, low) = (high / highs as f32, low / lows as f32);
-        self.dc = (high + low) * 0.5;
+        self.dc = f32::midpoint(high, low);
         self.swing = ((high - low) * 0.5).max(MIN_SWING);
         self.count = 0;
         self.repaired = 0;
@@ -347,8 +348,13 @@ impl Lane {
         let chips = &self.chips[start..start + shape.per_byte];
         let byte = match shape.mode {
             WmbusMode::T => {
-                let high = three_of_six(&chips[..6]);
-                let low = three_of_six(&chips[6..]);
+                let (Some(high), Some(low)) = (chips.first_chunk::<6>(), chips.last_chunk::<6>())
+                else {
+                    self.repaired += 2;
+                    return 0;
+                };
+                let high = three_of_six_decode(high);
+                let low = three_of_six_decode(low);
                 self.repaired += u32::from(high.repaired) + u32::from(low.repaired);
                 high.value << 4 | low.value
             }
@@ -375,6 +381,12 @@ impl Lane {
             raw: &self.bytes[..total],
             repaired: self.repaired,
             snr_db,
+            chips: &self.chips[..needed],
+            chip_rate: f64::from(match self.family {
+                Family::Fast => FAST_CHIPS_PER_S,
+                Family::Slow => SLOW_CHIPS_PER_S,
+            }),
+            offset_hz: f64::from(self.tones.lag.arg() * RATE / std::f32::consts::TAU),
         });
     }
 }

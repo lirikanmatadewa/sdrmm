@@ -1,9 +1,10 @@
 use std::{f64::consts::TAU, ops::RangeInclusive};
 
+use crate::dab::DabTransmissionMode;
 use num_complex::Complex;
-use sdrmm_wire::DabTransmissionMode;
 
-use super::mode::{Mode, TRANSMISSION_MODES};
+use super::TRANSMISSION_MODES;
+use sdrmm_modem::ofdm::dab::{Mode, TransmissionMode};
 
 pub const SEARCH: usize = 96;
 pub const MIN_COHERENCE: f32 = 0.25;
@@ -54,34 +55,116 @@ fn prefix_sum(
     (correlation, energy)
 }
 
-#[must_use]
-pub fn coherence(mode: Mode, samples: &[Complex<f32>], at: usize, drift: f64) -> f32 {
-    let (correlation, energy) = prefix_sum(mode, samples, at, ALIGN_SYMBOLS, drift, 0);
-    2.0 * correlation.norm() / energy.max(1e-20)
+/// Cyclic-prefix coherence over [`ALIGN_SYMBOLS`] symbols for every candidate start, from
+/// running sums of the lag products, so a candidate costs a few subtractions instead of a
+/// pass over every guard interval.
+pub struct Aligner {
+    lags: Vec<Complex<f64>>,
+    power: Vec<f64>,
+    offsets: [usize; ALIGN_SYMBOLS],
+    low: usize,
+    width: usize,
 }
 
-#[must_use]
-pub fn align(
-    mode: Mode,
-    samples: &[Complex<f32>],
-    from: usize,
-    span: usize,
-    drift: f64,
-) -> (f32, usize) {
-    let mut best = (0.0f32, from);
-    for at in (from..=from + span).step_by(SEARCH_STRIDE) {
-        let value = coherence(mode, samples, at, drift);
-        if value > best.0 {
-            best = (value, at);
+/// The widest search the channel asks for: mode I's guard interval, or the window around a null.
+const WIDEST_SPAN: usize = {
+    let guard = Mode::new(TransmissionMode::I).guard;
+    if guard > 2 * SEARCH {
+        guard
+    } else {
+        2 * SEARCH
+    }
+};
+/// Running sums one search keeps: one row a symbol, each the span, its margins and a guard long.
+const SUMS: usize =
+    ALIGN_SYMBOLS * (WIDEST_SPAN + 2 * SEARCH_STRIDE + Mode::new(TransmissionMode::I).guard + 1);
+
+impl Default for Aligner {
+    fn default() -> Self {
+        Self {
+            lags: Vec::with_capacity(SUMS),
+            power: Vec::with_capacity(SUMS),
+            offsets: [0; ALIGN_SYMBOLS],
+            low: 0,
+            width: 0,
         }
     }
-    for at in best.1.saturating_sub(SEARCH_STRIDE)..=best.1 + SEARCH_STRIDE {
-        let value = coherence(mode, samples, at, drift);
-        if value > best.0 {
-            best = (value, at);
+}
+
+impl Aligner {
+    #[must_use]
+    pub fn align(
+        &mut self,
+        mode: Mode,
+        samples: &[Complex<f32>],
+        from: usize,
+        span: usize,
+        drift: f64,
+    ) -> (f32, usize) {
+        self.prepare(mode, samples, from, span, drift);
+        let mut best = (0.0f32, from);
+        for at in (from..=from + span).step_by(SEARCH_STRIDE) {
+            let value = self.coherence(mode, samples.len(), at);
+            if value > best.0 {
+                best = (value, at);
+            }
+        }
+        for at in best.1.saturating_sub(SEARCH_STRIDE)..=best.1 + SEARCH_STRIDE {
+            let value = self.coherence(mode, samples.len(), at);
+            if value > best.0 {
+                best = (value, at);
+            }
+        }
+        best
+    }
+
+    fn prepare(
+        &mut self,
+        mode: Mode,
+        samples: &[Complex<f32>],
+        from: usize,
+        span: usize,
+        drift: f64,
+    ) {
+        self.low = from.saturating_sub(SEARCH_STRIDE);
+        self.width = from + span + SEARCH_STRIDE - self.low + mode.guard;
+        self.lags.clear();
+        self.power.clear();
+        for (index, offset) in self.offsets.iter_mut().enumerate() {
+            *offset = symbol_start(mode, 0.0, index, drift).round() as usize;
+            let mut lag = Complex::new(0.0f64, 0.0);
+            let mut power = 0.0f64;
+            self.lags.push(lag);
+            self.power.push(power);
+            for at in self.low + *offset..self.low + *offset + self.width {
+                if let (Some(&prefix), Some(&tail)) =
+                    (samples.get(at), samples.get(at + mode.useful))
+                {
+                    let product = prefix * tail.conj();
+                    lag += Complex::new(f64::from(product.re), f64::from(product.im));
+                    power += f64::from(prefix.norm_sqr() + tail.norm_sqr());
+                }
+                self.lags.push(lag);
+                self.power.push(power);
+            }
         }
     }
-    best
+
+    fn coherence(&self, mode: Mode, len: usize, at: usize) -> f32 {
+        let mut correlation = Complex::new(0.0f64, 0.0);
+        let mut energy = 0.0f64;
+        let stride = self.width + 1;
+        for (index, &offset) in self.offsets.iter().enumerate() {
+            if at + offset + mode.symbol() > len {
+                break;
+            }
+            let first = index * stride + at - self.low;
+            let last = first + mode.guard;
+            correlation += self.lags[last] - self.lags[first];
+            energy += self.power[last] - self.power[first];
+        }
+        (2.0 * correlation.norm() / energy.max(1e-20)) as f32
+    }
 }
 
 #[must_use]
@@ -91,14 +174,21 @@ pub fn prefix_phase(mode: Mode, samples: &[Complex<f32>], at: usize, drift: f64)
 
 #[must_use]
 pub fn detect_span() -> usize {
-    (ALIGN_SYMBOLS + 1) * Mode::new(DabTransmissionMode::I).symbol()
+    (ALIGN_SYMBOLS + 1) * Mode::new(TransmissionMode::I).symbol()
 }
 
 #[must_use]
-pub fn detect(samples: &[Complex<f32>], from: usize, span: usize) -> Option<DabTransmissionMode> {
+pub fn detect(
+    aligner: &mut Aligner,
+    samples: &[Complex<f32>],
+    from: usize,
+    span: usize,
+) -> Option<DabTransmissionMode> {
     let mut ranked = TRANSMISSION_MODES.map(|candidate| {
         (
-            align(Mode::new(candidate), samples, from, span, 0.0).0,
+            aligner
+                .align(Mode::new(candidate.into()), samples, from, span, 0.0)
+                .0,
             candidate,
         )
     });
@@ -127,10 +217,6 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
     pub fn forget(&mut self) {
         self.next = None;
         self.last = None;
@@ -205,10 +291,14 @@ mod tests {
     #[test]
     fn the_cyclic_prefix_finds_the_reference_symbol_and_its_fractional_offset() {
         for transmission in TRANSMISSION_MODES {
-            let mode = Mode::new(transmission);
+            let mode = Mode::new(transmission.into());
             let shift = 0.3 / mode.useful as f64;
-            let iq = turned(&synth::dab::ensemble_for_mode(transmission, 2), shift);
-            let (value, at) = align(mode, &iq, mode.null - SEARCH, 2 * SEARCH, 0.0);
+            let iq = turned(
+                &synth::dab::ensemble_for_mode(transmission, 2).expect("a synthetic signal"),
+                shift,
+            );
+            let (value, at) =
+                Aligner::default().align(mode, &iq, mode.null - SEARCH, 2 * SEARCH, 0.0);
             assert!(value > 0.9, "{transmission:?}: coherence {value}");
             assert_eq!(at, mode.null, "{transmission:?}");
             let estimate = Tracker::default().refined(mode, prefix_phase(mode, &iq, at, 0.0));
@@ -222,21 +312,24 @@ mod tests {
     #[test]
     fn the_cyclic_prefix_length_names_the_transmission_mode() {
         for transmission in TRANSMISSION_MODES {
-            let mode = Mode::new(transmission);
-            let iq =
-                crate::testutil::at_snr(&synth::dab::ensemble_for_mode(transmission, 4), 6.0, 3);
+            let mode = Mode::new(transmission.into());
+            let iq = sdrmm_decoder_test_support::at_snr(
+                &synth::dab::ensemble_for_mode(transmission, 4).expect("a synthetic signal"),
+                6.0,
+                3,
+            );
             assert_eq!(
-                detect(&iq, mode.null - SEARCH, 2 * SEARCH),
+                detect(&mut Aligner::default(), &iq, mode.null - SEARCH, 2 * SEARCH),
                 Some(transmission)
             );
         }
-        let noise = crate::testutil::complex_noise(9, 1.0, 4 * detect_span());
-        assert_eq!(detect(&noise, 0, 2 * SEARCH), None);
+        let noise = sdrmm_decoder_test_support::complex_noise(9, 1.0, 4 * detect_span());
+        assert_eq!(detect(&mut Aligner::default(), &noise, 0, 2 * SEARCH), None);
     }
 
     #[test]
     fn shifts_stay_inside_the_frequency_limit() {
-        let mode = Mode::new(DabTransmissionMode::Ii);
+        let mode = Mode::new(DabTransmissionMode::Ii.into());
         let limit = 40_000.0 / 2_048_000.0;
         assert_eq!(shifts(mode, 0.0, limit), -10..=10);
         assert_eq!(shifts(mode, 10.0 / 512.0, limit), -20..=0);
@@ -244,12 +337,12 @@ mod tests {
 
     #[test]
     fn the_tracker_learns_sample_clock_drift_and_predicts_the_next_frame() {
-        let mode = Mode::new(DabTransmissionMode::Iii);
+        let mode = Mode::new(DabTransmissionMode::Iii.into());
         let frame = mode.frame() as f64;
         let drift = 80e-6;
         let mut tracker = Tracker::default();
         for index in 0..6 {
-            let at = 1_000.0 + index as f64 * frame * (1.0 + drift);
+            let at = 1_000.0 + f64::from(index) * frame * (1.0 + drift);
             tracker.locked(mode, 0.0, at + 9.0, at);
         }
         assert!((tracker.drift - drift).abs() < 1e-7, "{}", tracker.drift);

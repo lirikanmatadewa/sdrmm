@@ -1,16 +1,22 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{KindSpec, NumberSpec, SettingField};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 mod levels;
 
 use std::{ops::Range, sync::LazyLock};
 
 use num_complex::Complex;
-use sdrmm_dsp::airtime::PowerFrames;
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EventKind,
-    MAX_ENR_DB, MEASUREMENT_REPORT_MS, MIN_ENR_DB, NoiseFigureParams, NoiseFigureReport,
-};
+use sdrmm_dsp::measure::airtime::PowerFrames;
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
 use levels::{Levels, Pair};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
+};
 
 const RATE: f64 = 500_000.0;
 const FFT_LEN: usize = 512;
@@ -26,29 +32,24 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "noise_figure".to_owned(),
     name: "Noise figure".to_owned(),
     summary: "Receiver noise figure by the Y-factor method".to_owned(),
-    family: DecoderFamily::Utility,
+    family: DecoderFamily::UTILITY,
+    verification: sdrmm_wire::Verification::OwnModulator,
     bandwidth_hz: 2.0 * MEASURED_HALF_HZ,
     input_rate_hz: RATE,
     has_audio: false,
-    emits: vec![EventKind::NoiseFigure],
+    emits: vec![EventKind::named("noise_figure")],
     ..ChannelDescriptor::default()
 });
 
 fn params(settings: &ChannelSettings) -> Result<NoiseFigureParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::NoiseFigure(params)
-            if params.enr_db.is_finite() && (MIN_ENR_DB..=MAX_ENR_DB).contains(&params.enr_db) =>
-        {
-            Ok(*params)
-        }
-        ChannelParams::NoiseFigure(params) => Err(ChannelError::InvalidSettings(format!(
+    let params: NoiseFigureParams = sdrmm_decoder::settings_of(settings)?;
+    if params.enr_db.is_finite() && (MIN_ENR_DB..=MAX_ENR_DB).contains(&params.enr_db) {
+        Ok(params)
+    } else {
+        Err(ChannelError::InvalidSettings(format!(
             "ENR must be {MIN_ENR_DB}..={MAX_ENR_DB} dB, got {}",
             params.enr_db
-        ))),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "noise figure channel got {} params",
-            other.type_id()
-        ))),
+        )))
     }
 }
 
@@ -56,8 +57,8 @@ pub(crate) fn occupied_band() -> (f64, f64) {
     (-MEASURED_HALF_HZ, MEASURED_HALF_HZ)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    ChannelFilter::Passthrough
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::Passthrough
 }
 
 fn bin_of(offset_hz: f64) -> f64 {
@@ -137,7 +138,7 @@ impl Meter {
         if self.blocks.is_multiple_of(REPORT_BLOCKS)
             && let Some(report) = self.report()
         {
-            out.events.push(DecoderEvent::NoiseFigure(report));
+            out.events.push(DecoderEvent::of(&report));
         }
     }
 
@@ -173,11 +174,10 @@ impl NoiseFigureChannel {
     }
 }
 
-impl ChannelRx for NoiseFigureChannel {
+impl NativeChannel for NoiseFigureChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         Ok(Self {
@@ -187,18 +187,20 @@ impl ChannelRx for NoiseFigureChannel {
             frames: PowerFrames::new(FFT_LEN),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for NoiseFigureChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         self.meter.enr_db = params(&settings)?.enr_db;
         if settings.frequency_hz != self.frequency_hz {
             self.frequency_hz = settings.frequency_hz;
             self.reset();
         }
         Ok(())
-    }
-
-    fn retuned(&mut self) {
-        self.reset();
     }
 
     fn lo_artifact_at(&mut self, offset_hz: Option<f64>) {
@@ -219,5 +221,34 @@ impl ChannelRx for NoiseFigureChannel {
     }
 }
 
+pub(crate) fn noise_figure_decoder() -> Native<NoiseFigureParams> {
+    let decoder = Native::new::<NoiseFigureChannel>(|_| occupied_band())
+        .lossless("a measurement has no frames to lose")
+        .filter(|_| Ok(channel_filter()))
+        .form(noise_figure_form)
+        .kinds(noise_figure_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn noise_figure_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new(
+            "enr_db",
+            "ENR",
+            NumberSpec::new(f64::from(MIN_ENR_DB), f64::from(MAX_ENR_DB), 0.01).unit("dB"),
+        )
+        .title("Excess noise ratio of the noise source at this frequency"),
+    ]
+}
+
+fn noise_figure_kinds() -> Vec<KindSpec> {
+    vec![noise_figure_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

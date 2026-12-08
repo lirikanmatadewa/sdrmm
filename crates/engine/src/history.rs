@@ -1,15 +1,22 @@
 use sdrmm_wire::{
-    DeviceSetStatus, MAX_TIME_MACHINE_BYTES, MAX_TIME_MACHINE_SECONDS, MIN_TIME_MACHINE_SECONDS,
-    RecordingStatus, ServerEvent, StateScope, TimeMachineAction, TimeMachineNode,
-    TimeMachineStatus, history_capacity_samples,
+    DeviceSetStatus, MAX_PRE_ROLL_BYTES, MAX_PRE_ROLL_S, MIN_PRE_ROLL_S, PreRollStatus,
+    RecordingStatus, ServerEvent, StateScope, pre_roll_capacity_samples,
 };
+
+use sdrmm_recorder::take_files;
 
 use crate::{
     DEFAULT_CENTER_HZ, DeviceSetState, Engine, EngineError, TIME_MACHINE_STOP_POLL,
-    TIME_MACHINE_STOP_POLLS, recording,
+    TIME_MACHINE_STOP_POLLS,
+    armed::{Armed, Refused, Writer, until_committed},
+    reattach::SWEEPING,
+    recording,
     runtime::DspCommand,
     sample_rate_of, time_machine,
-    time_machine::{TimeMachineCommand, TimeMachineControl, TimeMachineHandle, TimeMachineShared},
+    time_machine::{
+        TimeMachineCommand, TimeMachineControl, TimeMachineHandle, TimeMachineRefeed,
+        TimeMachineShared, TimeMachineTap,
+    },
 };
 
 pub(crate) struct TimeMachineCapture {
@@ -21,11 +28,16 @@ pub(crate) struct TimeMachineCapture {
 pub(crate) struct TimeMachineState {
     pub(crate) node: String,
     pub(crate) stream: u32,
-    pub(crate) history_seconds: u32,
+    pub(crate) pre_roll_s: u32,
     pub(crate) sample_rate: u64,
     pub(crate) center_hz: i64,
     pub(crate) handle: TimeMachineHandle,
     pub(crate) control: TimeMachineControl,
+    pub(crate) keeper: Writer,
+    /// Gone once the keeper is to end.
+    pub(crate) refeed: Option<TimeMachineRefeed>,
+    /// The feed queued for a radio that is gone.
+    pub(crate) parked: Option<TimeMachineTap>,
     pub(crate) capture: Option<TimeMachineCapture>,
     pub(crate) overruns_at_start: u64,
     pub(crate) held_seen: u64,
@@ -33,12 +45,12 @@ pub(crate) struct TimeMachineState {
 }
 
 impl TimeMachineState {
-    pub(crate) fn status(&self, overruns_now: u64) -> TimeMachineStatus {
+    pub(crate) fn status(&self, overruns_now: u64) -> PreRollStatus {
         let shared = self.handle.shared();
-        TimeMachineStatus {
+        PreRollStatus {
             node: self.node.clone(),
             stream: self.stream,
-            history_seconds: self.history_seconds,
+            pre_roll_s: self.pre_roll_s,
             sample_rate: self.sample_rate,
             center_hz: self.center_hz,
             held_samples: shared.held(),
@@ -57,6 +69,23 @@ impl TimeMachineState {
             error: shared.error(),
         }
     }
+
+    /// Lets go of the keeper's feeds and waits for it to close what it was writing.
+    pub(crate) fn finish(&mut self) {
+        self.parked = None;
+        self.refeed = None;
+        self.keeper.finish();
+    }
+}
+
+/// A history keeper armed for a radio, with what the radio looked like then.
+pub(crate) struct HistoryArm {
+    pub(crate) handle: TimeMachineHandle,
+    armed: Armed<(TimeMachineTap, TimeMachineRefeed)>,
+    stream: u32,
+    pre_roll_s: u32,
+    rate: f64,
+    center: f64,
 }
 
 fn await_finalized(shared: &TimeMachineShared, node: &str) {
@@ -72,43 +101,92 @@ fn await_finalized(shared: &TimeMachineShared, node: &str) {
     );
 }
 
+fn held() -> EngineError {
+    EngineError::Recording("a recorder is already holding this radio's pre-roll".to_owned())
+}
+
+fn radio_stopped() -> Refused {
+    EngineError::Recording("the radio stopped before its pre-roll could be held".to_owned()).into()
+}
+
+fn named(node: &str) -> Result<(), EngineError> {
+    if node.is_empty() || node.len() > sdrmm_wire::patch::MAX_NODE_ID_LEN {
+        return Err(EngineError::Recording(
+            "node id is empty or too long".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
-    pub fn control_time_machine(
+    pub fn arm_pre_roll(
         &self,
         ds: u32,
-        node: String,
+        node: &str,
         stream: u32,
-        action: TimeMachineAction,
-        settings: TimeMachineNode,
-    ) -> Result<TimeMachineStatus, EngineError> {
-        if node.is_empty() || node.len() > sdrmm_wire::patch::MAX_NODE_ID_LEN {
-            return Err(EngineError::Recording(
-                "node id is empty or too long".to_owned(),
-            ));
-        }
-        let status = match action {
-            TimeMachineAction::Arm => self.arm_time_machine(ds, node, stream, settings)?,
-            TimeMachineAction::Capture => self.capture_time_machine(ds, &node)?,
-            TimeMachineAction::Stop => self.stop_time_machine_capture(ds, &node)?,
-            TimeMachineAction::Disarm => self.disarm_time_machine(ds, &node)?,
-        };
+        pre_roll_s: u32,
+    ) -> Result<PreRollStatus, EngineError> {
+        named(node)?;
+        let status = self.arm_history(ds, node, stream, pre_roll_s)?;
         self.emit(ServerEvent::StateChanged {
             scope: StateScope::DeviceSet(ds),
         });
         Ok(status)
     }
 
-    fn arm_time_machine(
+    pub fn drop_pre_roll(&self, ds: u32, node: &str) -> Result<PreRollStatus, EngineError> {
+        named(node)?;
+        let status = self.disarm_history(ds, node)?;
+        self.emit(ServerEvent::StateChanged {
+            scope: StateScope::DeviceSet(ds),
+        });
+        Ok(status)
+    }
+
+    pub fn start_pre_roll_capture(
         &self,
         ds: u32,
-        node: String,
+        node: &str,
+    ) -> Result<PreRollStatus, EngineError> {
+        named(node)?;
+        let status = self.capture_time_machine(ds, node)?;
+        self.emit(ServerEvent::StateChanged {
+            scope: StateScope::DeviceSet(ds),
+        });
+        Ok(status)
+    }
+
+    pub fn stop_pre_roll_capture(&self, ds: u32, node: &str) -> Result<PreRollStatus, EngineError> {
+        named(node)?;
+        let status = self.stop_time_machine_capture(ds, node)?;
+        self.emit(ServerEvent::StateChanged {
+            scope: StateScope::DeviceSet(ds),
+        });
+        Ok(status)
+    }
+
+    fn arm_history(
+        &self,
+        ds: u32,
+        node: &str,
         stream: u32,
-        settings: TimeMachineNode,
-    ) -> Result<TimeMachineStatus, EngineError> {
-        if !settings.valid() {
+        pre_roll_s: u32,
+    ) -> Result<PreRollStatus, EngineError> {
+        until_committed(
+            || self.arm_time_machine(ds, stream, pre_roll_s),
+            |armed| self.commit_time_machine(ds, node, armed),
+        )
+    }
+
+    pub(crate) fn arm_time_machine(
+        &self,
+        ds: u32,
+        stream: u32,
+        pre_roll_s: u32,
+    ) -> Result<HistoryArm, EngineError> {
+        if !(MIN_PRE_ROLL_S..=MAX_PRE_ROLL_S).contains(&pre_roll_s) {
             return Err(EngineError::Recording(format!(
-                "a history of {} s is outside {MIN_TIME_MACHINE_SECONDS}..={MAX_TIME_MACHINE_SECONDS} s",
-                settings.history_seconds
+                "a pre-roll of {pre_roll_s} s is outside {MIN_PRE_ROLL_S}..={MAX_PRE_ROLL_S} s"
             )));
         }
         let (rate, center) = {
@@ -118,10 +196,11 @@ impl Engine {
                 .get(&ds)
                 .ok_or(EngineError::DeviceSetNotFound(ds))?;
             state.check_physical(stream)?;
-            if state.time_machine.is_some() {
-                return Err(EngineError::Recording(
-                    "a time machine is already holding this radio's history".to_owned(),
-                ));
+            if state.pre_roll.is_some() {
+                return Err(held());
+            }
+            if state.runtime.sweeping() {
+                return Err(EngineError::Recording(SWEEPING.to_owned()));
             }
             if state.status != DeviceSetStatus::Running {
                 return Err(EngineError::Recording(
@@ -135,78 +214,94 @@ impl Engine {
                 .unwrap_or(DEFAULT_CENTER_HZ);
             (sample_rate_of(&state.settings), center)
         };
-        let capacity = history_capacity_samples(settings.history_seconds, rate);
+        let capacity = pre_roll_capacity_samples(pre_roll_s, rate);
         let bytes = capacity * sdrmm_recorder::BYTES_PER_SAMPLE;
-        if bytes > MAX_TIME_MACHINE_BYTES {
-            let fits =
-                MAX_TIME_MACHINE_BYTES as f64 / (rate * sdrmm_recorder::BYTES_PER_SAMPLE as f64);
+        if bytes > MAX_PRE_ROLL_BYTES {
+            let fits = MAX_PRE_ROLL_BYTES as f64 / (rate * sdrmm_recorder::BYTES_PER_SAMPLE as f64);
             return Err(EngineError::Recording(format!(
-                "{} s at {:.3} MS/s needs {} MiB of memory, above the {} MiB the history buffer \
+                "{pre_roll_s} s at {:.3} MS/s needs {} MiB of memory, above the {} MiB a pre-roll \
                  may take: this radio's rate leaves room for {:.0} s",
-                settings.history_seconds,
                 rate / 1e6,
                 bytes / (1 << 20),
-                MAX_TIME_MACHINE_BYTES / (1 << 20),
+                MAX_PRE_ROLL_BYTES / (1 << 20),
                 fits.floor().max(0.0),
             )));
         }
-        let mut handle = time_machine::start(capacity, rate, center)?;
-        let Some(tap) = handle.take_tap() else {
-            return Err(EngineError::Recording(
-                "the history buffer started without a feed".to_owned(),
-            ));
-        };
-        let control = handle.control();
-        let committed = {
-            let mut inner = self.lock();
-            match inner.device_sets.get_mut(&ds) {
-                Some(state)
-                    if state.status == DeviceSetStatus::Running
-                        && state.time_machine.is_none()
-                        && state.rate_patches == 0
-                        && state.check_physical(stream).is_ok()
-                        && sample_rate_of(&state.settings) == rate =>
-                {
-                    let history = TimeMachineState {
-                        node,
-                        stream,
-                        history_seconds: settings.history_seconds,
-                        sample_rate: rate.round() as u64,
-                        center_hz: center.round() as i64,
-                        handle,
-                        control,
-                        capture: None,
-                        overruns_at_start: state.overruns_total(),
-                        held_seen: 0,
-                        error_seen: false,
-                    };
-                    let status = history.status(state.overruns_total());
-                    state.time_machine = Some(history);
-                    state.send_dsp(stream, DspCommand::StartTimeMachine { tap: Box::new(tap) });
-                    inner.revision += 1;
-                    Ok(status)
-                }
-                Some(state) if state.rate_patches > 0 => Err((
-                    handle,
-                    "a sample-rate change is in flight; retry once it completes",
-                )),
-                _ => Err((handle, "the radio stopped before its history could be held")),
-            }
-        };
-        committed.map_err(|(handle, reason)| {
-            handle.join();
-            EngineError::Recording(reason.to_owned())
+        let (handle, armed) = time_machine::start(capacity, rate, center)?;
+        Ok(HistoryArm {
+            handle,
+            armed,
+            stream,
+            pre_roll_s,
+            rate,
+            center,
         })
     }
 
-    fn capture_time_machine(&self, ds: u32, node: &str) -> Result<TimeMachineStatus, EngineError> {
+    pub(crate) fn commit_time_machine(
+        &self,
+        ds: u32,
+        node: &str,
+        armed: HistoryArm,
+    ) -> Result<PreRollStatus, Refused> {
+        let mut inner = self.lock();
+        let state = inner.device_sets.get_mut(&ds).ok_or_else(radio_stopped)?;
+        if state.rate_patches > 0 {
+            return Err(EngineError::Recording(
+                "a sample-rate change is in flight; retry once it completes".to_owned(),
+            )
+            .into());
+        }
+        if state.pre_roll.is_some() {
+            return Err(held().into());
+        }
+        if state.status != DeviceSetStatus::Running
+            || state.check_physical(armed.stream).is_err()
+            || sample_rate_of(&state.settings) != armed.rate
+        {
+            return Err(radio_stopped());
+        }
+        let HistoryArm {
+            handle,
+            armed,
+            stream,
+            pre_roll_s,
+            rate,
+            center,
+        } = armed;
+        let ((tap, refeed), keeper) = armed.commit();
+        let control = handle.control();
+        let history = TimeMachineState {
+            node: node.to_owned(),
+            stream,
+            pre_roll_s,
+            sample_rate: rate.round() as u64,
+            center_hz: center.round() as i64,
+            handle,
+            control,
+            keeper,
+            refeed: Some(refeed),
+            parked: None,
+            capture: None,
+            overruns_at_start: state.overruns_total(),
+            held_seen: 0,
+            error_seen: false,
+        };
+        let status = history.status(state.overruns_total());
+        state.pre_roll = Some(history);
+        state.send_dsp(stream, DspCommand::StartTimeMachine { tap: Box::new(tap) });
+        inner.revision += 1;
+        Ok(status)
+    }
+
+    fn capture_time_machine(&self, ds: u32, node: &str) -> Result<PreRollStatus, EngineError> {
         let (control, shared, rate, center, hardware, stream) = {
             let inner = self.lock();
             let state = inner
                 .device_sets
                 .get(&ds)
                 .ok_or(EngineError::DeviceSetNotFound(ds))?;
-            let history = self.history_of(state, node)?;
+            let history = Self::history_of(state, node)?;
             if history.capture.is_some() {
                 return Err(EngineError::Recording(
                     "the time machine is already laying down a capture".to_owned(),
@@ -221,16 +316,10 @@ impl Engine {
                 history.stream,
             )
         };
-        let Some(dir) = self.recordings_dir.clone() else {
-            return Err(EngineError::Recording(
-                "no recordings directory configured".to_owned(),
-            ));
-        };
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| EngineError::RecordingIo(format!("create {}: {e}", dir.display())))?;
+        let dir = recording::ready_dir(self.recordings_dir.as_deref())?;
         let started_at = jiff::Timestamp::now();
         let (writer, file) = recording::create_writer(
-            &dir,
+            dir,
             &format!("tm_{ds}"),
             stream,
             started_at,
@@ -238,8 +327,15 @@ impl Engine {
             center,
             &hardware,
         )?;
+        let files = take_files(writer.stem()).into();
         shared.expect_capture();
-        control.send(TimeMachineCommand::Capture(Box::new(writer)))?;
+        Armed::holding(writer, files)
+            .feed(|writer| {
+                control
+                    .send(TimeMachineCommand::Capture(Box::new(writer)))
+                    .ok()
+            })
+            .map_err(|_unsent| EngineError::Recording("the history keeper stopped".to_owned()))?;
         let status = {
             let mut inner = self.lock();
             let state = inner
@@ -247,7 +343,7 @@ impl Engine {
                 .get_mut(&ds)
                 .ok_or(EngineError::DeviceSetNotFound(ds))?;
             let overruns = state.overruns_total();
-            let Some(history) = state.time_machine.as_mut() else {
+            let Some(history) = state.pre_roll.as_mut() else {
                 return Err(EngineError::Recording(
                     "the time machine was disarmed while its capture started".to_owned(),
                 ));
@@ -264,18 +360,14 @@ impl Engine {
         Ok(status)
     }
 
-    fn stop_time_machine_capture(
-        &self,
-        ds: u32,
-        node: &str,
-    ) -> Result<TimeMachineStatus, EngineError> {
+    fn stop_time_machine_capture(&self, ds: u32, node: &str) -> Result<PreRollStatus, EngineError> {
         let shared = {
             let inner = self.lock();
             let state = inner
                 .device_sets
                 .get(&ds)
                 .ok_or(EngineError::DeviceSetNotFound(ds))?;
-            let history = self.history_of(state, node)?;
+            let history = Self::history_of(state, node)?;
             if history.capture.is_none() {
                 return Err(EngineError::Recording(
                     "the time machine is not laying down a capture".to_owned(),
@@ -292,7 +384,7 @@ impl Engine {
                 .get_mut(&ds)
                 .ok_or(EngineError::DeviceSetNotFound(ds))?;
             let overruns = state.overruns_total();
-            let Some(history) = state.time_machine.as_mut() else {
+            let Some(history) = state.pre_roll.as_mut() else {
                 return Err(EngineError::Recording(
                     "the time machine was disarmed while its capture stopped".to_owned(),
                 ));
@@ -308,17 +400,14 @@ impl Engine {
         Ok(status)
     }
 
-    fn disarm_time_machine(&self, ds: u32, node: &str) -> Result<TimeMachineStatus, EngineError> {
-        let (history, overruns) = {
+    fn disarm_history(&self, ds: u32, node: &str) -> Result<PreRollStatus, EngineError> {
+        let (mut history, overruns) = {
             let mut inner = self.lock();
             let state = inner
                 .device_sets
                 .get_mut(&ds)
                 .ok_or(EngineError::DeviceSetNotFound(ds))?;
-            let owner = state
-                .time_machine
-                .as_ref()
-                .map(|history| history.node.clone());
+            let owner = state.pre_roll.as_ref().map(|history| history.node.clone());
             match owner {
                 Some(owner) if owner == node => {}
                 Some(owner) => {
@@ -332,7 +421,7 @@ impl Engine {
                     ));
                 }
             }
-            let Some(history) = state.time_machine.take() else {
+            let Some(history) = state.pre_roll.take() else {
                 return Err(EngineError::Recording(
                     "the time machine vanished while disarming".to_owned(),
                 ));
@@ -343,8 +432,8 @@ impl Engine {
             (history, overruns)
         };
         let captured = history.capture.is_some();
+        history.finish();
         let status = history.status(overruns);
-        history.handle.join();
         if captured {
             self.emit(ServerEvent::StateChanged {
                 scope: StateScope::Recordings,
@@ -354,11 +443,10 @@ impl Engine {
     }
 
     fn history_of<'a>(
-        &self,
         state: &'a DeviceSetState,
         node: &str,
     ) -> Result<&'a TimeMachineState, EngineError> {
-        let history = state.time_machine.as_ref().ok_or_else(|| {
+        let history = state.pre_roll.as_ref().ok_or_else(|| {
             EngineError::Recording("no time machine is holding this radio's history".to_owned())
         })?;
         if history.node == node {

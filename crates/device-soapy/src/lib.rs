@@ -5,11 +5,13 @@ use std::{
 };
 
 use sdrmm_device::{
-    DeviceDriver, DeviceError, DuplexState, RxSink, Sample, SdrDevice, TxStream, Worker, lock,
+    Claim, DeviceDriver, DeviceError, DuplexState, Faults, RxSink, Sample, SdrDevice, TxStream,
+    Worker, lock,
 };
 use sdrmm_wire::{
-    AgcSetting, BandwidthSetting, Capabilities, ChannelCapabilities, DeviceInfo, DeviceSettings,
-    Direction as WireDirection, DirectionalCapabilities, GainValue, StreamSettings,
+    AgcSetting, BandwidthSetting, Capabilities, ChannelCapabilities, DeviceBackend, DeviceInfo,
+    DeviceSettings, Direction as WireDirection, DirectionalCapabilities, DoctorCheck, GainValue,
+    StreamSettings,
 };
 use soapy::{Direction, ErrorCode};
 
@@ -24,7 +26,7 @@ use capture::{Quiesce, RxPlan};
 pub use probe::enable_isolated_probes;
 pub use runtime::{RuntimeInfo, runtime_info};
 
-const DRIVER_ID: &str = "soapy";
+const DRIVER_ID: DeviceBackend = DeviceBackend::SOAPY;
 
 #[cfg(test)]
 #[global_allocator]
@@ -53,6 +55,7 @@ fn reads_as(message: &str, hints: &[&str]) -> bool {
     hints.iter().any(|hint| message.contains(hint))
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "used as a map_err fn")]
 fn map_err(error: soapy::Error) -> DeviceError {
     let message = error.to_string();
     match error.code {
@@ -77,7 +80,7 @@ fn device_info(args: &soapy::Args) -> DeviceInfo {
     let serial = args.get("serial").map(str::to_string);
     let label = args.get("label").map_or_else(
         || {
-            let driver = args.get("driver").unwrap_or(DRIVER_ID);
+            let driver = args.get("driver").unwrap_or(DRIVER_ID.as_str());
             serial
                 .as_ref()
                 .map_or_else(|| driver.to_string(), |serial| format!("{driver} {serial}"))
@@ -85,7 +88,7 @@ fn device_info(args: &soapy::Args) -> DeviceInfo {
         str::to_string,
     );
     DeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key: args_key(args),
         label,
         serial,
@@ -97,10 +100,11 @@ fn device_info(args: &soapy::Args) -> DeviceInfo {
 struct ProbeIdentity {
     filter: String,
     key: String,
+    hidden: Vec<String>,
 }
 
 impl ProbeIdentity {
-    fn from_args(args: &soapy::Args) -> Self {
+    fn from_args(args: &soapy::Args, hidden: &[String]) -> Self {
         let filter = match (args.get("driver"), args.get("serial"), args.get("mode")) {
             (Some(driver), Some(serial), Some(mode)) => {
                 format!("driver={driver},serial={serial},mode={mode}")
@@ -112,11 +116,13 @@ impl ProbeIdentity {
         Self {
             filter,
             key: args_key(args),
+            hidden: hidden.to_vec(),
         }
     }
 
     fn is_present(&self) -> Result<bool, DeviceError> {
-        Ok(probe::devices(&self.filter, probe::Scope::Deep, None)?
+        let modules = probe::allowed_modules(&self.hidden);
+        Ok(probe::devices(&self.filter, probe::Scope::Deep, modules)?
             .iter()
             .any(|found| found.info.key == self.key))
     }
@@ -165,8 +171,17 @@ impl SoapyDriver {
 }
 
 impl DeviceDriver for SoapyDriver {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         DRIVER_ID
+    }
+
+    fn spec(&self) -> sdrmm_wire::BackendSpec {
+        sdrmm_wire::BackendSpec::new(DRIVER_ID, "SoapySDR", sdrmm_wire::BackendReach::Local).usb([
+            sdrmm_wire::UsbIdentity::new(0x1d50, Some(0x6108), "LimeSDR Mini"),
+            sdrmm_wire::UsbIdentity::new(0x0403, Some(0x601f), "LimeSDR-USB"),
+            sdrmm_wire::UsbIdentity::new(0x2cf0, Some(0x5246), "bladeRF x40/x115"),
+            sdrmm_wire::UsbIdentity::new(0x2cf0, Some(0x5250), "bladeRF 2.0 micro"),
+        ])
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -177,6 +192,10 @@ impl DeviceDriver for SoapyDriver {
         self.listed(probe::Scope::Deep)
     }
 
+    fn health(&self) -> Option<DoctorCheck> {
+        Some(runtime::health(&runtime_info()))
+    }
+
     fn open(&self, info: &DeviceInfo) -> Result<Box<dyn SdrDevice>, DeviceError> {
         let found = self
             .visible(probe::Scope::Deep)?
@@ -184,7 +203,7 @@ impl DeviceDriver for SoapyDriver {
             .find(|found| found.info.key == info.key)
             .ok_or_else(|| DeviceError::NotFound(info.id()))?;
         let args = soapy::Args::from(found.args.as_str());
-        let identity = ProbeIdentity::from_args(&args);
+        let identity = ProbeIdentity::from_args(&args, &self.excluded);
         let device = soapy::Device::new(args).map_err(map_err)?;
         Ok(Box::new(SoapyDevice::from_device(device, identity)?))
     }
@@ -268,7 +287,7 @@ fn query_channel(
         iq_balance: optional("IQ balance", device.has_iq_balance(direction, channel)),
         full_duplex: optional("full duplex", device.full_duplex(direction, channel)),
         stream_formats: formats.iter().map(ToString::to_string).collect(),
-        native_stream_format: native.map(|(format, _)| format.to_string()),
+        native_stream_format: native.map(|(format, _)| format),
         stream_args: caps::argument_infos(&optional(
             "stream arguments",
             device.stream_args_info(direction, channel),
@@ -389,54 +408,66 @@ impl RxChannels for soapy::Device {
     }
 }
 
-fn read_channel_settings(radio: &impl RxChannels, channel: &ChannelCapabilities) -> DeviceSettings {
+fn offered<T>(
+    declared: bool,
+    read: impl FnOnce() -> Result<T, soapy::Error>,
+) -> Result<Option<T>, DeviceError> {
+    if !declared {
+        return Ok(None);
+    }
+    read().map(Some).map_err(map_err)
+}
+
+fn read_channel_settings(
+    radio: &impl RxChannels,
+    channel: &ChannelCapabilities,
+) -> Result<DeviceSettings, DeviceError> {
     let index = channel.channel as usize;
+    let rates = !channel.sample_rates.is_empty() || !channel.sample_rate_ranges.is_empty();
     let mut settings = DeviceSettings {
-        center_hz: radio.frequency(index).ok(),
-        sample_rate: radio.sample_rate(index).ok(),
-        antenna: radio.antenna(index).ok(),
-        bandwidth: radio
-            .bandwidth(index)
-            .ok()
-            .filter(|bandwidth| *bandwidth > 0.0)
-            .map(|hz| BandwidthSetting::Manual { hz }),
+        center_hz: Some(radio.frequency(index).map_err(map_err)?),
+        sample_rate: offered(rates, || radio.sample_rate(index))?,
+        antenna: offered(!channel.antennas.is_empty(), || radio.antenna(index))?,
+        bandwidth: offered(!channel.bandwidth_ranges.is_empty(), || {
+            radio.bandwidth(index)
+        })?
+        .filter(|bandwidth| *bandwidth > 0.0)
+        .map(|hz| BandwidthSetting::Manual { hz }),
         ..DeviceSettings::default()
     };
     for stage in &channel.gains {
-        if let Ok(value_db) = radio.gain(index, stage.name.as_str()) {
-            settings.gains.push(GainValue {
-                stage: stage.name.clone(),
-                value_db,
-            });
-        }
+        settings.gains.push(GainValue {
+            stage: stage.name.clone(),
+            value_db: radio.gain(index, stage.name.as_str()).map_err(map_err)?,
+        });
     }
-    settings
+    Ok(settings)
 }
 
-fn rx_streams(radio: &impl RxChannels, capabilities: &Capabilities) -> Vec<StreamSettings> {
+fn rx_streams(
+    radio: &impl RxChannels,
+    capabilities: &Capabilities,
+) -> Result<Vec<StreamSettings>, DeviceError> {
     let scope = capabilities.per_stream;
     let Some(directional) = &capabilities.directional else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    directional
-        .rx
-        .iter()
-        .skip(1)
-        .map(|channel| {
-            let read = read_channel_settings(radio, channel);
-            StreamSettings {
-                stream: channel.channel,
-                center_hz: read.center_hz.filter(|_| scope.tuning),
-                tuning: None,
-                gains: if scope.gain { read.gains } else { Vec::new() },
-                antenna: read.antenna.filter(|_| scope.antenna),
-                agc: None,
-            }
-        })
-        .filter(|stream| {
-            stream.center_hz.is_some() || !stream.gains.is_empty() || stream.antenna.is_some()
-        })
-        .collect()
+    let mut streams = Vec::new();
+    for channel in directional.rx.iter().skip(1) {
+        let read = read_channel_settings(radio, channel)?;
+        let stream = StreamSettings {
+            stream: channel.channel,
+            center_hz: read.center_hz.filter(|_| scope.tuning),
+            tuning: None,
+            gains: if scope.gain { read.gains } else { Vec::new() },
+            antenna: read.antenna.filter(|_| scope.antenna),
+            agc: None,
+        };
+        if stream.center_hz.is_some() || !stream.gains.is_empty() || stream.antenna.is_some() {
+            streams.push(stream);
+        }
+    }
+    Ok(streams)
 }
 
 fn apply_rx_settings(
@@ -476,14 +507,17 @@ fn apply_rx_settings(
     Ok(())
 }
 
-fn read_settings(device: &soapy::Device, capabilities: &Capabilities) -> DeviceSettings {
+fn read_settings(
+    device: &soapy::Device,
+    capabilities: &Capabilities,
+) -> Result<DeviceSettings, DeviceError> {
     let Some(directional) = &capabilities.directional else {
-        return DeviceSettings::default();
+        return Ok(DeviceSettings::default());
     };
     let Some(primary) = directional.rx.first() else {
-        return DeviceSettings::default();
+        return Ok(DeviceSettings::default());
     };
-    let mut settings = read_channel_settings(device, primary);
+    let mut settings = read_channel_settings(device, primary)?;
     settings.agc = capabilities
         .agc
         .offered()
@@ -491,7 +525,17 @@ fn read_settings(device: &soapy::Device, capabilities: &Capabilities) -> DeviceS
     settings.bias_tee = caps::bias_tee_key(capabilities)
         .and_then(|key| device.read_setting(key).ok())
         .map(|value| caps::is_true(&value));
-    settings.streams = rx_streams(device, capabilities);
+    settings.streams = rx_streams(device, capabilities)?;
+    for stage in &capabilities.gains {
+        if let Some(element) = caps::tx_element(&stage.name) {
+            settings.gains.push(GainValue {
+                stage: stage.name.clone(),
+                value_db: device
+                    .gain_element(Direction::Tx, 0, element)
+                    .map_err(map_err)?,
+            });
+        }
+    }
     for extra in &capabilities.extra {
         let name = extra.name();
         if let Ok(value) = device.read_setting(name) {
@@ -511,7 +555,7 @@ fn read_settings(device: &soapy::Device, capabilities: &Capabilities) -> DeviceS
             });
         }
     }
-    settings
+    Ok(settings)
 }
 
 const RATE_COERCION_TOLERANCE: f64 = 1e-6;
@@ -556,6 +600,42 @@ fn seed_sample_rates(
     Ok(())
 }
 
+/// Sets every transmit channel's gain elements alike.
+fn write_tx_gains(
+    channels: &[usize],
+    gains: &[(String, f64)],
+    mut write: impl FnMut(usize, &str, f64) -> Result<(), soapy::Error>,
+) -> Result<(), DeviceError> {
+    for &channel in channels {
+        for (element, db) in gains {
+            write(channel, element, *db).map_err(|error| {
+                DeviceError::Io(format!(
+                    "tx channel {channel}: set {element} to {db} dB: {error}"
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts every transmit channel's oscillator where the receiver's sits, so a transmitter is
+/// placed against the centre the rest of the program already works from.
+fn tune_transmitters(
+    receiver_hz: Result<f64, soapy::Error>,
+    channels: &[usize],
+    mut write: impl FnMut(usize, f64) -> Result<(), soapy::Error>,
+) -> Result<(), DeviceError> {
+    let hz = receiver_hz.map_err(map_err)?;
+    for &channel in channels {
+        write(channel, hz).map_err(|error| {
+            DeviceError::Io(format!("tx channel {channel}: tune to {hz} Hz: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Every channel gets a rate written, even one that already reports a rate: some drivers
+/// (`SoapyLMS7`) report the hardware clock but refuse to stream until `setSampleRate` ran.
 fn seed_channel_rates(
     channels: &[ChannelCapabilities],
     read: impl Fn(usize) -> Result<f64, soapy::Error>,
@@ -563,8 +643,15 @@ fn seed_channel_rates(
 ) -> Result<(), DeviceError> {
     for channel in channels {
         let index = channel.channel as usize;
-        if read(index).is_ok_and(caps::rate_is_set) {
-            continue;
+        if let Some(current) = read(index).ok().filter(|rate| caps::rate_is_set(*rate)) {
+            match write(index, current) {
+                Ok(()) => continue,
+                Err(error) => tracing::warn!(
+                    channel = index,
+                    rate_hz = current,
+                    "soapy: radio refused its own sample rate, using default: {error}"
+                ),
+            }
         }
         let Some(rate) = caps::default_sample_rate(channel) else {
             continue;
@@ -599,7 +686,7 @@ impl SoapyDevice {
     fn from_device(device: soapy::Device, identity: ProbeIdentity) -> Result<Self, DeviceError> {
         let capabilities = query_capabilities(&device)?;
         seed_sample_rates(&device, &capabilities)?;
-        let settings = read_settings(&device, &capabilities);
+        let settings = read_settings(&device, &capabilities)?;
         let duplex = Arc::new(Mutex::new(DuplexState::new(capabilities.duplex)));
         Ok(Self {
             device,
@@ -690,7 +777,18 @@ impl SoapyDevice {
         }
         self.restore_extras(&undo.extras);
         self.capabilities = query_capabilities(&self.device).unwrap_or(undo.capabilities);
-        self.settings = read_settings(&self.device, &self.capabilities);
+        match read_settings(&self.device, &self.capabilities) {
+            Ok(settings) => self.settings = settings,
+            Err(error) => tracing::warn!("soapy settings could not be read back: {error}"),
+        }
+    }
+
+    fn follow_receiver(&self, channels: &[usize]) -> Result<(), DeviceError> {
+        tune_transmitters(
+            self.device.frequency(Direction::Rx, 0),
+            channels,
+            |channel, hz| self.device.set_frequency(Direction::Tx, channel, hz, ()),
+        )
     }
 
     fn automatic_gain_is_on(&self) -> bool {
@@ -713,6 +811,8 @@ impl SdrDevice for SoapyDevice {
     }
 
     fn apply(&mut self, delta: &DeviceSettings) -> Result<(), DeviceError> {
+        let (delta, tx_gains) = caps::split_tx_gains(delta, &self.capabilities)?;
+        let delta = &delta;
         let writes = caps::setting_writes(delta, &self.capabilities)?;
         let _paused = caps::reshapes_the_stream(delta)
             .then(|| self.quiesce.pause(self.worker.is_running()))
@@ -761,10 +861,19 @@ impl SdrDevice for SoapyDevice {
             self.undo(undo);
             return Err(error);
         }
+        let tx_channels: Vec<usize> = (0..self.capabilities.tx_streams as usize).collect();
+        write_tx_gains(&tx_channels, &tx_gains, |channel, element, db| {
+            self.device
+                .set_gain_element(Direction::Tx, channel, element, db)
+        })?;
         self.settings.merge_from(delta);
-        let actual = read_settings(&self.device, &self.capabilities);
+        let actual = read_settings(&self.device, &self.capabilities)?;
         warn_coerced_rate(delta.sample_rate, actual.sample_rate);
         self.settings.merge_from(&actual);
+        if lock(&self.duplex).is_active(WireDirection::Tx) {
+            let channels: Vec<usize> = (0..self.capabilities.tx_streams as usize).collect();
+            self.follow_receiver(&channels)?;
+        }
         Ok(())
     }
 
@@ -789,9 +898,10 @@ impl SdrDevice for SoapyDevice {
         let identity = self.identity.clone();
         let duplex = self.duplex.clone();
         let quiesce = self.quiesce.clone();
-        if let Err(error) = self.worker.start("sdrmm-soapy-rx", move |running| {
+        let faults = Faults::of(&sinks);
+        if let Err(error) = self.worker.start("sdrmm-soapy-rx", faults, move |running| {
+            let _receiving = Claim::new(|| lock(&duplex).release(WireDirection::Rx));
             capture::run(&plan, armed, &identity, &quiesce, running, sinks);
-            lock(&duplex).release(WireDirection::Rx);
         }) {
             lock(&self.duplex).release(WireDirection::Rx);
             return Err(error);
@@ -825,6 +935,7 @@ impl SdrDevice for SoapyDevice {
             }
             native.push(*channel as usize);
         }
+        self.follow_receiver(&native)?;
         lock(&self.duplex).claim(WireDirection::Tx)?;
         let mut stream = match self.device.tx_stream::<Sample>(&native) {
             Ok(stream) => stream,
@@ -896,6 +1007,7 @@ struct SoapyTx {
     io: Option<Box<dyn TxIo>>,
     channels: usize,
     duplex: Arc<Mutex<DuplexState>>,
+    underflows: u64,
 }
 
 impl SoapyTx {
@@ -904,10 +1016,13 @@ impl SoapyTx {
             io: Some(io),
             channels,
             duplex,
+            underflows: 0,
         }
     }
 
-    fn status(io: &mut dyn TxIo) -> Result<(), DeviceError> {
+    /// The radio's report on the samples handed to it. An underflow means the host fed it late,
+    /// which the transmission survives, so it is counted and logged rather than ending it.
+    fn status(io: &mut dyn TxIo, underflows: &mut u64) -> Result<(), DeviceError> {
         match io.read_status(0) {
             Ok(status) => {
                 tracing::debug!(
@@ -921,8 +1036,11 @@ impl SoapyTx {
             }
             Err(error) if error.code == ErrorCode::Timeout => Ok(()),
             Err(error) if error.code == ErrorCode::Underflow => {
-                tracing::warn!("soapy tx underflow: {error}");
-                Err(DeviceError::Io(format!("tx underflow: {error}")))
+                *underflows += 1;
+                if underflows.is_power_of_two() {
+                    tracing::warn!(underflows = *underflows, "soapy tx underflow: {error}");
+                }
+                Ok(())
             }
             Err(error) => Err(DeviceError::Io(format!("tx status failed: {error}"))),
         }
@@ -959,7 +1077,7 @@ impl TxStream for SoapyTx {
             Err(error) if error.code == ErrorCode::Timeout => 0,
             Err(error) => return Err(DeviceError::Io(format!("tx write failed: {error}"))),
         };
-        Self::status(io)?;
+        Self::status(io, &mut self.underflows)?;
         Ok(written)
     }
 
@@ -967,12 +1085,16 @@ impl TxStream for SoapyTx {
         let Some(mut io) = self.io.take() else {
             return Ok(());
         };
-        let status = Self::status(io.as_mut());
+        let status = Self::status(io.as_mut(), &mut self.underflows);
         let deactivate = io
             .deactivate()
             .map_err(|error| DeviceError::Io(format!("tx deactivate failed: {error}")));
         lock(&self.duplex).release(WireDirection::Tx);
         status.and(deactivate)
+    }
+
+    fn underflows(&self) -> u64 {
+        self.underflows
     }
 }
 
@@ -1067,10 +1189,28 @@ mod tests {
         gains: Mutex<BTreeMap<(usize, String), f64>>,
         antennas: Mutex<BTreeMap<usize, String>>,
         frequencies: Mutex<BTreeMap<usize, f64>>,
+        faulty: Option<&'static str>,
+    }
+
+    impl FakeRadio {
+        fn faulting(control: &'static str) -> Self {
+            Self {
+                faulty: Some(control),
+                ..Self::default()
+            }
+        }
+
+        fn fault(&self, control: &str) -> Result<(), soapy::Error> {
+            if self.faulty == Some(control) {
+                return Err(error(ErrorCode::Other));
+            }
+            Ok(())
+        }
     }
 
     impl RxChannels for FakeRadio {
         fn frequency(&self, channel: usize) -> Result<f64, soapy::Error> {
+            self.fault("frequency")?;
             Ok(lock(&self.frequencies)
                 .get(&channel)
                 .copied()
@@ -1078,10 +1218,12 @@ mod tests {
         }
 
         fn sample_rate(&self, _channel: usize) -> Result<f64, soapy::Error> {
+            self.fault("sample_rate")?;
             Ok(2.4e6)
         }
 
         fn antenna(&self, channel: usize) -> Result<String, soapy::Error> {
+            self.fault("antenna")?;
             Ok(lock(&self.antennas)
                 .get(&channel)
                 .cloned()
@@ -1149,8 +1291,7 @@ mod tests {
         };
         caps::capabilities(DirectionalCapabilities {
             rx: vec![channel(0), channel(1)],
-            hardware_info: [("name".to_string(), "LimeSDR-USB".to_string())]
-                .into_iter()
+            hardware_info: std::iter::once(("name".to_string(), "LimeSDR-USB".to_string()))
                 .collect(),
             ..DirectionalCapabilities::default()
         })
@@ -1178,7 +1319,7 @@ mod tests {
         assert_eq!(radio.antenna(0).expect("read"), "RX1");
         assert_eq!(radio.antenna(1).expect("read"), "RX2");
 
-        let published = rx_streams(&radio, &capabilities);
+        let published = rx_streams(&radio, &capabilities).expect("published");
         assert_eq!(
             published,
             vec![StreamSettings {
@@ -1193,6 +1334,7 @@ mod tests {
                 &radio,
                 &two_channel_capabilities().directional.unwrap().rx[0],
             )
+            .expect("read")
             .gains,
             streams: published,
             ..DeviceSettings::default()
@@ -1224,10 +1366,37 @@ mod tests {
         radio.set_frequency(1, 433.92e6).expect("set");
         assert!(
             rx_streams(&radio, &capabilities)
+                .expect("published")
                 .iter()
                 .all(|stream| stream.center_hz.is_none()),
             "a tuning the radio would refuse is never published"
         );
+    }
+
+    #[test]
+    fn a_control_the_radio_lacks_reads_as_none_and_a_fault_on_one_it_has_surfaces() {
+        let bare = ChannelCapabilities {
+            channel: 0,
+            ..ChannelCapabilities::default()
+        };
+        let read = read_channel_settings(&FakeRadio::faulting("antenna"), &bare)
+            .expect("a radio that offers no antenna is never asked for one");
+        assert_eq!(read.sample_rate, None);
+        assert_eq!(read.antenna, None);
+        assert_eq!(read.bandwidth, None);
+        assert_eq!(read.center_hz, Some(100e6));
+
+        let offered = two_channel_capabilities().directional.unwrap().rx.remove(0);
+        for control in ["frequency", "sample_rate", "antenna"] {
+            let error =
+                read_channel_settings(&FakeRadio::faulting(control), &offered).expect_err(control);
+            assert!(matches!(error, DeviceError::Io(_)), "{control}: {error}");
+        }
+        assert!(
+            read_channel_settings(&FakeRadio::faulting("frequency"), &bare).is_err(),
+            "every radio has a frequency, so a fault reading it is a fault"
+        );
+        assert!(read_channel_settings(&FakeRadio::default(), &offered).is_ok());
     }
 
     fn gain(stage: &str, value_db: f64) -> GainValue {
@@ -1281,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_without_a_rate_is_given_one_before_it_streams() {
+    fn every_channel_has_a_rate_written_before_it_streams() {
         let channel = |index: u32| ChannelCapabilities {
             channel: index,
             sample_rate_ranges: vec![sdrmm_wire::Range {
@@ -1302,7 +1471,74 @@ mod tests {
             },
         )
         .expect("seeded");
-        assert_eq!(written, vec![(0, 2_048_000.0)]);
+        assert_eq!(written, vec![(0, 2_048_000.0), (1, 8e6)]);
+    }
+
+    #[test]
+    fn a_reported_rate_the_radio_refuses_falls_back_to_the_default() {
+        let channel = ChannelCapabilities {
+            sample_rates: vec![2.4e6],
+            ..ChannelCapabilities::default()
+        };
+        let mut written = Vec::new();
+        seed_channel_rates(
+            &[channel],
+            |_| Ok(30.72e6),
+            |index, rate| {
+                written.push((index, rate));
+                if rate == 30.72e6 {
+                    Err(error(ErrorCode::Other))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("seeded");
+        assert_eq!(written, vec![(0, 30.72e6), (0, 2.4e6)]);
+    }
+
+    #[test]
+    fn a_transmit_gain_is_written_to_every_transmit_channel() {
+        let gains = vec![("PAD".to_owned(), 30.0), ("IAMP".to_owned(), 6.0)];
+        let mut written = Vec::new();
+        write_tx_gains(&[0, 1], &gains, |channel, element, db| {
+            written.push((channel, element.to_owned(), db));
+            Ok(())
+        })
+        .expect("written");
+        assert_eq!(
+            written,
+            vec![
+                (0, "PAD".to_owned(), 30.0),
+                (0, "IAMP".to_owned(), 6.0),
+                (1, "PAD".to_owned(), 30.0),
+                (1, "IAMP".to_owned(), 6.0),
+            ]
+        );
+        match write_tx_gains(&[1], &gains, |_, _, _| Err(error(ErrorCode::NotSupported))) {
+            Err(DeviceError::Io(reason)) => {
+                assert!(reason.contains("tx channel 1: set PAD"), "{reason}");
+            }
+            other => panic!("a refused gain must name its channel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transmit_channels_are_tuned_to_where_the_receiver_sits() {
+        let mut tuned = Vec::new();
+        tune_transmitters(Ok(433.92e6), &[0, 1], |channel, hz| {
+            tuned.push((channel, hz));
+            Ok(())
+        })
+        .expect("tuned");
+        assert_eq!(tuned, vec![(0, 433.92e6), (1, 433.92e6)]);
+
+        let unread = tune_transmitters(Err(error(ErrorCode::Other)), &[0], |_, _| Ok(()));
+        assert!(unread.is_err(), "an unreadable receiver tunes nothing");
+        match tune_transmitters(Ok(1e9), &[1], |_, _| Err(error(ErrorCode::NotSupported))) {
+            Err(DeviceError::Io(reason)) => assert!(reason.contains("tx channel 1"), "{reason}"),
+            other => panic!("a refused tune must name its channel, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1380,9 +1616,21 @@ mod tests {
     fn info_prefers_label_and_serial_key() {
         let args = soapy::Args::from("driver=rtlsdr, serial=00000001, label=Generic RTL2832U");
         let info = device_info(&args);
-        assert_eq!(info.driver, "soapy");
+        assert_eq!(info.driver, DeviceBackend::SOAPY);
         assert_eq!(info.key, "00000001");
         assert_eq!(info.label, "Generic RTL2832U");
+    }
+
+    #[test]
+    fn a_watchdog_probe_hides_the_drivers_the_enumeration_hides() {
+        let driver = SoapyDriver::excluding(["rtlsdr", "airspy"]);
+        let args = soapy::Args::from("driver=uhd, serial=123456");
+        let identity = ProbeIdentity::from_args(&args, &driver.excluded);
+        assert_eq!(identity.hidden, driver.excluded);
+        assert!(
+            !identity.hidden.is_empty(),
+            "a stall on one radio must not enumerate the natively handled ones"
+        );
     }
 
     #[test]
@@ -1394,7 +1642,7 @@ mod tests {
         assert_eq!(device_info(&single).key, "123456@ST");
         assert_eq!(device_info(&dual).key, "123456@DT");
         assert_eq!(
-            ProbeIdentity::from_args(&dual).filter,
+            ProbeIdentity::from_args(&dual, &[]).filter,
             "driver=example,serial=123456,mode=DT"
         );
     }
@@ -1421,11 +1669,30 @@ mod tests {
     }
 
     #[test]
-    fn tx_underflow_is_reported() {
-        let (mut tx, _, _) = tx(vec![Ok(8)], vec![Err(error(ErrorCode::Underflow))]);
+    fn a_tx_underflow_keeps_the_samples_written_and_is_counted() {
+        let (mut tx, _, _) = tx(
+            vec![Ok(8), Ok(8)],
+            vec![
+                Err(error(ErrorCode::Underflow)),
+                Err(error(ErrorCode::Underflow)),
+            ],
+        );
+        let samples = vec![Sample::new(0.0, 0.0); 8];
+        for _ in 0..2 {
+            assert_eq!(
+                tx.write(&samples, Duration::from_millis(1), false).unwrap(),
+                8
+            );
+        }
+        assert_eq!(TxStream::underflows(&tx), 2);
+    }
+
+    #[test]
+    fn a_tx_stream_fault_still_ends_the_write() {
+        let (mut tx, _, _) = tx(vec![Ok(8)], vec![Err(error(ErrorCode::StreamError))]);
         let samples = vec![Sample::new(0.0, 0.0); 8];
         let failure = tx.write(&samples, Duration::from_millis(1), false);
-        assert!(matches!(failure, Err(DeviceError::Io(message)) if message.contains("underflow")));
+        assert!(matches!(failure, Err(DeviceError::Io(message)) if message.contains("tx status")));
     }
 
     #[test]

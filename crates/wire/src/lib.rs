@@ -1,72 +1,82 @@
 pub mod monitor;
 pub use monitor::{EventOrigin, SpectrumMonitorNode, Transmission, TransmissionState};
 pub mod about;
-pub mod airtime;
+pub mod account;
+pub mod aim;
 pub mod array;
 pub mod audio;
 pub mod bandplan;
-pub mod ble;
+mod base64;
 pub mod callsign;
 pub use callsign::Callsign;
 pub mod channel;
+pub mod clock;
 pub mod control;
 pub mod cps;
 pub mod decode;
 pub mod device;
 pub mod diagnostics;
 pub mod doctor;
+pub mod encoder;
 pub mod event_output;
 pub mod filter;
+pub mod form;
 pub mod frame;
 pub mod fusion;
 pub mod geo;
-pub mod gsm;
 mod pipeline;
-pub use pipeline::{PipelineQueue, PipelineStage, QueueHealth};
+pub use pipeline::{LinkHealth, PipelineQueue, PipelineStage, QueueHealth, ThreadFault};
 pub mod hunt;
-pub mod ism;
 pub mod labels;
 pub mod limits;
-pub mod lora;
-pub mod measurement;
+pub mod message;
 pub mod mission;
 pub mod network;
 pub mod node_action;
+pub mod note;
+mod open_name;
 pub mod patch;
 pub mod phone;
+pub mod plugin;
 pub mod position;
+pub mod preroll;
 pub mod presence;
 pub mod present;
 pub mod processor;
 pub mod propagation;
 pub mod radar;
-pub mod remote;
-pub mod remote_id;
 pub mod rest;
 pub mod rotator;
-pub mod sarsat;
 pub mod satellite;
 pub mod scan;
+pub mod schedule;
 pub mod sink;
-pub mod stanag;
+pub mod sky_scan;
+pub mod speech;
 pub mod state;
+pub mod stream_out;
 pub mod survey;
-pub mod tetrapol;
-pub mod timemachine;
 pub mod tools;
+pub mod transmit;
+pub mod trunk;
+pub use trunk::{
+    AUTO_TRUNK_PROTOCOL, DEFAULT_TRUNK_HANG_S, MAX_TRUNK_HANG_S, MAX_TRUNK_TALKGROUPS,
+    TalkgroupName, TrunkCallSettings, TrunkKind, TrunkScheme, TrunkSite, TrunkSpec,
+    TrunkTalkgroups,
+};
 pub mod units;
-pub mod weather;
-pub mod wmbus;
+pub mod voice_chat;
 pub mod workspace;
 pub mod workspace_state;
 pub mod ws;
 
 pub use about::{API_PROTOCOL, AboutResponse, Attribution, ComponentSource, LicenseTextResponse};
-pub use airtime::{
-    AIRTIME_REPORT_MS, AirtimeSpan, IsmKind, IsmKindLoad, IsmSurveyParams, IsmSurveyReport,
-    MAX_AIRTIME_MARGIN_DB, MIN_AIRTIME_MARGIN_DB, WifiBand, WifiChannelLoad, WifiOccupancyParams,
-    WifiOccupancyReport,
+pub use account::{
+    Account, AccountKind, AccountService, AccountsResponse, MAX_ACCOUNT_LEN,
+    MAX_DISCORD_NICKNAME_LEN, MAX_MATRIX_USER_LEN, MAX_MQTT_USERNAME_LEN, MAX_SECRET_LEN,
+    MAX_URL_LEN, MatrixLogin, MatrixSignInPrompt, MatrixSignInState, Secret,
 };
+pub use aim::{AimNode, AimParams, AimStatus, MAX_AIM_ENTITY_LEN};
 pub use array::{
     ArrayCal, ArrayCalRecord, ArrayCalSource, ArrayElement, ArrayFailure, ArrayGain, ArrayGeometry,
     ArrayLaneStatus, ArrayNode, ArrayOrientation, ArrayRecordingRequest, ArrayRecordingStarted,
@@ -75,42 +85,27 @@ pub use array::{
     SyncState, VirtualLane, Winding, WorkspaceArray,
 };
 pub use audio::{
-    AudioAgcMode, AudioFilterSettings, AudioFxNode, AudioProcessing, AudioRoute,
-    ClickRemovalSettings, DENOISE_MODELS_PREFIX, DENOISE_MODELS_URL, DenoiseArtifact, DenoiseMode,
-    DenoiseModel, DenoiseModelState, DenoiseModelStatus, DenoiseModelsResponse, DenoiseSettings,
-    MAX_AUDIO_FX_CHAIN, MAX_AUDIO_NOTCHES, MAX_AUDIO_TONE_HZ, MAX_BLANKER_THRESHOLD,
-    MAX_CLICK_THRESHOLD, MAX_NOTCH_WIDTH_HZ, MIN_AUDIO_TONE_HZ, MIN_BLANKER_THRESHOLD,
-    MIN_CLICK_THRESHOLD, MIN_NOTCH_WIDTH_HZ, NoiseBlankerSettings, NotchSettings,
+    AudioAgcMode, AudioFilterSettings, AudioFrom, AudioProcessing, AudioRoute,
+    ClickRemovalSettings, DENOISE_MODELS_PREFIX, DENOISE_MODELS_URL, DenoiseMode, DenoiseModel,
+    DenoiseModelStatus, DenoiseModelsResponse, DenoiseSettings, MAX_AUDIO_NOTCHES,
+    MAX_AUDIO_TONE_HZ, MAX_BLANKER_THRESHOLD, MAX_CLICK_THRESHOLD, MAX_NOTCH_WIDTH_HZ,
+    MAX_PEAK_GAIN_DB, MIN_AUDIO_TONE_HZ, MIN_BLANKER_THRESHOLD, MIN_CLICK_THRESHOLD,
+    MIN_NOTCH_WIDTH_HZ, MIN_PEAK_GAIN_DB, ModelArtifact, ModelState, NoiseBlankerSettings,
+    NotchSettings, PeakSettings, ServerOutputsResponse,
 };
 pub use bandplan::{
     BandAllocation, BandBlock, BandChannel, BandLane, BandLayerInfo, BandLayerKind, BandPlan,
     BandProvision, BandRegion, BandRegionMatch, BandRegionsResponse, BandService, ItuRegion,
     LocateQuery,
 };
-pub use ble::{
-    BleAddress, BleAddressKind, BleAdi, BleAdvert, BleAuxPointer, BleBeacon, BleFlags, BleLink,
-    BleManufacturer, BleParams, BlePdu, BlePhy, BleService,
-};
 pub use channel::{
-    AcarsParams, AdsbParams, AeroChannel, AisChannel, AisParams, AmParams, AprsMode, AprsParams,
-    AtvColor, AtvModulation, AtvParams, AtvStandard, BandMiss, CTCSS_TONES_HZ, CallGate,
-    ChannelDescriptor, ChannelInfo, ChannelParams, ChannelSettings, CwSkimmerParams, DCS_CODES,
-    DECT_CARRIER_SPACING_HZ, DEEMPHASIS_US, DEFAULT_FREQUENCY_HZ, DabMode, DabParams,
-    DabTransmissionMode, DatvCodeRate, DatvParams, DatvRollOff, DatvStandard, DecoderFamily,
-    DectBand, DectParams, DectSides, DectSpan, DmrParams, DmrSlots, DpmrParams, DrmMode, DrmParams,
-    DscParams, DstarParams, DvbtBandwidth, DvbtParams, DvbtStandard, EotParams, ErmesParams,
-    FlexParams, FreeDvMode, FreeDvParams, GnssParams, HfdlParams, IdentParams, IlsComponent,
-    IlsParams, InmarsatAeroParams, InmarsatStdcParams, IridiumParams, IridiumSpan, M17Params,
-    MAX_DATV_SYMBOL_RATE, MAX_IDENT_BANDWIDTH_HZ, MAX_IDENT_INTERVAL_MS, MAX_IDENT_THRESHOLD_DB,
-    MAX_NAVAID_REPORT_MS, MAX_SQUELCH_AUTO_MARGIN_DB, MAX_SUPERFRAME_CODE, MIN_DATV_SYMBOL_RATE,
-    MIN_IDENT_BANDWIDTH_HZ, MIN_IDENT_INTERVAL_MS, MIN_IDENT_THRESHOLD_DB, MIN_NAVAID_REPORT_MS,
-    MIN_SQUELCH_AUTO_MARGIN_DB, MorseParams, NavtexParams, NfmParams, NfmScramblerMode,
-    NfmToneMode, NxdnBandwidth, NxdnParams, P25Params, ParamChoice, ParamLimit, ParamOption,
-    PocsagBaud, PocsagParams, PskBaud, PskParams, RETIRED_CHANNEL_TYPES, RTTY_BAUDS,
-    RTTY_SHIFTS_HZ, RadioClockParams, RadioClockStandard, RttyParams, RttyStopBits, SelcallParams,
-    SelcallSystem, SettingChoice, Sideband, Squelch, SsbParams, SstvMode, SstvModulation,
-    SstvParams, TetraParams, Vdl2Params, VorParams, WfmParams, WsjtParams, WsprParams, YsfParams,
-    home_frequency_hz, param_limits, retired_channel_type,
+    BandMiss, CallGate, ChannelBand, ChannelDescriptor, ChannelHealth, ChannelInfo, ChannelParams,
+    ChannelSettings, ChannelStatus, ClickProfile, Condition, Control, DEFAULT_FREQUENCY_HZ,
+    DEFAULT_IF_NOTCH_WIDTH_HZ, DecoderFamily, DecoderSettings, FilterSpec, IfFilter, IfNotch,
+    LanePick, MAX_IF_EDGE_HZ, MAX_IF_NOTCH_WIDTH_HZ, MAX_IF_NOTCHES, MAX_SQUELCH_AUTO_MARGIN_DB,
+    MIN_IF_NOTCH_WIDTH_HZ, MIN_IF_PASSBAND_HZ, MIN_SQUELCH_AUTO_MARGIN_DB, NumberSpec, ParamChoice,
+    ParamOption, PresetOption, RETIRED_CHANNEL_TYPES, SettingChoice, SettingField, Squelch,
+    Verification, check_form, retired_channel_type,
 };
 pub use control::{
     ControlAck, ControlCommand, ControlVerb, DopplerSteer, SkyTrack, SweepJob, SweepStatus,
@@ -128,33 +123,35 @@ pub use cps::{
     TimeSlot, Tone, UsbMatch,
 };
 pub use decode::{
-    AcarsMessage, AdsbMessage, AisMessage, AprsPacket, BroadcastData, BroadcastService,
-    BroadcastServiceKind, BroadcastStatus, BroadcastSystem, Capability, CwSkimmerSpot,
-    DataLinkMessage, DecodedRecord, DecoderEvent, DectArc, DectCapability, DectCipherState,
-    DectFrame, DectIdentity, DectSecurity, DectSide, DectUpdate, DectVoice, DvChannelDefinition,
-    DvFrame, DvFrameKind, DvMode, DvSlotActivity, DvTrunkProtocol, EotArming, EotBattery,
-    EotMessage, EotReport, EotStatus, ErmesMessage, EventKind, EventKindEntry, FlexMessage,
-    GnssFrame, HotCommand, HotRequest, IdentFeatures, IdentReport, IdentSignal, IlsReading,
-    KindInfo, KindSet, Lifetime, Modulation, MorseText, NO_CHANNEL, NavtexMessage, PagerPayload,
-    PocsagMessage, PocsagPayload, ProtocolMatch, PskText, RadioClockFrame, RdsUpdate, RttyText,
-    ScramblerStatus, SelcallSequence, SstvPicture, SuperframeStatus, Symbol, ToneSquelchStatus,
-    Vendor, VorReading, WsjtMessage, WsprSpot,
+    AIRTIME_REPORT_MS, AMATEUR_VU, ANY_MODULATION, AirtimeSpan, BroadcastData, Capability,
+    ChirpSweep, CodeStyle, DecodedRecord, DecoderEvent, DvChannelDefinition, DvFrame, DvFrameKind,
+    DvSlotActivity, EventCatalog, EventContract, EventKind, EventKindEntry, FeedEncoder, FeedEntry,
+    FeedSpec, FrameSync, HzRange, IdentFeatures, IdentReport, IdentSignal, KindCodec, KindSet,
+    KindSpec, KindView, LAND_MOBILE, Lifetime, MAX_AIRTIME_MARGIN_DB, MAX_NAVAID_REPORT_MS,
+    MAX_VOICE_KEY_DIGITS, MAX_VOICE_KEYS, MIN_AIRTIME_MARGIN_DB, MIN_NAVAID_REPORT_MS, Modulation,
+    NO_CHANNEL, PagerPayload, ProtocolMatch, Sideband, SignalMeasure, SignalSignature, SignalTrial,
+    SiteNaming, SortKey, Symbol, SyncPulse, ToneSquelchStatus, Vendor, VoiceKey, airtime_form,
+    catalog, check_airtime_margin, default_navaid_report_ms, default_pager_bandwidth_hz,
+    install_catalog, modulation_label, platform_kinds,
 };
 pub use device::{
-    Agc, AgcGain, AgcReach, AgcSetting, ArgumentInfo, ArgumentOption, ArgumentType,
-    BandwidthSetting, Capabilities, ChannelCapabilities, Coherence, DcArtifact, DeviceInfo,
-    DeviceProfile, DeviceSettings, Direction, DirectionalCapabilities, Duplex, ExtraSetting,
-    ExtraValue, GainKind, GainStage, GainUnit, GainValue, MAX_RECORDING_STEM_LEN, NoiseSource,
-    RECORDING_DRIVER_ID, Range, Readout, ReadoutValue, SIGGEN_DRIVER_ID, StreamScope,
-    StreamSettings, Tuning, any_range_holds, recording_stem_valid,
+    Agc, AgcGain, AgcReach, AgcSetting, ArgumentInfo, ArgumentOption, ArgumentType, BackendReach,
+    BackendSpec, BandwidthSetting, Capabilities, ChannelCapabilities, ClockBank, Coherence,
+    DcArtifact, DeviceBackend, DeviceInfo, DeviceProfile, DeviceSettings, Direction,
+    DirectionalCapabilities, Duplex, ExtraSetting, ExtraValue, GENERATOR_PREFIX, GainKind,
+    GainStage, GainUnit, GainValue, MAX_RECORDING_STEM_LEN, NoiseSource, RadioActivity, RadioUse,
+    Range, Readout, ReadoutValue, StreamScope, StreamSettings, Tuning, UsbIdentity,
+    any_range_holds, recording_stem_valid,
 };
-pub use diagnostics::{DiagnosticsReport, LogLevel, LogLine, MAX_LOG_LINES, MAX_LOG_MESSAGE_LEN};
+pub use diagnostics::{
+    DiagnosticsReport, LogLevel, LogLine, MAX_LOG_LINES, MAX_LOG_MESSAGE_LEN, PartFault,
+};
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport};
+pub use encoder::{EncoderDescriptor, EncoderInput, EncoderTypesResponse};
 pub use event_output::{
-    DEFAULT_POSTGRES_TABLE, EventOutputNode, EventOutputTarget, MAX_CSV_FILE_LEN,
-    MAX_INFLUX_NAME_LEN, MAX_MATRIX_ROOM_ID_LEN, MAX_MQTT_TOPIC_LEN, MAX_MQTT_USERNAME_LEN,
-    MAX_OUTPUT_SECRET_LEN, MAX_OUTPUT_URL_LEN, MAX_SQL_IDENTIFIER_LEN, WebhookFormat,
-    csv_file_name, valid_csv_file, valid_sql_identifier,
+    DEFAULT_POSTGRES_TABLE, EventOutputNode, EventOutputTarget, MAX_EVENT_FILE_LEN,
+    MAX_INFLUX_NAME_LEN, MAX_MATRIX_ROOM_ID_LEN, MAX_MQTT_TOPIC_LEN, MAX_SQL_IDENTIFIER_LEN,
+    WebhookFormat, event_file_name, valid_event_file, valid_sql_identifier,
 };
 pub use filter::{
     EventFilterNode, FilterMode, MAX_FILTER_DURATION_MS, MAX_FILTER_IDS, MAX_FILTER_KINDS,
@@ -162,39 +159,18 @@ pub use filter::{
 };
 pub use frame::{
     AudioFrame, FrameError, FrameHeader, FrameKind, FusionGridFrame, FusionGridOwned, HEADER_LEN,
-    IqFrame, PROTOCOL_VERSION, RangeDopplerFrame, RangeDopplerOwned, SPECTRUM_SIGNAL_MARGIN_DB,
-    SpatialSpectrumFrame, SpatialSpectrumOwned, SpectrumFrame, SurfaceFrame, SymbolFrame,
-    SymbolPlane, VideoData, VideoFrame, VisibilityFrame, VisibilityOwned, peek_header,
-    typescript_frames,
+    IQ_FULL_SCALE, IqFrame, PROTOCOL_VERSION, RangeDopplerFrame, RangeDopplerOwned,
+    SPECTRUM_SIGNAL_MARGIN_DB, SpatialSpectrumFrame, SpatialSpectrumOwned, SpectrumFrame,
+    SurfaceFrame, SymbolFrame, SymbolPlane, VIDEO_GRAY, VIDEO_RGB, VideoFrame, VisibilityFrame,
+    VisibilityOwned, peek_header, typescript_frames,
 };
 pub use fusion::{
-    BearingSource, DfBearing, DfEstimate, DfFusionState, DfOtherPeak, DfStation, FusionDecay,
-    NavGuide, NavMode, NavTarget, NavTargetKind, TriangulationParams,
+    BearingFix, BearingSource, DfBearing, DfEstimate, DfFusionState, DfFusionView, DfOtherPeak,
+    DfStation, FixMethod, FusionDecay, NavGuide, NavMode, NavTarget, NavTargetKind,
+    TriangulationParams,
 };
 pub use geo::LatLon;
-pub use gsm::{
-    GSM_CHANNEL_SPACING_HZ, GSM_SYMBOL_RATE_HZ, GsmAssignment, GsmBand, GsmCcch, GsmCell,
-    GsmChannelType, GsmDedicated, GsmFrame, GsmHopping, GsmIdentity, GsmIdentityKind,
-    GsmLapdmFrame, GsmLogicalChannel, GsmMessage, GsmParams, GsmProtocol, GsmSi, cipher_label,
-};
 pub use hunt::{HuntAction, HuntSettings, HuntStatus, HuntSweep, HuntSweepParams, SweepState};
-pub use ism::{
-    ISM_BANDWIDTH_HZ, ISM_SAMPLE_RATE_HZ, IsmCoding, IsmIntegrity, IsmMessage, IsmModulation,
-    IsmParams, UNKNOWN_MODEL,
-};
-pub use lora::{
-    LoraBandwidth, LoraCodingRate, LoraFrame, LoraImplicitHeader, LoraIntegrity, LoraIq, LoraKey,
-    LoraParams, LoraPayload, LoraProtocol, LoraSpreadingFactor, LorawanFrame, LorawanMessageType,
-    MAX_LORA_KEY_NAME_LEN, MAX_LORA_KEY_TEXT_LEN, MAX_LORA_KEYS, MeshcoreContent, MeshcoreNodeType,
-    MeshcorePacket, MeshcorePayloadType, MeshcoreRoute, MeshtasticContent, MeshtasticEncryption,
-    MeshtasticMetric, MeshtasticNeighbor, MeshtasticPacket,
-};
-pub use measurement::{
-    MAX_ENR_DB, MAX_PER_PAYLOAD_BYTES, MAX_SID_REPORT_S, MAX_SID_THRESHOLD_DB,
-    MEASUREMENT_REPORT_MS, MIN_ENR_DB, MIN_PER_PAYLOAD_BYTES, MIN_SID_REPORT_S,
-    MIN_SID_THRESHOLD_DB, NoiseFigureParams, NoiseFigureReport, PerBaud, PerParams, PerReport,
-    SidParams, SidReport, SidStationLevel,
-};
 pub use mission::{
     ChannelTarget, DfMission, HuntMission, Mission, MissionAction, MissionActionResponse,
     MissionBody, MissionControl, MissionProblem, MissionWorkspace, MissionsResponse, PositionLink,
@@ -205,24 +181,25 @@ pub use network::{
     NetworkExportStatus, NetworkSampleFormat, NetworkTransport,
 };
 pub use node_action::{NetworkRadioRequest, NodeActed, NodeAction};
+pub use note::{MAX_NOTE_LEN, NoteNode};
 pub use patch::{
-    ARRAY_LANE_PORT, ARRAY_PORT, AUDIO_PORT, Accept, ArrayOffer, AudioRecorderNode, BASEBAND_PORT,
-    BEAM_PORT, BEARING_PORT, BeamformerNode, CONTROL_PORT, ChannelAddr, ChannelNode,
-    CorrelatorNode, DEFAULT_DMR_PROBES, DEFAULT_SIGNAL_MAP_BANDWIDTH_HZ,
-    DEFAULT_SIGNAL_MAP_OFFSET_HZ, DecoderLogNode, DeviceNode, DeviceRef, DfNode, DmrChannelEntry,
-    DmrDiscovery, DmrSearchRange, DmrTrunkNode, DmrTrunkProtocol, EVENTS_PORT, Face, FaceSize,
-    Feed, Held, Hue, HuntNode, IQ_PORT, IqOrigin, Keeps, LaneWire, MAX_DMR_CHANNEL_MAP,
-    MAX_DMR_LOGICAL_CHANNEL, MAX_DMR_PROBES, MAX_DMR_SEARCH_CANDIDATES, MAX_DMR_SEARCH_RANGES,
-    MAX_EDGES, MAX_NODES, MAX_SIGNAL_MAP_BANDWIDTH_HZ, MAX_SIGNAL_MAP_OFFSET_HZ, MAX_STREAMS,
-    MIN_DMR_SEARCH_STEP_HZ, Multi, NodeBody, NodeCategory, NodeKind, NodeProblem, NodeTypeInfo,
-    POSITION_PORT, PassiveRadarNode, PatchCatalog, PatchEdge, PatchError, PatchGraph, PatchNode,
-    Payload, PolarimeterNode, PortDirection, PortRef, PortRepeat, PortSpec, PortType, PortTypeInfo,
-    Position, ProblemSource, RACK_COLS, RACK_ROWS, RADAR_TRUTH_PORT, RADAR_TX_PORT, REFUSALS,
-    RackCell, RackLayout, RackSlot, Reach, RecorderNode, RecordingNode, Refusal, RefusedEdge,
-    ResolveCtx, ResolvedEdge, ResolvedNode, ResolvedPatch, ResolvedPort, ResolvedState, Role, Runs,
-    STEER_PORT, STITCH_WIDE_PORT, ScannerNode, SignalGenNode, SignalMapNode, Size,
-    SpatialSpectrumNode, StitchNode, Tap, TriangulationNode, UnboundReason, VIDEO_PORT,
-    channel_ports, port_stream, siggen_key, stream_port,
+    ARRAY_LANE_PORT, ARRAY_PORT, AUDIO_PORT, Accept, ArrayOffer, AudioOrigin, AudioRecorderNode,
+    BASEBAND_PORT, BEARING_PORT, BasebandOrigin, CONTROL_PORT, ChannelAddr, ChannelNode,
+    DEFAULT_SIGNAL_MAP_BANDWIDTH_HZ, DEFAULT_SIGNAL_MAP_OFFSET_HZ, DEFAULT_TRUNK_PROBES,
+    DecoderLogNode, DeviceNode, DeviceRef, EVENTS_PORT, Face, FaceSize, FamilyEntry, Feed, Held,
+    Hue, HuntNode, IQ_PORT, IqOrigin, Keeps, LaneWire, MAX_CHANNELS_PER_RADIO, MAX_EDGES,
+    MAX_MONITORS_PER_RADIO, MAX_NODES, MAX_SIGNAL_MAP_BANDWIDTH_HZ, MAX_SIGNAL_MAP_OFFSET_HZ,
+    MAX_SPEAKER_OUTPUT_LEN, MAX_STREAMS, MAX_TRUNK_BAND_SPACING_HZ, MAX_TRUNK_CHANNEL_MAP,
+    MAX_TRUNK_PROBES, MAX_TRUNK_SEARCH_CANDIDATES, MAX_TRUNK_SEARCH_RANGES,
+    MIN_TRUNK_BAND_SPACING_HZ, MIN_TRUNK_SEARCH_STEP_HZ, Multi, NodeBody, NodeCategory, NodeKind,
+    NodeProblem, NodeTypeInfo, POSITION_PORT, PatchCatalog, PatchEdge, PatchError, PatchGraph,
+    PatchNode, Payload, Picks, PortDirection, PortRef, PortRepeat, PortSpec, PortType,
+    PortTypeInfo, Position, ProblemSource, RACK_COLS, RACK_ROWS, REFUSALS, RackCell, RackLayout,
+    RackSlot, Reach, RecorderNode, Refusal, RefusedEdge, ResolveCtx, ResolvedEdge, ResolvedNode,
+    ResolvedPatch, ResolvedPort, ResolvedState, Role, Runs, STEER_PORT, ScannerNode, SignalMapNode,
+    Size, SpeakerNode, SpeakerOutput, TRANSMIT_PORT, Tap, TriangulationNode, TrunkBand,
+    TrunkChannelEntry, TrunkDiscovery, TrunkNode, TrunkSearchRange, UnboundReason, VIDEO_PORT,
+    channel_ports, generator_key, port_index, port_lane, port_stream, stream_port,
 };
 #[cfg(feature = "pin")]
 pub use phone::PinError;
@@ -235,23 +212,26 @@ pub use position::{
     Attitude, DEFAULT_GPSD_ADDRESS, DEFAULT_NMEA_BAUD, DEFAULT_NMEA_UPDATE_INTERVAL_MS, GpsNode,
     HeadingSource, MAX_HEADING_ACCURACY_DEG, MAX_NMEA_BAUD, MAX_NMEA_UPDATE_INTERVAL_MS,
     MAX_POSITION_ENDPOINT_LEN, MAX_YAW_RATE_DPS, MIN_NMEA_BAUD, MIN_NMEA_UPDATE_INTERVAL_MS,
-    NmeaDeviceInfo, NmeaDevicesResponse, PositionFix, PositionSource, normalize_heading,
+    PositionFix, PositionSource, SerialDeviceInfo, SerialDevicesResponse, normalize_heading,
+};
+pub use preroll::{
+    DEFAULT_PRE_ROLL_S, IQ_SAMPLE_BYTES, MAX_PRE_ROLL_BYTES, MAX_PRE_ROLL_S, MIN_PRE_ROLL_S,
+    PreRollStatus, pre_roll_capacity_samples, pre_roll_valid,
 };
 pub use presence::{
     AUTHOR_HEADER, DraggedNode, MAX_AUTHOR_LEN, MAX_PEER_NAME_LEN, MAX_POINTER_NODES,
     POINTER_BURST, POINTER_RATE_HZ, Peer, Pointer, author_hue, peer_name, valid_author,
 };
 pub use processor::{
-    ProcessorParams, ProcessorReading,
-    beamformer::{
-        Adaptation, BeamMode, BeamformerParams, BeamformerReading, LaneWeight, NoiseModel,
-        SteerSource,
+    ArrayNeeds, ProcessorNode, ProcessorParams, ProcessorPort, ProcessorReading, ProcessorType,
+    ReadoutSpec,
+    df::{DfAlgorithm, DfPeak, DfReading},
+    install_processor_types, processor_type, processor_types,
+    view::{
+        ActionSpec, BearingView, Cell, EllipseView, Flag, Headline, LaneWeight, Layer, Mark,
+        MarkShape, Needle, NeedleWeight, PatternView, ProcessorAction, ProcessorFacets,
+        ProcessorView, SurfaceView, TableRow, TableView, ViewSpec,
     },
-    correlator::{Baseline, CorrelatorParams, CorrelatorReading},
-    df::{DfAlgorithm, DfParams, DfPeak, DfReading, SourceRule, UlaSide},
-    polarimeter::{Hand, PolarimeterParams, PolarimeterReading},
-    spatial::{SpatialMethod, SpatialPeak, SpatialReading, SpatialSpectrumParams},
-    stitch::{StitchBlend, StitchLane, StitchParams, StitchReading},
 };
 pub use propagation::{
     DEFAULT_PROPAGATION_HALF_LIFE_MIN, DEFAULT_REFLECTION_HEIGHT_KM, IONOSONDE_MAX_STATIONS,
@@ -260,20 +240,9 @@ pub use propagation::{
     MIN_REFLECTION_HEIGHT_KM, PropagationNode,
 };
 pub use radar::{
-    AdsbMatch, AdsbTruth, AoaState, CfarKind, CfarParams, CfarWindow, ClutterMethod, ClutterParams,
-    DopplerWindow, GpuUse, Illuminator, PassiveRadarParams, RadarAoa, RadarAxes, RadarDetection,
-    RadarFix, RadarGeometry, RadarHealth, RadarProblem, RadarSite, RadarSites, RadarTrack,
-    RadarTrackEvent, RadarTrailPoint, RadarUpdate, ReferenceCleaning, ReferenceHealth,
-    ReferenceMode, SurveillanceSet, TrackChange, TrackState, TrackerParams,
-};
-pub use remote::{
-    DEFAULT_REMOTE_APP, MAX_HEALTH_LABEL_CHARS, MAX_HEALTH_RADIOS, RadioHealth, RemoteState,
-    RemoteStatus, SiteHealth,
-};
-pub use remote_id::{
-    AuthType, EuCategory, EuClassification, HeightReference, OperatorLocationType, RemoteIdFrame,
-    RemoteIdLink, RemoteIdLocation, RemoteIdMessage, RemoteIdParams, RemoteIdPhy, RemoteIdSystem,
-    RemoteIdTransport, UaStatus, UaType, UasIdType,
+    AoaState, RadarAoa, RadarAxes, RadarDetection, RadarFix, RadarGeometry, RadarHealth,
+    RadarProblem, RadarSite, RadarSites, RadarTrack, RadarTrackEvent, RadarTrailPoint, RadarUpdate,
+    ReferenceHealth, ReferenceMode, TrackChange, TrackMatch, TrackState, TrackTruth,
 };
 pub use rest::{
     AnnotationError, ApiError, ApplyTemplateRequest, AudioRecordingInfo, AudioRecordingsResponse,
@@ -281,23 +250,21 @@ pub use rest::{
     ChannelTypesResponse, ClientsResponse, CreateBookmarkRequest, CreatePresetRequest,
     CreatedRowId, DecoderLogEntry, DecoderLogGroup, DecoderLogGroupsResponse, DecoderLogQuery,
     DecoderLogResponse, DeletedCount, DeviceClaim, DevicesResponse, ErrorCode, EventAudio,
-    EventImage, ExportFormat, LogGroupKey, LogScope, MAX_LOG_SOURCES, MAX_RECORDING_NAME_LEN,
-    MAX_RECORDING_NOTE_LEN, MAX_RECORDING_TAG_LEN, MAX_RECORDING_TAGS, MAX_RECORDING_UPLOAD_BYTES,
-    OccupancyBucket, OccupancyReport, PRESET_SNAPSHOT_VERSION, PatchChannelRequest, PlaybackAction,
-    PlaybackRequest, PresetDevice, PresetInfo, PresetSnapshot, RecordingAnnotation,
-    RecordingDownloadQuery, RecordingFormat, RecordingInfo, RecordingUpload, RecordingsResponse,
-    SaveRadioRequest, SavedRadio, ServerStatus, TemplateInfo, TemplatesResponse, VoiceCall,
-    WriteSerialRequest, WrittenSerial, device_claims,
+    EventImage, ExampleInfo, ExampleNeeds, ExamplesResponse, ExportFormat, LogGroupKey, LogScope,
+    MAX_DECODER_LOG_ROWS, MAX_LOG_SOURCES, MAX_RECORDING_NAME_LEN, MAX_RECORDING_NOTE_LEN,
+    MAX_RECORDING_TAG_LEN, MAX_RECORDING_TAGS, MAX_RECORDING_UPLOAD_BYTES, Me,
+    PRESET_SNAPSHOT_VERSION, PatchChannelRequest, PlaybackAction, PlaybackRequest, PresetDevice,
+    PresetInfo, PresetSnapshot, RecordingAnnotation, RecordingDownloadQuery, RecordingFormat,
+    RecordingInfo, RecordingUpload, RecordingsResponse, SaveRadioRequest, SavedRadio, ServerStatus,
+    SignedOut, TemplateInfo, TemplatesResponse, TransportInfo, UnreachedRadio, UserRole, VoiceCall,
+    WebTransportInfo, WriteSerialRequest, WrittenSerial, device_claims, kinds_in,
 };
 pub use rotator::{
-    DEFAULT_GS232_BAUD, DEFAULT_ROTATOR_TOLERANCE_DEG, DEFAULT_ROTCTLD_ADDRESS, FLIP_ELEVATION_DEG,
-    LEVEL_ELEVATION_DEG, MAX_ROTATOR_AZIMUTH_DEG, MAX_ROTATOR_TOLERANCE_DEG,
-    MIN_ROTATOR_AZIMUTH_DEG, MIN_ROTATOR_TOLERANCE_DEG, RotatorAxes, RotatorLink, RotatorMode,
-    RotatorNode, RotatorStatus,
-};
-pub use sarsat::{
-    MAX_SARSAT_BANDWIDTH_HZ, MIN_SARSAT_BANDWIDTH_HZ, SARSAT_BANDWIDTH_HZ, SarsatBeacon,
-    SarsatMessage, SarsatParams, SarsatProtocol,
+    DEFAULT_GS232_BAUD, DEFAULT_ROTATOR_TOLERANCE_DEG, DEFAULT_ROTCTLD_ADDRESS,
+    DEFAULT_WINEGARD_BAUD, FLIP_ELEVATION_DEG, LEVEL_ELEVATION_DEG, MAX_ROTATOR_AZIMUTH_DEG,
+    MAX_ROTATOR_TOLERANCE_DEG, MAX_WINEGARD_AZIMUTH_DEG, MAX_WINEGARD_ELEVATION_DEG,
+    MIN_ROTATOR_AZIMUTH_DEG, MIN_ROTATOR_TOLERANCE_DEG, RotatorAxes, RotatorLead, RotatorLink,
+    RotatorMode, RotatorNode, RotatorStatus,
 };
 pub use satellite::{
     CatalogSatellite, MAX_CATALOG_RESULTS, MAX_SATELLITE_HZ, MAX_SATELLITE_QUERY_LEN, MAX_TLE_LEN,
@@ -307,33 +274,32 @@ pub use satellite::{
     Transmitter, TransmittersResponse,
 };
 pub use scan::{
-    MAX_SCAN_TARGETS, PRIORITY_INTERVAL_MS, ScanAction, ScanMode, ScanRange, ScanSettings,
-    ScanState, ScannerStatus, WatchedLane,
+    HeardSignal, MAX_HEARD, MAX_SCAN_TARGETS, PRIORITY_INTERVAL_MS, ScanAction, ScanMode,
+    ScanRange, ScanSettings, ScanState, ScannerStatus, WatchedLane,
+};
+pub use schedule::{
+    MAX_SCHEDULE_WINDOWS, MAX_TIME_ZONE_LEN, MINUTES_PER_DAY, ScheduleNode, ScheduleStatus,
+    ScheduleWindow, Weekday,
 };
 pub use sink::{
     Entity, EntityKey, PositionTrack, PropagationCell, PropagationPath, PropagationSummary,
     PropagationView, SinkFeed, SinkUpdate, SurfaceRef,
 };
-pub use stanag::{
-    MAX_STANAG_WINDOW_S, MIN_STANAG_WINDOW_S, STANAG_WINDOW_S, StanagInterleave, StanagModem,
-    StanagParams, StanagRate, StanagReport,
+pub use sky_scan::{MAX_SKY_CELLS, SkyCell, SkyScanNode, SkyScanParams, SkyScanStatus};
+pub use speech::{
+    SPEECH_MODELS_PREFIX, SPEECH_MODELS_URL, SpeechModel, SpeechModelStatus, SpeechModelsResponse,
+    TranscriberNode, TranscriberParams, TranscriberStatus,
 };
 pub use state::{
-    AudioRecordingStatus, ChannelLevel, DeviceFault, DeviceSet, DeviceSetStatus, LaneLevel,
-    PlaybackStatus, RecordingStatus, SettingsRefused, StateSnapshot, TrunkChannel,
-    TrunkChannelSource, TrunkControl, TrunkFollower, TrunkProbe, TrunkProblem, TrunkSystemStatus,
+    AudioRecordingStatus, ChannelLevel, DeviceFault, DeviceSet, DeviceSetStatus, HeardTalkgroup,
+    LaneLevel, NodeStream, PlaybackStatus, RecordingStatus, SettingsRefused, StateSnapshot,
+    TrunkChannel, TrunkChannelSource, TrunkControl, TrunkFollower, TrunkProbe, TrunkProblem,
+    TrunkSystemStatus,
+};
+pub use stream_out::{
+    MAX_STREAM_ADDRESS_LEN, StreamOutNode, StreamOutStatus, StreamTransport, stream_out_path,
 };
 pub use survey::{SurveyAction, SurveyCell, SurveyGrid, SurveyRequest, SurveyStop, SurveyUpdate};
-pub use tetrapol::{
-    MAX_TETRAPOL_SCRAMBLING, TETRAPOL_BANDWIDTH_HZ, TetrapolAddress, TetrapolAddressKind,
-    TetrapolBand, TetrapolCallType, TetrapolCell, TetrapolGroupCall, TetrapolKey,
-    TetrapolLogicalChannel, TetrapolMessage, TetrapolParams, TetrapolPayload, TetrapolSystemInfo,
-};
-pub use timemachine::{
-    DEFAULT_TIME_MACHINE_SECONDS, MAX_TIME_MACHINE_BYTES, MAX_TIME_MACHINE_SECONDS,
-    MIN_TIME_MACHINE_SECONDS, TimeMachineAction, TimeMachineNode, TimeMachineStatus,
-    history_capacity_samples,
-};
 pub use tools::{
     ANTENNA_TOOL_ID, AntennaDesign, AntennaGeometry, AntennaGround, AntennaMaterial, AntennaModel,
     AntennaPart, AntennaPatternCut, AntennaPoint, AntennaPolarization, AntennaReport,
@@ -356,29 +322,31 @@ pub use tools::{
     SaveNanoVnaMeasurementRequest, ToolCategory, ToolDescriptor, ToolRequest, ToolResponse,
     ToolsResponse, UpdateNanoVnaMeasurementRequest, YagiParams,
 };
-pub use weather::{
-    AprsWeather, AptImage, AptParams, AvhrrChannel, DEFAULT_SONDE_BURST_M, LrptImage, LrptMode,
-    LrptParams, RadiosondeFrame, RadiosondeParams, SondeForecast, SondeType, WefaxIoc, WefaxLpm,
-    WefaxParams, WefaxPicture,
+pub use transmit::{
+    DEFAULT_TRANSMIT_LEVEL_DB, DEFAULT_TRANSMIT_TIMEOUT_S, EncoderMessage, EncoderNode,
+    MAX_MICROPHONE_FRAME, MAX_TRANSMIT_TIMEOUT_S, MICROPHONE_RATE_HZ, MIN_TRANSMIT_LEVEL_DB,
+    MicrophoneNode, TransmitAction, TransmitNode, TransmitPhase, TransmitSettings, TransmitStatus,
+    encode_microphone_pcm, microphone_pcm,
 };
-pub use wmbus::{
-    MAX_WMBUS_KEYS, WMBUS_BANDWIDTH_HZ, WMBUS_S_HZ, WMBUS_SAMPLE_RATE_HZ, WMBUS_T_C_HZ,
-    WmbusFormat, WmbusFunction, WmbusKey, WmbusMessage, WmbusMode, WmbusParams, WmbusQuantity,
-    WmbusRecord, WmbusSecurity,
+pub use voice_chat::{
+    ChatTalker, DEFAULT_VOX_HANG_MS, DEFAULT_VOX_THRESHOLD_DB, MAX_CHAT_ALLOWED,
+    MAX_CHAT_ALLOWED_LEN, MAX_CHAT_CHANNEL_LEN, MAX_VOX_HANG_MS, SendMode, VoiceChatNode,
+    VoiceChatState, VoiceChatStatus, VoiceGateSettings,
 };
 pub use workspace::{
-    CreateWorkspaceRequest, DroppedNode, MAX_NAME_LEN, MAX_REGION_ID_LEN, NoticeWire,
-    PatchApplyReport, PatchBinding, PatchRefusal, PlacementCoverage, UpdateWorkspaceRequest,
-    WORKSPACE_EXPORT_VERSION, WORKSPACE_SNAPSHOT_VERSION, WorkspaceDetail, WorkspaceError,
-    WorkspaceExport, WorkspaceHistory, WorkspaceInfo, WorkspaceNotice, WorkspaceNoticeKind,
-    WorkspaceSettings, WorkspaceSnapshot, WorkspacesResponse,
+    CreateTestWorkspacesRequest, CreateWorkspaceRequest, DroppedNode, MAX_NAME_LEN,
+    MAX_REGION_ID_LEN, NoticeWire, PatchApplyReport, PatchBinding, PatchRefusal, PlacementCoverage,
+    UpdateWorkspaceRequest, WORKSPACE_EXPORT_VERSION, WORKSPACE_SNAPSHOT_VERSION, WorkspaceDetail,
+    WorkspaceError, WorkspaceExport, WorkspaceHistory, WorkspaceInfo, WorkspaceNotice,
+    WorkspaceNoticeKind, WorkspaceSettings, WorkspaceSnapshot, WorkspacesResponse,
 };
 pub use workspace_state::{
     WORKSPACE_STATE_VERSION, WorkspaceChannel, WorkspaceDevice, WorkspaceState, WorkspaceTrunk,
 };
 pub use ws::{
-    ClientCommand, PortActivity, ServerEvent, StateScope, StreamKind, StreamParams, SurfaceFit,
-    SurfaceRefusal, WS_BEARER_PROTOCOL_PREFIX, WS_CLOSE_REVOKED, WS_SUBPROTOCOL,
+    ClientCommand, PortActivity, ServerEvent, SpectrumOverlap, StateScope, StreamKind,
+    StreamParams, SurfaceFit, SurfaceRefusal, WEBTRANSPORT_LENGTH_BYTES, WEBTRANSPORT_PATH,
+    WS_BEARER_PROTOCOL_PREFIX, WS_CLOSE_REVOKED, WS_SUBPROTOCOL,
 };
 
 #[cfg(test)]
@@ -414,6 +382,7 @@ mod contract_tests {
                 fps: 20,
                 bins: 512,
                 spectrum: false,
+                ..Default::default()
             },
         };
         let json = serde_json::to_string(&cmd).unwrap();
@@ -553,77 +522,6 @@ mod contract_tests {
     }
 
     #[test]
-    fn channel_params_are_adjacently_tagged() {
-        let params = ChannelParams::Ssb(SsbParams {
-            sideband: Sideband::Lsb,
-            bandwidth_hz: 2_400.0,
-        });
-        let json = serde_json::to_value(&params).unwrap();
-        assert_eq!(json["type"], "ssb");
-        assert_eq!(json["settings"]["sideband"], "lsb");
-        assert_eq!(json["settings"]["bandwidth_hz"], 2_400.0);
-
-        let back: ChannelParams = serde_json::from_value(json).unwrap();
-        assert_eq!(back, params);
-    }
-
-    #[test]
-    fn channel_params_default_from_empty_settings() {
-        for (json, expected) in [
-            (
-                r#"{"type":"nfm","settings":{}}"#,
-                ChannelParams::Nfm(NfmParams::default()),
-            ),
-            (
-                r#"{"type":"selcall","settings":{}}"#,
-                ChannelParams::Selcall(SelcallParams::default()),
-            ),
-            (
-                r#"{"type":"am","settings":{}}"#,
-                ChannelParams::Am(AmParams::default()),
-            ),
-            (
-                r#"{"type":"ssb","settings":{}}"#,
-                ChannelParams::Ssb(SsbParams::default()),
-            ),
-            (
-                r#"{"type":"wfm","settings":{}}"#,
-                ChannelParams::Wfm(WfmParams::default()),
-            ),
-            (
-                r#"{"type":"freedv","settings":{}}"#,
-                ChannelParams::Freedv(FreeDvParams::default()),
-            ),
-        ] {
-            let parsed: ChannelParams = serde_json::from_str(json).unwrap();
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.type_id(), expected.type_id());
-        }
-
-        let nfm: ChannelParams = serde_json::from_str(r#"{"type":"nfm","settings":{}}"#).unwrap();
-        assert_eq!(
-            nfm,
-            ChannelParams::Nfm(NfmParams {
-                bandwidth_hz: 12_500.0,
-                tone_mode: NfmToneMode::Off,
-                ctcss_hz: None,
-                dcs_code: None,
-                scrambler_mode: NfmScramblerMode::default(),
-                inversion_hz: None,
-                compander: false,
-            })
-        );
-        let ssb: ChannelParams = serde_json::from_str(r#"{"type":"ssb","settings":{}}"#).unwrap();
-        assert_eq!(
-            ssb,
-            ChannelParams::Ssb(SsbParams {
-                sideband: Sideband::Usb,
-                bandwidth_hz: 2_700.0,
-            })
-        );
-    }
-
-    #[test]
     fn a_legacy_audio_chain_keeps_its_blanker_and_drops_the_rest() {
         let json = r#"{"params":{"type":"am","settings":{}},"audio":{"blanker":{"enabled":true,"threshold":7.0},"agc":"fast"}}"#;
         let settings: ChannelSettings = serde_json::from_str(json).unwrap();
@@ -644,33 +542,6 @@ mod contract_tests {
         let json = r#"{"params":{"type":"ssb","settings":{}}}"#;
         let settings: ChannelSettings = serde_json::from_str(json).unwrap();
         assert_eq!(settings.blanker, NoiseBlankerSettings::default());
-    }
-
-    #[test]
-    fn channel_settings_default_to_the_mode_home_and_no_squelch() {
-        let json = r#"{"params":{"type":"adsb","settings":{}}}"#;
-        let adsb: ChannelSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            adsb.frequency_hz,
-            home_frequency_hz("adsb").expect("a home")
-        );
-
-        let json = r#"{"params":{"type":"wfm","settings":{"deemphasis_us":75.0}}}"#;
-        let settings: ChannelSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            home_frequency_hz("wfm"),
-            None,
-            "wfm sits anywhere in the band"
-        );
-        assert_eq!(settings.frequency_hz, DEFAULT_FREQUENCY_HZ);
-        assert_eq!(settings.squelch, Squelch::Off);
-        assert_eq!(
-            settings.params,
-            ChannelParams::Wfm(WfmParams {
-                deemphasis_us: 75.0,
-                stereo: true,
-            })
-        );
     }
 
     #[test]
@@ -724,36 +595,6 @@ mod contract_tests {
         assert!(Squelch::Auto { margin_db: 8.0 }.validate().is_ok());
         assert!(Squelch::Auto { margin_db: 1.0 }.validate().is_err());
         assert!(Squelch::Auto { margin_db: 41.0 }.validate().is_err());
-    }
-
-    #[test]
-    fn numeric_settings_are_held_to_the_limits_their_decoder_publishes() {
-        let mut morse = ChannelSettings::default_for("morse").expect("morse");
-        assert!(morse.check_limits().is_ok());
-        morse.params = ChannelParams::Morse(MorseParams {
-            bandwidth_hz: 10.0,
-            wpm: None,
-        });
-        let error = morse.check_limits().expect_err("10 Hz is too narrow");
-        assert!(error.contains("bandwidth_hz"), "{error}");
-        morse.params = ChannelParams::Morse(MorseParams {
-            bandwidth_hz: 400.0,
-            wpm: Some(200.0),
-        });
-        assert!(morse.check_limits().is_err());
-        let gated = ChannelSettings {
-            squelch: Squelch::Auto { margin_db: 0.5 },
-            ..ChannelSettings::default_for("adsb").expect("adsb")
-        };
-        assert!(gated.check_limits().is_err());
-        for descriptor_type in ["nfm", "ssb", "rtty", "gnss", "vor", "ident", "wspr"] {
-            let limits = param_limits(descriptor_type);
-            assert!(!limits.is_empty(), "{descriptor_type} publishes limits");
-            assert!(
-                limits.iter().all(|limit| limit.min < limit.max),
-                "{descriptor_type}"
-            );
-        }
     }
 
     #[test]
@@ -843,7 +684,7 @@ mod contract_tests {
 
         info.audio_recordings = vec![AudioRecordingStatus {
             node: "rec".to_owned(),
-            fx: vec!["fx".to_owned()],
+            fx: Some("fx".to_owned()),
             file: "ch_1_3_20260815T120000Z.wav".to_owned(),
             started_at: "2026-08-15T12:00:00Z".to_owned(),
             channels: 1,
@@ -853,158 +694,11 @@ mod contract_tests {
         }];
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["audio_recordings"][0]["frames"], 48_000);
-        assert_eq!(json["audio_recordings"][0]["fx"][0], "fx");
+        assert_eq!(json["audio_recordings"][0]["fx"], "fx");
         assert_eq!(json["audio_recordings"][0]["node"], "rec");
         assert!(json["audio_recordings"][0].get("error").is_none());
         let back: ChannelInfo = serde_json::from_value(json).unwrap();
         assert_eq!(back, info);
-    }
-
-    #[test]
-    fn dab_transmission_mode_defaults_and_round_trips() {
-        let old: DabParams = serde_json::from_str(r#"{"mode":"dab_plus","service_id":49569}"#)
-            .expect("old settings");
-        assert_eq!(old.transmission_mode, DabTransmissionMode::I);
-        for (mode, name) in [
-            (DabTransmissionMode::Auto, "auto"),
-            (DabTransmissionMode::I, "i"),
-            (DabTransmissionMode::Ii, "ii"),
-            (DabTransmissionMode::Iii, "iii"),
-            (DabTransmissionMode::Iv, "iv"),
-        ] {
-            let params = DabParams {
-                transmission_mode: mode,
-                ..old
-            };
-            let json = serde_json::to_value(params).expect("serialized settings");
-            assert_eq!(json["transmission_mode"], name);
-            assert_eq!(
-                serde_json::from_value::<DabParams>(json).expect("settings"),
-                params
-            );
-        }
-        assert!(serde_json::from_str::<DabParams>(r#"{"transmission_mode":"v"}"#).is_err());
-    }
-
-    #[test]
-    fn broadcast_status_carries_the_detected_dab_mode() {
-        let status = BroadcastStatus {
-            transmission_mode: Some(DabTransmissionMode::Iii),
-            ..BroadcastStatus::default()
-        };
-        let json = serde_json::to_value(&status).expect("status");
-        assert_eq!(json["transmission_mode"], "iii");
-        let old: BroadcastStatus = serde_json::from_str(
-            r#"{"system":"dab","locked":true,"snr_db":9.0,"frequency_error_hz":-120.0}"#,
-        )
-        .expect("old status");
-        assert_eq!(old.transmission_mode, None);
-    }
-
-    #[test]
-    fn decoder_params_default_from_empty_settings() {
-        use channel::{
-            AcarsParams, AdsbParams, AisParams, AprsParams, DabParams, DatvParams, DrmParams,
-            GnssParams, MorseParams, NavtexParams, PocsagParams, PskBaud, PskParams,
-            RadioClockParams, RttyParams, WsjtParams, WsprParams,
-        };
-        for (json, expected) in [
-            (
-                r#"{"type":"pocsag","settings":{}}"#,
-                ChannelParams::Pocsag(PocsagParams::default()),
-            ),
-            (
-                r#"{"type":"adsb","settings":{}}"#,
-                ChannelParams::Adsb(AdsbParams::default()),
-            ),
-            (
-                r#"{"type":"ais","settings":{}}"#,
-                ChannelParams::Ais(AisParams::default()),
-            ),
-            (
-                r#"{"type":"aprs","settings":{}}"#,
-                ChannelParams::Aprs(AprsParams::default()),
-            ),
-            (
-                r#"{"type":"rtty","settings":{}}"#,
-                ChannelParams::Rtty(RttyParams::default()),
-            ),
-            (
-                r#"{"type":"morse","settings":{}}"#,
-                ChannelParams::Morse(MorseParams::default()),
-            ),
-            (
-                r#"{"type":"navtex","settings":{}}"#,
-                ChannelParams::Navtex(NavtexParams::default()),
-            ),
-            (
-                r#"{"type":"acars","settings":{}}"#,
-                ChannelParams::Acars(AcarsParams::default()),
-            ),
-            (
-                r#"{"type":"ft8","settings":{}}"#,
-                ChannelParams::Ft8(WsjtParams::default()),
-            ),
-            (
-                r#"{"type":"ft4","settings":{}}"#,
-                ChannelParams::Ft4(WsjtParams::default()),
-            ),
-            (
-                r#"{"type":"psk","settings":{}}"#,
-                ChannelParams::Psk(PskParams::default()),
-            ),
-            (
-                r#"{"type":"psk","settings":{"baud":"psk250"}}"#,
-                ChannelParams::Psk(PskParams {
-                    baud: PskBaud::Psk250,
-                    invert: false,
-                }),
-            ),
-            (
-                r#"{"type":"wspr","settings":{}}"#,
-                ChannelParams::Wspr(WsprParams::default()),
-            ),
-            (
-                r#"{"type":"dab","settings":{}}"#,
-                ChannelParams::Dab(DabParams::default()),
-            ),
-            (
-                r#"{"type":"datv","settings":{}}"#,
-                ChannelParams::Datv(DatvParams::default()),
-            ),
-            (
-                r#"{"type":"dvbt","settings":{}}"#,
-                ChannelParams::Dvbt(crate::DvbtParams::default()),
-            ),
-            (
-                r#"{"type":"drm","settings":{}}"#,
-                ChannelParams::Drm(DrmParams::default()),
-            ),
-            (
-                r#"{"type":"radio_clock","settings":{}}"#,
-                ChannelParams::RadioClock(RadioClockParams::default()),
-            ),
-            (
-                r#"{"type":"gnss","settings":{}}"#,
-                ChannelParams::Gnss(GnssParams::default()),
-            ),
-        ] {
-            let parsed: ChannelParams = serde_json::from_str(json).unwrap();
-            assert_eq!(parsed, expected, "{json}");
-            assert_eq!(parsed.type_id(), expected.type_id());
-        }
-
-        let rtty: ChannelParams = serde_json::from_str(r#"{"type":"rtty","settings":{}}"#).unwrap();
-        assert_eq!(
-            rtty,
-            ChannelParams::Rtty(RttyParams {
-                baud: 45.45,
-                shift_hz: 170.0,
-                stop_bits: channel::RttyStopBits::OneAndHalf,
-                invert: false,
-                unshift_on_space: true,
-            })
-        );
     }
 
     #[test]
@@ -1017,13 +711,10 @@ mod contract_tests {
             channel: 4,
             at: "2026-08-09T12:00:00Z".to_owned(),
             freq_hz: 162_025_000.0,
-            event: DecoderEvent::Ais(decode::AisMessage {
-                mmsi: 211_234_560,
-                msg_type: 1,
-                ais_channel: 'B',
-                nmea: "!AIVDM,1,1,,B,test,0*00".to_owned(),
-                ..decode::AisMessage::default()
-            }),
+            event: DecoderEvent::tagged(
+                EventKind::named("probe"),
+                &serde_json::json!({ "id": 211_234_560 }),
+            ),
             view: None,
         };
         let global = serde_json::json!({ "type": "Decoded", "data": record });
@@ -1039,7 +730,10 @@ mod contract_tests {
         };
         let json = serde_json::to_value(&fed).unwrap();
         assert_eq!(json["type"], "SinkUpdate");
-        assert_eq!(json["data"]["update"]["records"][0]["event"]["kind"], "ais");
+        assert_eq!(
+            json["data"]["update"]["records"][0]["event"]["kind"],
+            "probe"
+        );
         let back: ServerEvent = serde_json::from_value(json).unwrap();
         assert_eq!(back, fed);
 
@@ -1061,25 +755,25 @@ mod contract_tests {
         assert!(back.emits.is_empty());
         assert_eq!(back.calls, None);
         assert!(!back.has_events());
-        assert!(!back.can_transmit);
 
         json["has_audio"] = serde_json::json!(false);
-        json["emits"] = serde_json::json!(["tone", "scrambler"]);
+        json["emits"] = serde_json::json!(["probe", "beacon"]);
         json["calls"] = serde_json::json!("squelch");
-        json["can_transmit"] = serde_json::json!(true);
         let back: ChannelDescriptor = serde_json::from_value(json).unwrap();
         assert!(!back.has_audio);
-        assert_eq!(back.emits, vec![EventKind::Tone, EventKind::Scrambler]);
+        assert_eq!(
+            back.emits,
+            vec![EventKind::named("probe"), EventKind::named("beacon")]
+        );
         assert_eq!(back.calls, Some(CallGate::Squelch));
         assert!(back.has_events());
-        assert!(back.can_transmit);
     }
 
     #[test]
     fn channel_descriptor_emits_and_calls_round_trip() {
         let descriptor = ChannelDescriptor {
-            type_id: "dmr".to_owned(),
-            emits: vec![EventKind::Dv],
+            type_id: "probe".to_owned(),
+            emits: vec![EventKind::DV],
             calls: Some(CallGate::Frames),
             ..ChannelDescriptor::default()
         };
@@ -1099,7 +793,7 @@ mod contract_tests {
         DeviceSet {
             id: 1,
             device: DeviceInfo {
-                driver: "virtual".to_owned(),
+                driver: DeviceBackend::VIRTUAL,
                 key: "band".to_owned(),
                 label: "Test band".to_owned(),
                 serial: None,
@@ -1130,6 +824,7 @@ mod contract_tests {
                 retune_keeps_phase: false,
                 rx_inputs: Vec::new(),
                 clean_fraction: None,
+                bank: None,
             },
             settings: DeviceSettings::default(),
             status: DeviceSetStatus::Running,
@@ -1141,7 +836,8 @@ mod contract_tests {
             refused: None,
             recording: None,
             network_export: None,
-            time_machine: None,
+            transmit: None,
+            pre_roll: None,
             scanners: Vec::new(),
             hunts: Vec::new(),
             playback: None,
@@ -1149,6 +845,9 @@ mod contract_tests {
             virtual_lanes: Vec::new(),
             held: Vec::new(),
             loss: None,
+            radio_use: crate::RadioUse::Receive,
+            uses: vec![crate::RadioUse::Receive],
+            activity: crate::RadioActivity::Receiving,
         }
     }
 
@@ -1331,19 +1030,19 @@ mod contract_tests {
     }
 
     #[test]
-    fn a_time_machine_reports_its_window_and_only_names_a_capture_while_one_runs() {
+    fn a_pre_roll_reports_its_window_and_only_names_a_capture_while_one_runs() {
         let mut set = sample_device_set();
         assert!(
             serde_json::to_value(&set)
                 .unwrap()
-                .get("time_machine")
+                .get("pre_roll")
                 .is_none()
         );
 
-        set.time_machine = Some(TimeMachineStatus {
-            node: "history".to_owned(),
+        set.pre_roll = Some(PreRollStatus {
+            node: "rec".to_owned(),
             stream: 0,
-            history_seconds: 10,
+            pre_roll_s: 10,
             sample_rate: 2_048_000,
             center_hz: 100_000_000,
             held_samples: 10_240_000,
@@ -1353,35 +1052,41 @@ mod contract_tests {
             error: None,
         });
         let mut json = serde_json::to_value(&set).unwrap();
-        assert_eq!(json["time_machine"]["held_samples"], 10_240_000);
-        assert!(json["time_machine"].get("capture").is_none());
+        assert_eq!(json["pre_roll"]["held_samples"], 10_240_000);
+        assert!(json["pre_roll"].get("capture").is_none());
         assert_eq!(
             serde_json::from_value::<DeviceSet>(json.clone()).unwrap(),
             set
         );
         assert_eq!(
-            set.time_machine.as_ref().unwrap().held_seconds(),
+            set.pre_roll.as_ref().unwrap().held_seconds(),
             5.0,
             "the window reads in seconds, not samples"
         );
 
-        json.as_object_mut().unwrap().remove("time_machine");
+        json.as_object_mut().unwrap().remove("pre_roll");
         assert_eq!(
-            serde_json::from_value::<DeviceSet>(json)
-                .unwrap()
-                .time_machine,
+            serde_json::from_value::<DeviceSet>(json).unwrap().pre_roll,
             None
         );
     }
 
     #[test]
-    fn a_time_machine_node_defaults_its_window() {
-        let node: TimeMachineNode = serde_json::from_str("{}").unwrap();
-        assert_eq!(node.history_seconds, DEFAULT_TIME_MACHINE_SECONDS);
-        assert!(node.valid());
-        assert_eq!(
-            serde_json::to_value(TimeMachineAction::Capture).unwrap(),
-            "capture"
+    fn a_recorder_records_from_the_press_until_it_is_given_a_pre_roll() {
+        let plain: RecorderNode = serde_json::from_str("{}").unwrap();
+        assert_eq!(plain.pre_roll_s, 0);
+        assert!(plain.valid());
+        let held = RecorderNode {
+            recording: false,
+            pre_roll_s: DEFAULT_PRE_ROLL_S,
+        };
+        assert!(held.valid());
+        assert!(
+            !RecorderNode {
+                recording: false,
+                pre_roll_s: MAX_PRE_ROLL_S + 1,
+            }
+            .valid()
         );
     }
 
@@ -1409,7 +1114,10 @@ mod contract_tests {
             current_snr_db: Some(21.5),
             sweeps: 4,
             hits: 9,
+            round_ms: Some(420),
             hardware_sweep: false,
+            live: false,
+            heard: Vec::new(),
             error: None,
         }];
         let mut json = serde_json::to_value(&set).unwrap();
@@ -1438,7 +1146,6 @@ mod contract_tests {
             },
             "the decoder comes from the control wire, never from the settings"
         );
-        assert_eq!(settings.dwell_ms, 250);
         assert_eq!(settings.resume_ms, 1_500);
         assert_eq!(settings.hold_ms, 5_000);
         assert_eq!(settings.measure_bw_hz, None);
@@ -1456,6 +1163,10 @@ mod contract_tests {
         assert_eq!(
             serde_json::to_value(scan::ScanAction::Skip).unwrap(),
             "skip"
+        );
+        assert_eq!(
+            serde_json::to_value(scan::ScanAction::Jump { hz: 118.1e6 }).unwrap(),
+            serde_json::json!({"jump": {"hz": 118.1e6}})
         );
     }
 
@@ -1543,7 +1254,10 @@ mod contract_tests {
                 current_snr_db: None,
                 sweeps: 0,
                 hits: 0,
+                round_ms: None,
                 hardware_sweep: false,
+                live: false,
+                heard: Vec::new(),
                 error: None,
             }),
         };

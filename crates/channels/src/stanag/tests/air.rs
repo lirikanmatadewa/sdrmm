@@ -1,8 +1,9 @@
+use crate::stanag::StanagInterleave;
+use crate::stanag::StanagModem;
+use crate::stanag::StanagRate;
 use num_complex::Complex;
-use sdrmm_wire::{StanagInterleave, StanagModem, StanagRate};
 
 use super::{identify, run};
-use crate::ChannelRx;
 
 fn ci16_le(bytes: &[u8]) -> Vec<Complex<f32>> {
     bytes
@@ -18,12 +19,12 @@ fn ci16_le(bytes: &[u8]) -> Vec<Complex<f32>> {
         .collect()
 }
 
-const fn rate(bps: u16, interleave: StanagInterleave) -> Option<StanagRate> {
-    Some(StanagRate {
+const fn rate(bps: u16, interleave: StanagInterleave) -> StanagRate {
+    StanagRate {
         bps,
         interleave,
         voice: false,
-    })
+    }
 }
 
 struct Recording {
@@ -46,17 +47,17 @@ const RECORDINGS: &[Recording] = &[
     Recording {
         data: include_bytes!("../../../../../fixtures/stanag/stanag_110a_600s_9k6.sigmf-data"),
         modem: StanagModem::MilStd110a,
-        rate: rate(600, StanagInterleave::Short),
+        rate: Some(rate(600, StanagInterleave::Short)),
     },
     Recording {
         data: include_bytes!("../../../../../fixtures/stanag/stanag_110a_2400l_9k6.sigmf-data"),
         modem: StanagModem::MilStd110a,
-        rate: rate(2_400, StanagInterleave::Long),
+        rate: Some(rate(2_400, StanagInterleave::Long)),
     },
     Recording {
         data: include_bytes!("../../../../../fixtures/stanag/stanag_110a_150l_9k6.sigmf-data"),
         modem: StanagModem::MilStd110a,
-        rate: rate(150, StanagInterleave::Long),
+        rate: Some(rate(150, StanagInterleave::Long)),
     },
     Recording {
         data: include_bytes!("../../../../../fixtures/stanag/stanag_4539_9k6.sigmf-data"),
@@ -142,79 +143,79 @@ const LIBRARY: &[Sample] = &[
     (
         "MIL188-110A_75S",
         Some(StanagModem::MilStd110a),
-        rate(75, StanagInterleave::Short),
+        Some(rate(75, StanagInterleave::Short)),
         &[],
     ),
     (
         "MIL188-110A_75L",
         Some(StanagModem::MilStd110a),
-        rate(75, StanagInterleave::Long),
+        Some(rate(75, StanagInterleave::Long)),
         &[],
     ),
     (
         "150S",
         Some(StanagModem::MilStd110a),
-        rate(150, StanagInterleave::Short),
+        Some(rate(150, StanagInterleave::Short)),
         &[],
     ),
     (
         "150L",
         Some(StanagModem::MilStd110a),
-        rate(150, StanagInterleave::Long),
+        Some(rate(150, StanagInterleave::Long)),
         &[],
     ),
     (
         "MIL188-110A_300S",
         Some(StanagModem::MilStd110a),
-        rate(300, StanagInterleave::Short),
+        Some(rate(300, StanagInterleave::Short)),
         &[],
     ),
     (
         "MIL188-110A_300L",
         Some(StanagModem::MilStd110a),
-        rate(300, StanagInterleave::Long),
+        Some(rate(300, StanagInterleave::Long)),
         &[],
     ),
     (
         "MIL188-110A_600S",
         Some(StanagModem::MilStd110a),
-        rate(600, StanagInterleave::Short),
+        Some(rate(600, StanagInterleave::Short)),
         &[],
     ),
     (
         "MIL188-110A_600L",
         Some(StanagModem::MilStd110a),
-        rate(600, StanagInterleave::Long),
+        Some(rate(600, StanagInterleave::Long)),
         &[],
     ),
     (
         "MIL188-110A_1200S",
         Some(StanagModem::MilStd110a),
-        rate(1_200, StanagInterleave::Short),
+        Some(rate(1_200, StanagInterleave::Short)),
         &[],
     ),
     (
         "MIL188-110A_1200L",
         Some(StanagModem::MilStd110a),
-        rate(1_200, StanagInterleave::Long),
+        Some(rate(1_200, StanagInterleave::Long)),
         &[],
     ),
     (
         "MIL188-110A_2400S",
         Some(StanagModem::MilStd110a),
-        rate(2_400, StanagInterleave::Short),
+        Some(rate(2_400, StanagInterleave::Short)),
         &[],
     ),
     (
         "MIL188-110A_2400L",
         Some(StanagModem::MilStd110a),
-        rate(2_400, StanagInterleave::Long),
+        Some(rate(2_400, StanagInterleave::Long)),
         &[],
     ),
     (
         "MIL188-110A_4800_No_Interleave",
         Some(StanagModem::MilStd110a),
-        rate(4_800, StanagInterleave::Zero),
+        Some(rate(4_800, StanagInterleave::Zero)),
         &[],
     ),
     ("Mil-188-110a", Some(StanagModem::MilStd110a), None, &[]),
@@ -301,9 +302,8 @@ const LIBRARY: &[Sample] = &[
     ("Stanag4481", None, None, &[]),
 ];
 
-fn audio(path: &std::path::Path) -> Vec<Complex<f32>> {
-    std::fs::read(path)
-        .unwrap()
+fn audio(dir: &std::path::Path, stem: &str) -> Vec<Complex<f32>> {
+    sdrmm_test_support::reference_data::bytes(dir, &format!("{stem}.f32"))
         .as_chunks::<4>()
         .0
         .iter()
@@ -312,7 +312,7 @@ fn audio(path: &std::path::Path) -> Vec<Complex<f32>> {
 }
 
 fn expected(
-    reports: &[sdrmm_wire::StanagReport],
+    reports: &[crate::stanag::StanagReport],
     modem: Option<StanagModem>,
     rate: Option<StanagRate>,
     also: &[StanagModem],
@@ -333,11 +333,13 @@ fn expected(
 #[test]
 #[ignore = "needs STANAG_SIGID_DIR=<sigidwiki samples as 9.6 kHz mono f32le, one <stem>.f32 each>"]
 fn names_the_sigidwiki_library() {
-    let dir = std::path::PathBuf::from(std::env::var("STANAG_SIGID_DIR").unwrap());
-    let window = usize::from(sdrmm_wire::STANAG_WINDOW_S) * 9_600;
+    let Some(dir) = sdrmm_test_support::reference_data::stanag_sigid_dir() else {
+        return;
+    };
+    let window = usize::from(crate::stanag::STANAG_WINDOW_S) * 9_600;
     let mut misses = Vec::new();
     for &(stem, modem, rate, also) in LIBRARY {
-        let iq = audio(&dir.join(format!("{stem}.f32")));
+        let iq = audio(&dir, stem);
         let mut channel = super::channel();
         let reports = run(&mut channel, &iq);
         let ok = if iq.len() < window {
@@ -352,7 +354,7 @@ fn names_the_sigidwiki_library() {
         println!(
             "{stem:<44} {:<4} rejected {:<3} {}",
             if ok { "ok" } else { "MISS" },
-            channel.rejected(),
+            channel.losses().rejected(),
             seen.join(", ")
         );
         if !ok {

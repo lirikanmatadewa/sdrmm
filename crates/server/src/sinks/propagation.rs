@@ -1,10 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use sdrmm_wire::{
     DecodedRecord, LatLon, PropagationCell, PropagationNode, PropagationPath, PropagationSummary,
-    PropagationView,
-    geo::distance_m,
-    present::{Spot, grid_lat_lon, square_of},
+    PropagationView, geo::distance_m, geo::grid_lat_lon, geo::square_of, present::Spot,
 };
 
 pub(crate) const EARTH_RADIUS_KM: f64 = 6_371.0;
@@ -187,7 +185,7 @@ impl CellSum {
             best_snr_db: self.best_snr_db.unwrap_or_default(),
             measured_muf3000_mhz: self.muf,
             median_distance_km: median(self.distances),
-            last_seen: self.last.map(|(_, at)| at).unwrap_or_default(),
+            last_seen: self.last.map_or_default(|(_, at)| at),
         }
     }
 }
@@ -201,7 +199,7 @@ fn median(mut values: Vec<f64>) -> f64 {
     if values.len() % 2 == 1 {
         values[middle]
     } else {
-        (values[middle - 1] + values[middle]) / 2.0
+        f64::midpoint(values[middle - 1], values[middle])
     }
 }
 
@@ -210,13 +208,34 @@ pub(crate) fn cells(
     half_life_minutes: u32,
     now_ms: i64,
 ) -> Vec<PropagationCell> {
+    gather(observations, half_life_minutes, now_ms, |observation| {
+        &observation.control
+    })
+}
+
+pub(crate) fn stations(
+    observations: &[Observation],
+    half_life_minutes: u32,
+    now_ms: i64,
+) -> Vec<PropagationCell> {
+    gather(observations, half_life_minutes, now_ms, |observation| {
+        std::slice::from_ref(&observation.heard.from)
+    })
+}
+
+fn gather(
+    observations: &[Observation],
+    half_life_minutes: u32,
+    now_ms: i64,
+    points: impl Fn(&Observation) -> &[LatLon],
+) -> Vec<PropagationCell> {
     let mut sums: BTreeMap<String, CellSum> = BTreeMap::new();
     for observation in observations {
         let weight = decay_weight((now_ms - observation.heard.at_ms) as f64, half_life_minutes);
         if weight <= 0.0 {
             continue;
         }
-        for point in &observation.control {
+        for point in points(observation) {
             sums.entry(square_of(*point))
                 .or_default()
                 .add(observation, weight);
@@ -292,7 +311,7 @@ pub(crate) fn summary(observations: &[Observation]) -> PropagationSummary {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Propagation {
-    heard: Vec<Heard>,
+    heard: VecDeque<Heard>,
     keys: HashSet<String>,
     cleared_ms: i64,
     pub settings: PropagationNode,
@@ -307,8 +326,9 @@ impl Propagation {
         }
         let at = self.heard.partition_point(|held| held.at_ms <= heard.at_ms);
         self.heard.insert(at, heard);
-        if self.heard.len() > OBSERVATION_CAPACITY {
-            let gone = self.heard.remove(0);
+        if self.heard.len() > OBSERVATION_CAPACITY
+            && let Some(gone) = self.heard.pop_front()
+        {
             self.keys.remove(&gone.key);
         }
         self.changed = true;
@@ -343,6 +363,7 @@ impl Propagation {
             .collect();
         PropagationView {
             cells: cells(&observations, half_life, now_ms),
+            stations: stations(&observations, half_life, now_ms),
             paths: if self.settings.show_paths {
                 paths(&observations, receiver, half_life, now_ms)
             } else {

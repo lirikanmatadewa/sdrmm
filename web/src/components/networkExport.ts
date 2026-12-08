@@ -1,5 +1,4 @@
 import { nodeAction } from "../lib/api";
-import { pushToast } from "../lib/toasts";
 import type { NetworkExportAction, NetworkExportStatus } from "../lib/types";
 
 export type NetworkExportControl =
@@ -28,6 +27,13 @@ export function channelExportSource(
     : { running: set.status === "running", active: channel.network_export };
 }
 
+/** A stream a node makes itself, such as an encoder's baseband: running while it is wired. */
+export function nodeExportSource(
+  stream: { network_export?: NetworkExportStatus | null } | null,
+): NetworkExportSource {
+  return { running: true, active: stream?.network_export };
+}
+
 export function deriveNetworkExportControl(
   source: NetworkExportSource | null,
   node: string,
@@ -47,12 +53,10 @@ export function deriveNetworkExportControl(
 export function networkExportMutationOptions(
   node: string,
   request: typeof nodeAction = nodeAction,
-  notify: (message: string) => void = pushToast,
 ) {
   return {
     mutationFn: (action: NetworkExportAction) =>
       request(node, { action: "network_export", with: action }),
-    onError: (error: Error) => notify(error.message),
   };
 }
 

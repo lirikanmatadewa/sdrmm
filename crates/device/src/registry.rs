@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 
-use sdrmm_wire::DeviceInfo;
+use sdrmm_wire::{
+    BackendSpec, CheckStatus, DeviceBackend, DeviceInfo, DoctorCheck, UnreachedRadio, UsbIdentity,
+};
 
 use crate::{DeviceDriver, DeviceError, SdrDevice};
 
 #[derive(Default)]
 pub struct DeviceRegistry {
     drivers: Vec<(u8, Box<dyn DeviceDriver>)>,
+    checks: Vec<DoctorCheck>,
 }
 
 impl DeviceRegistry {
@@ -20,8 +23,82 @@ impl DeviceRegistry {
     }
 
     #[must_use]
-    pub fn driver_ids(&self) -> Vec<(u8, &'static str)> {
+    pub fn driver_ids(&self) -> Vec<(u8, DeviceBackend)> {
         self.drivers.iter().map(|(p, d)| (*p, d.id())).collect()
+    }
+
+    /// Every registered backend's spec, the highest priority first, one per backend.
+    #[must_use]
+    pub fn specs(&self) -> Vec<BackendSpec> {
+        let mut ranked: Vec<&(u8, Box<dyn DeviceDriver>)> = self.drivers.iter().collect();
+        ranked.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+        let mut specs: Vec<BackendSpec> = Vec::new();
+        for (_, driver) in ranked {
+            let spec = driver.spec();
+            if !specs.iter().any(|known| known.backend == spec.backend) {
+                specs.push(spec);
+            }
+        }
+        specs
+    }
+
+    #[must_use]
+    pub fn spec(&self, backend: DeviceBackend) -> Option<BackendSpec> {
+        self.specs()
+            .into_iter()
+            .find(|spec| spec.backend == backend)
+    }
+
+    /// The USB devices the drivers speak to, the winning driver's name first where two claim one.
+    #[must_use]
+    pub fn usb_identities(&self) -> Vec<UsbIdentity> {
+        self.specs().into_iter().flat_map(|spec| spec.usb).collect()
+    }
+
+    /// A finding about how the registry was built, such as a plugin that did not load, reported
+    /// with the drivers' own health.
+    pub fn add_check(&mut self, check: DoctorCheck) {
+        self.checks.push(check);
+    }
+
+    #[must_use]
+    pub fn health(&self) -> Vec<DoctorCheck> {
+        self.checks
+            .iter()
+            .cloned()
+            .chain(
+                self.drivers
+                    .iter()
+                    .filter_map(|(_, driver)| driver.health()),
+            )
+            .collect()
+    }
+
+    /// The radios in `attached` (vendor, product) whose driver reports itself unready, so a
+    /// radio a missing vendor library hides is still shown, with the check that would fix it.
+    #[must_use]
+    pub fn unreached(&self, attached: &[(u16, u16)]) -> Vec<UnreachedRadio> {
+        let mut unreached: Vec<UnreachedRadio> = Vec::new();
+        for (_, driver) in &self.drivers {
+            let spec = driver.spec();
+            if unreached.iter().any(|radio| radio.backend == spec.backend) {
+                continue;
+            }
+            let Some(name) = attached_name(&spec.usb, attached) else {
+                continue;
+            };
+            let Some(mut check) = driver.health().filter(|c| c.status != CheckStatus::Ok) else {
+                continue;
+            };
+            check.status = CheckStatus::Fail;
+            check.detail = format!("{}\n{name} attached", check.detail);
+            unreached.push(UnreachedRadio {
+                backend: spec.backend,
+                name,
+                check,
+            });
+        }
+        unreached
     }
 
     #[must_use]
@@ -37,7 +114,7 @@ impl DeviceRegistry {
 
     /// What each driver finds and how long it takes, for reporting where a slow search goes.
     #[must_use]
-    pub fn probe_timings(&self) -> Vec<(&'static str, usize, std::time::Duration)> {
+    pub fn probe_timings(&self) -> Vec<(DeviceBackend, usize, std::time::Duration)> {
         self.drivers
             .iter()
             .map(|(_, driver)| {
@@ -49,7 +126,7 @@ impl DeviceRegistry {
     }
 
     fn collect(&self, probe: impl Fn(&dyn DeviceDriver) -> Vec<DeviceInfo>) -> Vec<DeviceInfo> {
-        let mut by_serial: HashMap<String, (u8, &'static str, Vec<DeviceInfo>)> = HashMap::new();
+        let mut by_serial: HashMap<String, (u8, DeviceBackend, Vec<DeviceInfo>)> = HashMap::new();
         let mut serialless: Vec<DeviceInfo> = Vec::new();
 
         for (priority, driver) in &self.drivers {
@@ -101,11 +178,41 @@ impl DeviceRegistry {
 
     #[must_use]
     pub fn resolve(&self, device_id: &str) -> Option<DeviceInfo> {
-        let (driver_id, key) = device_id.split_once(':')?;
+        let (driver_id, key) = split_device_id(device_id)?;
         self.drivers
             .iter()
             .filter(|(_, driver)| driver.id() == driver_id)
             .find_map(|(_, driver)| driver.resolve(key))
+    }
+
+    /// Every radio adopted by address, by device id.
+    #[must_use]
+    pub fn adopted(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .drivers
+            .iter()
+            .flat_map(|(_, driver)| {
+                let backend = driver.id();
+                driver
+                    .adopted()
+                    .into_iter()
+                    .map(move |key| format!("{backend}:{key}"))
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Drops a radio adopted by address. False when no driver adopted that id.
+    pub fn forget(&self, device_id: &str) -> bool {
+        let Some((driver_id, key)) = split_device_id(device_id) else {
+            return false;
+        };
+        self.drivers
+            .iter()
+            .filter(|(_, driver)| driver.id() == driver_id)
+            .fold(false, |forgot, (_, driver)| driver.forget(key) || forgot)
     }
 
     pub fn write_serial(
@@ -114,7 +221,7 @@ impl DeviceRegistry {
         serial: Option<&str>,
     ) -> Result<String, DeviceError> {
         let not_found = || DeviceError::NotFound(device_id.to_string());
-        let (driver_id, key) = device_id.split_once(':').ok_or_else(not_found)?;
+        let (driver_id, key) = split_device_id(device_id).ok_or_else(not_found)?;
         self.drivers
             .iter()
             .find(|(_, driver)| driver.id() == driver_id)
@@ -124,7 +231,7 @@ impl DeviceRegistry {
     }
 
     fn find(&self, device_id: &str) -> Option<(&dyn DeviceDriver, DeviceInfo)> {
-        let (driver_id, key) = device_id.split_once(':')?;
+        let (driver_id, key) = split_device_id(device_id)?;
         let matching = || {
             self.drivers
                 .iter()
@@ -143,6 +250,22 @@ impl DeviceRegistry {
     }
 }
 
+fn attached_name(identities: &[UsbIdentity], attached: &[(u16, u16)]) -> Option<String> {
+    identities
+        .iter()
+        .find(|identity| {
+            attached
+                .iter()
+                .any(|&(vendor, product)| identity.matches(vendor, product))
+        })
+        .map(|identity| identity.name.clone())
+}
+
+fn split_device_id(device_id: &str) -> Option<(DeviceBackend, &str)> {
+    let (driver, key) = device_id.split_once(':')?;
+    Some((DeviceBackend::parse(driver)?, key))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -153,13 +276,13 @@ mod tests {
     use crate::{RxSink, lock};
 
     struct Fake {
-        id: &'static str,
+        id: DeviceBackend,
         probed: Mutex<Vec<DeviceInfo>>,
         adopts: bool,
     }
 
     impl Fake {
-        fn new(id: &'static str, keys: &[&str]) -> Self {
+        fn new(id: DeviceBackend, keys: &[&str]) -> Self {
             Self {
                 id,
                 probed: Mutex::new(keys.iter().map(|key| info(id, key)).collect()),
@@ -167,7 +290,7 @@ mod tests {
             }
         }
 
-        fn adopting(id: &'static str) -> Self {
+        fn adopting(id: DeviceBackend) -> Self {
             Self {
                 id,
                 probed: Mutex::new(Vec::new()),
@@ -176,9 +299,9 @@ mod tests {
         }
     }
 
-    fn info(driver: &str, key: &str) -> DeviceInfo {
+    fn info(driver: DeviceBackend, key: &str) -> DeviceInfo {
         DeviceInfo {
-            driver: driver.to_string(),
+            driver,
             key: key.to_string(),
             label: format!("{driver} {key}"),
             serial: None,
@@ -187,7 +310,7 @@ mod tests {
     }
 
     impl DeviceDriver for Fake {
-        fn id(&self) -> &'static str {
+        fn id(&self) -> DeviceBackend {
             self.id
         }
 
@@ -242,6 +365,7 @@ mod tests {
                 retune_keeps_phase: false,
                 rx_inputs: Vec::new(),
                 clean_fraction: None,
+                bank: None,
             })
         }
 
@@ -261,7 +385,7 @@ mod tests {
         fn rx_stop(&mut self) {}
     }
 
-    fn registry(drivers: impl IntoIterator<Item = Fake>) -> DeviceRegistry {
+    fn registry<D: DeviceDriver + 'static>(drivers: impl IntoIterator<Item = D>) -> DeviceRegistry {
         let mut registry = DeviceRegistry::new();
         for driver in drivers {
             registry.register(10, Box::new(driver));
@@ -269,7 +393,7 @@ mod tests {
         registry
     }
 
-    fn serial_info(driver: &str, key: &str, serial: &str) -> DeviceInfo {
+    fn serial_info(driver: DeviceBackend, key: &str, serial: &str) -> DeviceInfo {
         DeviceInfo {
             serial: Some(serial.to_string()),
             ..info(driver, key)
@@ -278,12 +402,13 @@ mod tests {
 
     #[test]
     fn a_serial_goes_to_the_named_driver_which_may_refuse_it() {
-        let registry = registry([Fake::new("mock", &["one"])]);
+        let registry = registry([Fake::new(DeviceBackend::RTLSDR, &["one"])]);
         assert!(matches!(
-            registry.write_serial("mock:one", None),
-            Err(DeviceError::Unsupported(text)) if text == "mock radios keep their factory serial"
+            registry.write_serial("rtlsdr:one", None),
+            Err(DeviceError::Unsupported(text))
+                if text == "rtlsdr radios keep their factory serial"
         ));
-        for missing in ["other:one", "no-colon"] {
+        for missing in ["hackrf:one", "no-colon", "nosuch:one"] {
             assert!(matches!(
                 registry.write_serial(missing, Some("7")),
                 Err(DeviceError::NotFound(_))
@@ -292,63 +417,168 @@ mod tests {
     }
 
     #[test]
+    fn health_gathers_what_the_drivers_report_and_skips_the_quiet_ones() {
+        struct Ailing;
+
+        impl DeviceDriver for Ailing {
+            fn id(&self) -> DeviceBackend {
+                DeviceBackend::SDRPLAY
+            }
+
+            fn probe(&self) -> Vec<DeviceInfo> {
+                Vec::new()
+            }
+
+            fn open(&self, _info: &DeviceInfo) -> Result<Box<dyn SdrDevice>, DeviceError> {
+                Err(DeviceError::NotFound("ailing".to_string()))
+            }
+
+            fn health(&self) -> Option<DoctorCheck> {
+                Some(DoctorCheck {
+                    id: "ailing.library".to_string(),
+                    name: "Ailing SDK".to_string(),
+                    status: sdrmm_wire::CheckStatus::Warn,
+                    detail: "not installed".to_string(),
+                    hint: None,
+                })
+            }
+        }
+
+        let mut registry = DeviceRegistry::new();
+        registry.register(1, Box::new(Fake::new(DeviceBackend::RTLSDR, &["one"])));
+        registry.register(2, Box::new(Ailing));
+        let reported: Vec<String> = registry
+            .health()
+            .into_iter()
+            .map(|check| check.id)
+            .collect();
+        assert_eq!(reported, ["ailing.library"]);
+    }
+
+    struct Unready(CheckStatus);
+
+    impl DeviceDriver for Unready {
+        fn id(&self) -> DeviceBackend {
+            DeviceBackend::SDRPLAY
+        }
+
+        fn spec(&self) -> BackendSpec {
+            BackendSpec::bare(self.id()).usb([UsbIdentity::new(0x1df7, None, "SDRplay RSP")])
+        }
+
+        fn probe(&self) -> Vec<DeviceInfo> {
+            Vec::new()
+        }
+
+        fn open(&self, _info: &DeviceInfo) -> Result<Box<dyn SdrDevice>, DeviceError> {
+            Err(DeviceError::NotFound("unready".to_string()))
+        }
+
+        fn health(&self) -> Option<DoctorCheck> {
+            Some(DoctorCheck {
+                id: "sdrplay.api".to_string(),
+                name: "SDRplay API".to_string(),
+                status: self.0,
+                detail: "not installed".to_string(),
+                hint: Some("install it".to_string()),
+            })
+        }
+    }
+
+    #[test]
+    fn an_attached_radio_its_driver_cannot_reach_is_reported_as_a_fault() {
+        let registry = registry([Unready(CheckStatus::Warn)]);
+        let unreached = registry.unreached(&[(0x0bda, 0x2838), (0x1df7, 0x3010)]);
+        assert_eq!(unreached.len(), 1);
+        assert_eq!(unreached[0].backend, DeviceBackend::SDRPLAY);
+        assert_eq!(unreached[0].name, "SDRplay RSP");
+        assert_eq!(unreached[0].check.status, CheckStatus::Fail);
+        assert_eq!(
+            unreached[0].check.detail,
+            "not installed\nSDRplay RSP attached"
+        );
+    }
+
+    #[test]
+    fn a_ready_driver_or_an_empty_bus_reaches_everything() {
+        assert!(
+            registry([Unready(CheckStatus::Ok)])
+                .unreached(&[(0x1df7, 0x3010)])
+                .is_empty()
+        );
+        assert!(
+            registry([Unready(CheckStatus::Warn)])
+                .unreached(&[(0x0bda, 0x2838)])
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn open_finds_a_probed_device() {
-        let registry = registry([Fake::new("mock", &["one", "two"])]);
-        let (info, _) = registry.open("mock:two").expect("probed device");
-        assert_eq!(info.id(), "mock:two");
+        let registry = registry([Fake::new(DeviceBackend::RTLSDR, &["one", "two"])]);
+        let (info, _) = registry.open("rtlsdr:two").expect("probed device");
+        assert_eq!(info.id(), "rtlsdr:two");
     }
 
     #[test]
     fn a_key_no_probe_reports_is_not_found_unless_the_driver_adopts_it() {
-        let registry = registry([Fake::new("mock", &["one"])]);
+        let registry = registry([Fake::new(DeviceBackend::RTLSDR, &["one"])]);
         assert!(matches!(
-            registry.open("mock:missing"),
+            registry.open("rtlsdr:missing"),
             Err(DeviceError::NotFound(_))
         ));
-        assert!(registry.resolve("mock:missing").is_none());
+        assert!(registry.resolve("rtlsdr:missing").is_none());
     }
 
     #[test]
     fn an_adopted_key_opens_and_then_appears_in_the_probe() {
-        let registry = registry([Fake::adopting("net")]);
+        let registry = registry([Fake::adopting(DeviceBackend::RTLTCP)]);
         assert!(registry.probe_all().is_empty());
-        let (info, _) = registry.open("net:Host:1234").expect("adopted endpoint");
-        assert_eq!(info.id(), "net:host:1234", "the canonical key comes back");
+        let (info, _) = registry.open("rtltcp:Host:1234").expect("adopted endpoint");
+        assert_eq!(
+            info.id(),
+            "rtltcp:host:1234",
+            "the canonical key comes back"
+        );
         assert_eq!(
             registry
                 .probe_all()
                 .iter()
                 .map(DeviceInfo::id)
                 .collect::<Vec<_>>(),
-            vec!["net:host:1234".to_string()]
+            vec!["rtltcp:host:1234".to_string()]
         );
-        registry.open("net:host:1234").expect("now probed");
+        registry.open("rtltcp:host:1234").expect("now probed");
     }
 
     #[test]
     fn resolve_adopts_without_opening() {
-        let registry = registry([Fake::adopting("net")]);
-        let info = registry.resolve("net:HOST:1234").expect("adopted");
-        assert_eq!(info.id(), "net:host:1234");
+        let registry = registry([Fake::adopting(DeviceBackend::RTLTCP)]);
+        let info = registry.resolve("rtltcp:HOST:1234").expect("adopted");
+        assert_eq!(info.id(), "rtltcp:host:1234");
         assert_eq!(registry.probe_all().len(), 1);
-        assert!(registry.resolve("other:host:1234").is_none());
+        assert!(registry.resolve("hackrf:host:1234").is_none());
         assert!(registry.resolve("no-colon").is_none());
+        assert!(registry.resolve("nosuch:host").is_none());
     }
 
     #[test]
     fn a_probed_device_wins_over_an_adopting_driver_with_the_same_id() {
-        let registry = registry([Fake::adopting("mock"), Fake::new("mock", &["real"])]);
-        let (info, _) = registry.open("mock:real").expect("the probed one");
-        assert_eq!(info.label, "mock real");
+        let registry = registry([
+            Fake::adopting(DeviceBackend::RTLSDR),
+            Fake::new(DeviceBackend::RTLSDR, &["real"]),
+        ]);
+        let (info, _) = registry.open("rtlsdr:real").expect("the probed one");
+        assert_eq!(info.label, "rtlsdr real");
     }
 
     #[test]
     fn one_driver_can_expose_multiple_addresses_for_a_serial() {
         let variants = Fake {
-            id: "soapy",
+            id: DeviceBackend::SOAPY,
             probed: Mutex::new(vec![
-                serial_info("soapy", "123456@ST", "123456"),
-                serial_info("soapy", "123456@DT", "123456"),
+                serial_info(DeviceBackend::SOAPY, "123456@ST", "123456"),
+                serial_info(DeviceBackend::SOAPY, "123456@DT", "123456"),
             ]),
             adopts: false,
         };
@@ -367,16 +597,16 @@ mod tests {
     #[test]
     fn a_higher_priority_backend_still_wins_a_shared_serial() {
         let soapy = Fake {
-            id: "soapy",
+            id: DeviceBackend::SOAPY,
             probed: Mutex::new(vec![
-                serial_info("soapy", "123456@ST", "123456"),
-                serial_info("soapy", "123456@DT", "123456"),
+                serial_info(DeviceBackend::SOAPY, "123456@ST", "123456"),
+                serial_info(DeviceBackend::SOAPY, "123456@DT", "123456"),
             ]),
             adopts: false,
         };
         let native = Fake {
-            id: "native",
-            probed: Mutex::new(vec![serial_info("native", "123456", "123456")]),
+            id: DeviceBackend::HACKRF,
+            probed: Mutex::new(vec![serial_info(DeviceBackend::HACKRF, "123456", "123456")]),
             adopts: false,
         };
         let mut registry = DeviceRegistry::new();
@@ -389,7 +619,59 @@ mod tests {
                 .iter()
                 .map(DeviceInfo::id)
                 .collect::<Vec<_>>(),
-            vec!["native:123456"]
+            vec!["hackrf:123456"]
         );
+    }
+
+    struct Specced(BackendSpec);
+
+    impl DeviceDriver for Specced {
+        fn id(&self) -> DeviceBackend {
+            self.0.backend
+        }
+
+        fn spec(&self) -> BackendSpec {
+            self.0.clone()
+        }
+
+        fn probe(&self) -> Vec<DeviceInfo> {
+            Vec::new()
+        }
+
+        fn open(&self, _info: &DeviceInfo) -> Result<Box<dyn SdrDevice>, DeviceError> {
+            Ok(Box::new(FakeDevice))
+        }
+    }
+
+    fn usb_spec(id: &str, name: &str) -> BackendSpec {
+        BackendSpec::new(DeviceBackend::new(id), id, sdrmm_wire::BackendReach::Local)
+            .usb([UsbIdentity::new(0x2f72, Some(0x0060), name)])
+    }
+
+    #[test]
+    fn the_registry_serves_every_registered_spec() {
+        let mut registry = DeviceRegistry::new();
+        registry.register(25, Box::new(Specced(usb_spec("one", "One"))));
+        registry.register(10, Box::new(Fake::new(DeviceBackend::VIRTUAL, &[])));
+        let ids: Vec<DeviceBackend> = registry.specs().iter().map(|spec| spec.backend).collect();
+        assert_eq!(ids, [DeviceBackend::new("one"), DeviceBackend::VIRTUAL]);
+        assert_eq!(
+            registry.spec(DeviceBackend::VIRTUAL),
+            Some(BackendSpec::bare(DeviceBackend::VIRTUAL))
+        );
+        assert_eq!(registry.spec(DeviceBackend::new("absent")), None);
+    }
+
+    #[test]
+    fn usb_names_come_from_the_winning_driver() {
+        let mut registry = DeviceRegistry::new();
+        registry.register(25, Box::new(Specced(usb_spec("builtin", "Built-in name"))));
+        registry.register(27, Box::new(Specced(usb_spec("plugin", "Plugin name"))));
+        let names: Vec<String> = registry
+            .usb_identities()
+            .into_iter()
+            .map(|identity| identity.name)
+            .collect();
+        assert_eq!(names, ["Plugin name", "Built-in name"]);
     }
 }

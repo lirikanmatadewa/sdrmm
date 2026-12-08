@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use axum::body::Bytes;
 use sdrmm_wire::{
     BandAllocation, BandBlock, BandChannel, BandLane, BandLayerInfo, BandLayerKind, BandPlan,
     BandProvision, BandRegion, BandRegionMatch, BandRegionsResponse, BandService, ChannelParams,
@@ -183,7 +184,7 @@ fn annotate(entries: Vec<Entry>, annotations: &[Annotation]) -> Vec<Entry> {
             if let Some(annotation) = found {
                 if entry_width >= annotation.stop_hz - annotation.start_hz {
                     piece.friendly = Some(annotation.name.clone());
-                    piece.aliases = annotation.aliases.clone();
+                    piece.aliases.clone_from(&annotation.aliases);
                     piece.notes = piece.notes.or_else(|| annotation.notes.clone());
                 }
                 piece.suggested = piece.suggested.or_else(|| annotation.suggested.clone());
@@ -328,8 +329,29 @@ pub(crate) fn regions() -> BandRegionsResponse {
     }
 }
 
-pub(crate) fn plan(region: &str) -> Option<BandPlan> {
-    PLANS.iter().find(|plan| plan.region.id == region).cloned()
+/// Each plan serialized once, since the tables are fixed for the life of the process.
+static PLAN_JSON: LazyLock<Vec<(&'static str, serde_json::Result<Bytes>)>> = LazyLock::new(|| {
+    PLANS
+        .iter()
+        .map(|plan| {
+            (
+                plan.region.id.as_str(),
+                serde_json::to_vec(plan).map(Bytes::from),
+            )
+        })
+        .collect()
+});
+
+#[cfg(test)]
+pub(crate) fn plan(region: &str) -> Option<&'static BandPlan> {
+    PLANS.iter().find(|plan| plan.region.id == region)
+}
+
+pub(crate) fn plan_json(region: &str) -> Option<&'static serde_json::Result<Bytes>> {
+    PLAN_JSON
+        .iter()
+        .find(|(id, _)| *id == region)
+        .map(|(_, json)| json)
 }
 
 pub(crate) fn locate(lat: f64, lon: f64) -> BandRegionMatch {
@@ -386,10 +408,10 @@ fn build(def: &RegionDef) -> BandPlan {
     let mut rank = 0u8;
     let info_of = |id: &str, rank: u8| -> Option<BandLayerInfo> {
         layer(id).map(|layer| BandLayerInfo {
-            id: layer.id.to_string(),
-            name: layer.name.to_string(),
-            authority: layer.authority.to_string(),
-            source: layer.source.to_string(),
+            id: layer.id.clone(),
+            name: layer.name.clone(),
+            authority: layer.authority.clone(),
+            source: layer.source.clone(),
             kind: layer.kind,
             rank,
             generator: layer.provenance.generator.clone(),
@@ -422,8 +444,8 @@ fn build(def: &RegionDef) -> BandPlan {
         }
         rank += 1;
         lanes.push(BandLane {
-            id: found.id.to_string(),
-            name: found.name.to_string(),
+            id: found.id.clone(),
+            name: found.name.clone(),
             overlay: true,
             blocks: resolve(&[found], &mut pool),
         });
@@ -667,8 +689,7 @@ mod tests {
         let named = |start: f64| {
             out.iter()
                 .find(|e| e.start_hz == start)
-                .map(|e| e.friendly.clone().unwrap_or_else(|| e.name.clone()))
-                .unwrap_or_default()
+                .map_or_default(|e| e.friendly.clone().unwrap_or_else(|| e.name.clone()))
         };
         assert_eq!(named(100.0), "MARITIME MOBILE");
         assert_eq!(named(110.0), "Marine VHF");
@@ -971,8 +992,7 @@ mod tests {
                 .blocks
                 .iter()
                 .find(|block| block.start_hz <= hz && block.stop_hz > hz)
-                .map(|block| plan.allocations[block.of as usize].name.clone())
-                .unwrap_or_default()
+                .map_or_default(|block| plan.allocations[block.of as usize].name.clone())
         };
         assert!(of("us", 915_000_000.0).contains("ISM"));
         assert!(!of("de", 915_000_000.0).contains("ISM"));
@@ -1103,6 +1123,18 @@ mod tests {
     fn unknown_regions_are_none() {
         assert!(plan("nope").is_none());
         assert!(plan("").is_none());
+        assert!(plan_json("nope").is_none());
+    }
+
+    #[test]
+    fn the_served_json_is_the_plan() {
+        for plan in PLANS.iter() {
+            let Some(Ok(json)) = plan_json(&plan.region.id) else {
+                panic!("{} has no json", plan.region.id);
+            };
+            let served: BandPlan = serde_json::from_slice(json).expect("json");
+            assert_eq!(&served, plan);
+        }
     }
 
     #[test]

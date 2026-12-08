@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use sdrmm_channels::ChannelError;
+use sdrmm_decoder::ChannelError;
 use sdrmm_device::lock;
 use sdrmm_wire::{
     ArrayCal, ArrayCalSource, ArrayFailure, ArrayGain, ArrayTune, PositionFix, ServerEvent,
@@ -162,6 +162,10 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    fn holds(&self, port: &Arc<TapPort>) -> bool {
+        Arc::ptr_eq(&self.port, port)
+    }
+
     fn release(&self) {
         self.port.release(self.id);
         self.port.collect();
@@ -297,12 +301,12 @@ impl Engine {
     pub fn update_array_pose(
         &self,
         node: &str,
-        fix: Option<PositionFix>,
+        fix: Option<&PositionFix>,
         received_ns: i64,
     ) -> Result<(), EngineError> {
         let mut inner = self.lock();
         let state = find_mut(&mut inner, node)?;
-        let sample = state.pose.sample(fix.as_ref(), received_ns);
+        let sample = state.pose.sample(fix, received_ns);
         let sent = state.send(Command::Pose { sample });
         if sent.is_err() {
             state.board.add_events_lost(1);
@@ -424,10 +428,10 @@ impl Engine {
 
     fn revise_array(&self, spec: &ArraySpec) -> Result<(), EngineError> {
         let survey = members::survey(&self.lock(), spec)?;
-        let (old, current_tune, drift) = {
+        let (old, current_tune) = {
             let inner = self.lock();
             let state = find(&inner, &spec.node)?;
-            (state.spec.clone(), state.tune, state.drift)
+            (state.spec.clone(), state.tune)
         };
         let tune = spec.tune.unwrap_or(current_tune);
         check_tune(&tune, &spec.settings.cal)?;
@@ -443,12 +447,12 @@ impl Engine {
         } else {
             (None, survey)
         };
-        let tier = survey.tier(spec.settings.declared, drift.is_some());
         let leased = survey.lease_where(|slot| changed.contains(&slot))?;
         {
             let mut inner = self.lock();
             rehold(&mut inner, &spec.node, &old.lanes, &spec.lanes, &changed);
             let state = find_mut(&mut inner, &spec.node)?;
+            let tier = survey.tier(spec.settings.declared, state.drift.is_some());
             state.swap_lanes(&changed, leased)?;
             if !changed.is_empty() {
                 state.switch_noise(survey.noise());

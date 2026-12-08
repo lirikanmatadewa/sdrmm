@@ -1,20 +1,30 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+use sdrmm_wire::{KindSpec, SettingField};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 mod demod;
 pub(crate) mod message;
 
 use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{Decimator, SyncDetector, design_lowpass};
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EventKind,
-    MAX_SARSAT_BANDWIDTH_HZ, MIN_SARSAT_BANDWIDTH_HZ, SarsatParams,
+use sdrmm_dsp::SyncDetector;
+use sdrmm_modem::cpm::Mapping;
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
+
+#[cfg(any(test, feature = "synth"))]
+pub(crate) use demod::{BIT_RATE, PHASE_DEVIATION, PREAMBLE_S};
+use demod::{CHIP_RATE, Demod, RATE, Search};
+use message::{Bits, LONG_BITS, SHORT_BITS};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
 };
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
-pub(crate) use demod::{BIT_RATE, PHASE_DEVIATION, PREAMBLE_S};
-use demod::{Demod, RATE, Search};
-use message::{Bits, LONG_BITS, PDF1_BITS, SHORT_BITS};
-
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const BIT_SYNC_BITS: usize = 15;
 pub(crate) const FRAME_SYNC: u32 = 0b0_0010_1111;
 pub(crate) const SELF_TEST_SYNC: u32 = 0b0_1101_0000;
@@ -24,30 +34,19 @@ const SYNC_TOLERANCE: u32 = 3;
 const CHANNEL_TAPS: usize = 65;
 const TRACK_S: f64 = 0.75;
 const HISTORY_CHIPS: usize = 512;
-const DOUBTFUL_SHARE: usize = 4;
 
 static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescriptor {
     type_id: "sarsat".to_owned(),
     name: "406 MHz beacon".to_owned(),
     summary: "COSPAS-SARSAT EPIRB, ELT and PLB bursts".to_owned(),
-    family: DecoderFamily::Utility,
-    bandwidth_hz: sdrmm_wire::SARSAT_BANDWIDTH_HZ,
+    family: DecoderFamily::UTILITY,
+    verification: sdrmm_wire::Verification::OwnModulator,
+    bandwidth_hz: SARSAT_BANDWIDTH_HZ,
     input_rate_hz: RATE,
     has_audio: false,
-    emits: vec![EventKind::Sarsat],
+    emits: vec![EventKind::named("sarsat")],
     ..ChannelDescriptor::default()
 });
-
-fn doubtful(soft: &[f32]) -> impl Iterator<Item = bool> + '_ {
-    let mut magnitudes = [0.0f32; LONG_BITS];
-    for (magnitude, value) in magnitudes.iter_mut().zip(soft) {
-        *magnitude = value.abs();
-    }
-    let used = &mut magnitudes[..soft.len()];
-    let (_, &mut threshold, _) =
-        used.select_nth_unstable_by(soft.len() / DOUBTFUL_SHARE, f32::total_cmp);
-    soft.iter().map(move |value| value.abs() < threshold)
-}
 
 fn chip_word(sync: u32) -> u64 {
     let ones = (1u64 << SYNC_LEAD_BITS) - 1;
@@ -128,34 +127,16 @@ pub struct SarsatChannel {
     state: State,
     frame: Frame,
     chips: Vec<f32>,
+    chip_levels: Mapping,
+    levels: Vec<f32>,
+    carrier_hz: f64,
     history: [f32; HISTORY_CHIPS],
     chip_clock: u64,
     clock: u64,
-    rejected: u32,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&SarsatParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Sarsat(params) => Ok(params),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "sarsat channel got {} params",
-            other.type_id()
-        ))),
-    }
-}
-
-fn check_params(params: &SarsatParams) -> Result<(), ChannelError> {
-    if params.bandwidth_hz.is_finite()
-        && (MIN_SARSAT_BANDWIDTH_HZ..=MAX_SARSAT_BANDWIDTH_HZ).contains(&params.bandwidth_hz)
-    {
-        Ok(())
-    } else {
-        Err(ChannelError::InvalidSettings(format!(
-            "sarsat bandwidth must be in [{MIN_SARSAT_BANDWIDTH_HZ}, {MAX_SARSAT_BANDWIDTH_HZ}] \
-             Hz, got {}",
-            params.bandwidth_hz
-        )))
-    }
+fn params(settings: &ChannelSettings) -> Result<SarsatParams, ChannelError> {
+    sdrmm_decoder::settings_within(settings, sarsat_form)
 }
 
 pub(crate) fn occupied_band(params: &SarsatParams) -> (f64, f64) {
@@ -163,13 +144,8 @@ pub(crate) fn occupied_band(params: &SarsatParams) -> (f64, f64) {
     (-half, half)
 }
 
-pub(crate) fn channel_filter(params: &SarsatParams) -> Result<ChannelFilter, ChannelError> {
-    check_params(params)?;
-    let half = params.bandwidth_hz / 2.0;
-    Ok(ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(CHANNEL_TAPS, half / RATE),
-        1,
-    )))
+pub(crate) fn channel_filter(params: &SarsatParams) -> FilterSpec {
+    FilterSpec::lowpass(CHANNEL_TAPS, params.bandwidth_hz / 2.0)
 }
 
 impl SarsatChannel {
@@ -205,19 +181,18 @@ impl SarsatChannel {
         })
     }
 
-    fn frame(&self, locked: Locked, start: u64, count: usize) -> (Bits, Bits) {
+    /// The frame's first `count` bits, and the reliability of each.
+    fn frame(&self, locked: Locked, start: u64, count: usize) -> (Bits, [f32; LONG_BITS]) {
         let soft = self.soft(locked, start);
-        let used = &soft[..count];
-        let word = Bits::from_sent(used.iter().map(|&value| value > 0.0));
-        let (first, second) = used.split_at(PDF1_BITS);
-        let weak = Bits::from_sent(doubtful(first).chain(doubtful(second)));
-        (word, weak)
+        let word = Bits::from_sent(soft[..count].iter().map(|&value| value > 0.0));
+        let reliability = std::array::from_fn(|k| if k < count { soft[k].abs() } else { 0.0 });
+        (word, reliability)
     }
 
     fn collected(&mut self, locked: Locked, start: u64, bits: usize, out: &mut ChannelOutputs) {
-        let (word, weak) = self.frame(locked, start, bits);
+        let (word, reliability) = self.frame(locked, start, bits);
         if bits == SHORT_BITS
-            && message::pdf1(word, weak).is_some_and(|(fixed, _)| message::is_long(fixed))
+            && message::pdf1(word, &reliability).is_some_and(|(fixed, _)| message::is_long(fixed))
         {
             self.frame = Frame::Collecting {
                 locked,
@@ -226,14 +201,15 @@ impl SarsatChannel {
             };
             return;
         }
-        match message::decode(word, weak, locked.self_test) {
-            Some(decoded) => out.events.push(DecoderEvent::Sarsat(decoded)),
-            None => self.rejected = self.rejected.saturating_add(1),
+        match message::decode(word, &reliability, locked.self_test) {
+            Some(decoded) => out.events.push(DecoderEvent::of(&decoded)),
+            None => out.reject(1),
         }
         self.stop();
     }
 
     fn start(&mut self, carrier_hz: f64) {
+        self.carrier_hz = carrier_hz;
         self.demod.start(carrier_hz);
         self.syncs.reset();
         self.frame = Frame::Hunting;
@@ -251,12 +227,15 @@ impl SarsatChannel {
         self.search.feed(iq);
         let mut chips = std::mem::take(&mut self.chips);
         self.demod.chips(iq, &mut chips);
+        let mut used = 0;
         for &chip in &chips {
+            used += 1;
             self.chip(chip, out);
             if matches!(self.state, State::Searching) {
                 break;
             }
         }
+        self.tap_symbols(&chips[..used], out);
         self.chips = chips;
         self.clock += iq.len() as u64;
         if let State::Tracking { until } = self.state
@@ -265,6 +244,24 @@ impl SarsatChannel {
         {
             self.stop();
         }
+    }
+
+    /// The chips scaled to their mean size, so the two phases sit near plus and minus one.
+    fn tap_symbols(&mut self, chips: &[f32], out: &mut ChannelOutputs) {
+        if !out.symbols.wanted() || chips.is_empty() {
+            return;
+        }
+        let size = chips.iter().map(|chip| chip.abs()).sum::<f32>() / chips.len() as f32;
+        let scale = if size > 0.0 { size.recip() } else { 0.0 };
+        self.levels.clear();
+        self.levels.extend(chips.iter().map(|chip| chip * scale));
+        out.symbols.levels(
+            &self.levels,
+            &[],
+            &self.chip_levels,
+            CHIP_RATE,
+            self.carrier_hz,
+        );
     }
 
     fn hunt(&mut self, iq: &[Complex<f32>]) -> usize {
@@ -277,46 +274,42 @@ impl SarsatChannel {
         }
         iq.len()
     }
-
-    fn reset(&mut self) {
-        self.search.reset();
-        self.stop();
-    }
 }
 
-impl ChannelRx for SarsatChannel {
+impl NativeChannel for SarsatChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let params = params(&settings)?;
-        check_params(params)?;
         message::prepare();
         Ok(Self {
             search: Search::new(params.bandwidth_hz),
-            demod: Demod::new(),
+            demod: Demod::new().holding(ctx.largest_block),
             syncs: Syncs::new(),
             state: State::Searching,
             frame: Frame::Hunting,
-            chips: Vec::new(),
+            chips: Vec::with_capacity(Demod::longest_output(ctx.largest_block)),
+            chip_levels: Mapping::natural(2),
+            levels: Vec::with_capacity(Demod::longest_output(ctx.largest_block)),
+            carrier_hz: 0.0,
             history: [0.0; HISTORY_CHIPS],
             chip_clock: 0,
             clock: 0,
-            rejected: 0,
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for SarsatChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let params = params(&settings)?;
-        check_params(params)?;
         self.search.set_bandwidth(params.bandwidth_hz);
         Ok(())
-    }
-
-    fn retuned(&mut self) {
-        self.reset();
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
@@ -334,11 +327,51 @@ impl ChannelRx for SarsatChannel {
             }
         }
     }
+}
 
-    fn rejected(&self) -> u32 {
-        self.rejected
+const SARSAT_BAND: &[HzRange] = &[HzRange::mhz(406.0, 406.1)];
+
+fn sarsat_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "406 MHz distress beacon",
+            &[Modulation::Psk2, Modulation::Carrier, Modulation::Unknown],
+            HzRange::new(500.0, 6_000.0),
+            "half-second phase keyed bursts in the 406 MHz distress band",
+        )
+        .symbol_rate(HzRange::new(380.0, 840.0))
+        .bursts(HzRange::new(400.0, 560.0))
+        .on(SARSAT_BAND),
+    ]
+}
+
+fn sarsat_trial() -> sdrmm_wire::SignalTrial {
+    sdrmm_wire::SignalTrial::proven_by(EventKind::named("sarsat"))
+}
+
+pub(crate) fn sarsat_decoder() -> Native<SarsatParams> {
+    let decoder = Native::new::<SarsatChannel>(occupied_band)
+        .filter(|params| Ok(channel_filter(params)))
+        .home(406_034_000.0)
+        .signatures(sarsat_signatures)
+        .trial(sarsat_trial)
+        .form(sarsat_form)
+        .kinds(sarsat_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
     }
 }
 
+pub(crate) fn sarsat_form() -> Vec<SettingField> {
+    vec![SettingField::bandwidth(&[10_000.0, 20_000.0])]
+}
+
+fn sarsat_kinds() -> Vec<KindSpec> {
+    vec![crate::sarsat::sarsat_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

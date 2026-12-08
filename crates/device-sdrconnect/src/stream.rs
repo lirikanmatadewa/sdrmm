@@ -76,7 +76,7 @@ impl SdrConnectStream {
         }
     }
 
-    /// Reports a stream the capture asked SDRconnect to switch off and is being sent anyway, so
+    /// Reports a stream the capture asked `SDRconnect` to switch off and is being sent anyway, so
     /// the link quietly carrying what nothing here reads is visible rather than invisible.
     fn spare(&self, kind: PayloadKind, bytes: usize) -> Next<Block> {
         if self.noted.first(kind) {
@@ -84,7 +84,7 @@ impl SdrConnectStream {
                 tuner = self.tuner.name(),
                 bytes,
                 "SDRconnect is sending {} for this tuner although the stream was switched off; \
-                 SDR-- demodulates from the IQ and is discarding it",
+                 SDRmm demodulates from the IQ and is discarding it",
                 match kind {
                     PayloadKind::Audio => "demodulated audio",
                     PayloadKind::Spectrum => "spectrum bins",
@@ -176,7 +176,7 @@ impl CaptureStream for SdrConnectStream {
                 None => {
                     if !self.noted.unknown.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
-                            "SDRconnect sent a binary payload type SDR-- does not know; skipping it"
+                            "SDRconnect sent a binary payload type SDRmm does not know; skipping it"
                         );
                     }
                     Next::Idle
@@ -186,10 +186,6 @@ impl CaptureStream for SdrConnectStream {
             Incoming::Idle => Next::Idle,
             Incoming::Ended => Next::Ended,
         }
-    }
-
-    fn dropped(&self) -> u64 {
-        0
     }
 
     fn failure(&self) -> StreamFailure {

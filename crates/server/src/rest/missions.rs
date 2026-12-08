@@ -1,6 +1,9 @@
 use sdrmm_wire::{MissionAction, MissionActionResponse, MissionsResponse, SwitchWorkspaceRequest};
 
-use super::*;
+use super::{
+    ApiError, AppError, AppState, Author, ErrorCode, Json, OpenApiRouter, Path, State, StatusCode,
+    Switched, lock_gate, routes, switch,
+};
 use crate::missions::{MissionRefusal, act, missions};
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
@@ -57,7 +60,7 @@ pub(super) async fn run_mission_action(
     Json(action): Json<MissionAction>,
 ) -> Result<Json<MissionActionResponse>, AppError> {
     let mission =
-        tokio::task::spawn_blocking(move || act(&state, &node, action, author.as_deref()))
+        tokio::task::spawn_blocking(move || act(&state, &node, &action, author.as_deref()))
             .await??;
     Ok(Json(MissionActionResponse { mission }))
 }
@@ -76,20 +79,24 @@ pub(super) async fn switch_mission_workspace(
     author: Author,
     Json(request): Json<SwitchWorkspaceRequest>,
 ) -> Result<Json<MissionsResponse>, AppError> {
-    let switched = state.clone();
-    tokio::task::spawn_blocking(move || {
-        let by = author.name(&switched);
-        switch_for_phone(&switched, request.workspace, by)
+    let switching = state.clone();
+    let switched = tokio::task::spawn_blocking(move || {
+        let by = author.name(&switching);
+        switch_for_phone(&switching, request.workspace, by)
     })
     .await??;
-    resolve_now(state.clone()).await?;
+    switched.settle(state.clone()).await?;
     Ok(Json(listing(state).await?))
 }
 
-fn switch_for_phone(state: &AppState, workspace: i64, by: Option<String>) -> Result<(), AppError> {
+fn switch_for_phone(
+    state: &AppState,
+    workspace: i64,
+    by: Option<String>,
+) -> Result<Switched, AppError> {
     let _serialized = lock_gate(&state.apply_gate);
-    let report = switch(state, workspace, by)?;
-    for refusal in &report.refused {
+    let switched = switch(state, workspace, by)?;
+    for refusal in &switched.report().refused {
         tracing::warn!(
             workspace,
             node = refusal.node,
@@ -97,5 +104,5 @@ fn switch_for_phone(state: &AppState, workspace: i64, by: Option<String>) -> Res
             "a node could not be brought up by a phone's workspace switch"
         );
     }
-    Ok(())
+    Ok(switched)
 }

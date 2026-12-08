@@ -13,7 +13,7 @@ use crate::{
 pub const MAX_TLE_LEN: usize = 256;
 pub const MAX_TRANSMITTER_ID_LEN: usize = 64;
 pub const MAX_SATELLITE_HZ: f64 = 300e9;
-pub const MAX_CATALOG_RESULTS: usize = 64;
+pub const MAX_CATALOG_RESULTS: usize = 1024;
 pub const MAX_SATELLITE_QUERY_LEN: usize = 64;
 pub const SATELLITE_CATALOG_SOURCE: &str = "CelesTrak";
 pub const SATELLITE_CATALOG_URL: &str = "https://celestrak.org/NORAD/elements/gp.php";
@@ -142,6 +142,9 @@ pub struct SatelliteStatus {
     pub driving: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the node waits for, never a fault: a wire, a setting or data still to come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 #[derive(
@@ -287,7 +290,7 @@ fn unix_time(seconds: i64) -> Option<FieldValue> {
 const SATELLITE_ENTITY: &str = "satellite";
 
 impl EventPayload for SatelliteFix {
-    fn present(&self, _kind: EventKind) -> Presentation {
+    fn present(&self, _kind: &EventKind) -> Presentation {
         let label = self.label();
         let Some(ground) = self.ground else {
             return Presentation {
@@ -319,30 +322,36 @@ impl EventPayload for SatelliteFix {
             place: Some(Place::at(at).altitude(Some((ground.altitude_km * 1_000.0) as f32))),
             shapes,
             fields: fields(&[
-                ("Catalog", text(self.catalog.as_deref())),
+                ("catalog", "Catalog", text(self.catalog.as_deref())),
                 (
+                    "altitude",
                     "Altitude",
                     number(Some(ground.altitude_km), Unit::Kilometres, 0),
                 ),
                 (
+                    "footprint",
                     "Footprint",
                     number(Some(ground.footprint_km), Unit::Kilometres, 0),
                 ),
-                ("Visible", flag(Some(self.visible))),
+                ("visible", "Visible", flag(Some(self.visible))),
                 (
+                    "elevation",
                     "Elevation",
                     number(self.look.map(|look| look.elevation_deg), Unit::Degrees, 1),
                 ),
                 (
+                    "azimuth",
                     "Azimuth",
                     number(self.look.map(|look| look.azimuth_deg), Unit::Degrees, 1),
                 ),
                 (
+                    "range",
                     "Range",
                     number(self.look.map(|look| look.range_km), Unit::Kilometres, 0),
                 ),
-                ("Doppler", number(self.doppler_hz, Unit::Hz, 0)),
+                ("doppler", "Doppler", number(self.doppler_hz, Unit::Hz, 0)),
                 (
+                    "next_pass",
                     "Next pass",
                     self.next_pass.and_then(|pass| unix_time(pass.max_at)),
                 ),
@@ -388,7 +397,7 @@ mod fix_tests {
                 lon: 10.0,
             },
         ];
-        let view = fix(track.clone()).present(EventKind::Satellite);
+        let view = fix(track.clone()).present(&EventKind::SATELLITE);
 
         assert_eq!(view.entity.as_deref(), Some(SATELLITE_ENTITY));
         assert!(!view.gone);
@@ -414,14 +423,14 @@ mod fix_tests {
     #[test]
     fn a_satellite_without_a_track_draws_only_its_footprint() {
         assert_eq!(
-            fix(Vec::new()).present(EventKind::Satellite).shapes.len(),
+            fix(Vec::new()).present(&EventKind::SATELLITE).shapes.len(),
             1
         );
     }
 
     #[test]
     fn a_status_without_a_ground_point_says_the_satellite_is_gone() {
-        let view = SatelliteFix::of(&SatelliteStatus::default()).present(EventKind::Satellite);
+        let view = SatelliteFix::of(&SatelliteStatus::default()).present(&EventKind::SATELLITE);
         assert!(view.gone);
         assert_eq!(view.entity.as_deref(), Some(SATELLITE_ENTITY));
         assert_eq!(view.place, None);

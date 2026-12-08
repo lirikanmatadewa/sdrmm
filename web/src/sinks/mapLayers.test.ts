@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DecoderEvent, Entity, Hue, Presentation } from "../lib/types";
 import { sinkEntity } from "../test/sinks";
-import { entityCollection, type HueColors, shapeCollections } from "./mapLayers";
+import { entityCollection, type HueColors, installSinkLayers, shapeCollections } from "./mapLayers";
 
 const COLORS = {
   accent: "#0000ff",
@@ -18,11 +18,11 @@ const COLORS = {
 } satisfies HueColors;
 
 const NOW = Date.parse("2026-09-21T10:00:00Z");
-const ANY: DecoderEvent = { kind: "rtty", data: { text: "" } };
+const ANY: DecoderEvent = { kind: "probe", data: {} };
 
 function placed(id: string, view: Partial<Presentation>, hue: Hue, symbol: Entity["symbol"]) {
   return {
-    ...sinkEntity("source", "adsb", id, ANY, { summary: id, ...view }, hue),
+    ...sinkEntity("source", "probe", id, ANY, { summary: id, ...view }, hue),
     symbol,
   };
 }
@@ -48,6 +48,14 @@ describe("map layers from a sink feed", () => {
     });
     expect(points.features[1]?.properties.color).toBe("#ffbf00");
     expect(points.features[1]?.properties).not.toHaveProperty("heading");
+  });
+
+  it("draws a symbol it has no icon for as a dot", () => {
+    const kite = placed("K", { place: { at: { lat: 50, lon: 8 } } }, "teal", "kite");
+
+    const [feature] = entityCollection([kite], COLORS).features;
+
+    expect(feature?.properties).toMatchObject({ symbol: "dot", radius: 3 });
   });
 
   it("turns rays, ellipses, circles and forecast lines into map features", () => {
@@ -84,6 +92,38 @@ describe("map layers from a sink feed", () => {
     ]);
   });
 
+  it("closes a polygon into one filled, outlined ring", () => {
+    const entity = placed(
+      "NAVAREA XIV",
+      {
+        shapes: [
+          {
+            shape: "polygon",
+            points: [
+              { lat: 0, lon: 170 },
+              { lat: 0, lon: 240 },
+              { lat: -60, lon: 240 },
+            ],
+          },
+        ],
+      },
+      "amber",
+      "ship",
+    );
+    entity.last_seen = new Date(NOW).toISOString();
+
+    const shapes = shapeCollections([entity], COLORS, NOW);
+
+    const ring = [
+      [170, 0],
+      [240, 0],
+      [240, -60],
+      [170, 0],
+    ];
+    expect(shapes.fills[0]?.geometry.coordinates).toEqual([ring]);
+    expect(shapes.lines[0]?.geometry.coordinates).toEqual(ring);
+  });
+
   it("fades the shapes of an entity that went quiet", () => {
     const entity = placed(
       "R",
@@ -106,5 +146,74 @@ describe("map layers from a sink feed", () => {
     const [ray] = shapeCollections([entity], COLORS, NOW).lines;
 
     expect(ray?.properties.opacity).toBeCloseTo(0.4, 5);
+  });
+});
+
+interface FakeLayer {
+  id: string;
+  source: string;
+}
+
+function fakeMap() {
+  const layers = new Map<string, FakeLayer>();
+  const sources = new Set<string>();
+  const images = new Set<string>();
+  return {
+    layers,
+    sources,
+    getLayer: (id: string) => layers.get(id),
+    addLayer: (layer: FakeLayer) => {
+      if (!sources.has(layer.source)) {
+        throw new Error(`no source ${layer.source}`);
+      }
+      layers.set(layer.id, layer);
+    },
+    removeLayer: (id: string) => {
+      if (!layers.delete(id)) {
+        throw new Error(`no layer ${id}`);
+      }
+    },
+    getSource: (id: string) => (sources.has(id) ? {} : undefined),
+    addSource: (id: string) => {
+      if (sources.has(id)) {
+        throw new Error(`source ${id} is already added`);
+      }
+      sources.add(id);
+    },
+    removeSource: (id: string) => {
+      for (const layer of layers.values()) {
+        if (layer.source === id) {
+          throw new Error(`source ${id} is still used by ${layer.id}`);
+        }
+      }
+      sources.delete(id);
+    },
+    hasImage: (name: string) => images.has(name),
+    addImage: (name: string) => images.add(name),
+  };
+}
+
+describe("installSinkLayers", () => {
+  beforeEach(() => {
+    vi.stubGlobal("document", { createElement: () => ({ getContext: () => null }) });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("takes the dashed lines down with their source, so a re-install stays up", () => {
+    const map = fakeMap();
+    installSinkLayers(map as never, "#111111", "#222222", true);
+    expect(map.layers.has("sink-dashed")).toBe(true);
+
+    expect(() => installSinkLayers(map as never, "#111111", "#222222", true)).not.toThrow();
+    expect(map.layers.has("sink-dashed")).toBe(true);
+    expect(map.sources.size).toBe(5);
+  });
+
+  it("leaves no source behind when the feed is switched off", () => {
+    const map = fakeMap();
+    installSinkLayers(map as never, "#111111", "#222222", true);
+    installSinkLayers(map as never, "#111111", "#222222", false);
+    expect(map.layers.size).toBe(0);
+    expect(map.sources.size).toBe(0);
   });
 });

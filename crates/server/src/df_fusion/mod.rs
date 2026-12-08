@@ -7,13 +7,19 @@ use std::{
 };
 
 use sdrmm_wire::{
-    DfBearing, DfEstimate, DfFusionState, DfStation, FusionGridOwned, NavTarget, NodeBody,
-    PatchGraph, PositionFix, StreamKind, TriangulationParams,
-    fusion::{FUSION_FIXED_HALF_LIFE_S, FUSION_MOVING_HALF_LIFE_S, FusionDecay},
-    geo::{self, LatLon},
+    DfBearing, DfEstimate, DfFusionState, DfStation, FixMethod, FusionGridOwned, NavTarget,
+    NodeBody, PatchGraph, PositionFix, ProblemSource, StreamKind, TriangulationParams,
+    fusion::FUSION_FIXED_HALF_LIFE_S, fusion::FUSION_MOVING_HALF_LIFE_S, fusion::FusionDecay, geo,
+    geo::LatLon,
 };
 
-use crate::{AppState, fusion_routes, rest::AppError};
+use crate::{
+    AppState, fusion_routes,
+    problems::Refusals,
+    resolved::{Follower, Part},
+    rest::AppError,
+    supervise::Restart,
+};
 
 mod align;
 mod estimate;
@@ -77,6 +83,9 @@ pub(crate) struct NoTriangulation(pub(crate) String);
 #[derive(Default)]
 pub(crate) struct FusionHub {
     nodes: Mutex<HashMap<String, NodeFusion>>,
+    /// The last guide position each node was given, kept apart from its fusion so a guide
+    /// that lands before the patch configures the node is still there when it does.
+    guides: Mutex<HashMap<String, PositionFix>>,
     queue: OnceLock<SyncSender<Job>>,
     pub(crate) routes: Mutex<Arc<fusion_routes::Table>>,
 }
@@ -564,10 +573,18 @@ impl FusionHub {
     }
 
     pub(crate) fn configure(&self, node: &str, params: &TriangulationParams) {
-        self.lock()
-            .entry(node.to_owned())
-            .and_modify(|fusion| fusion.configure(params))
-            .or_insert_with(|| NodeFusion::new(params));
+        let mut nodes = self.lock();
+        if let Some(fusion) = nodes.get_mut(node) {
+            fusion.configure(params);
+            return;
+        }
+        let mut fusion = NodeFusion::new(params);
+        fusion.guided = self.held_guides().get(node).cloned();
+        nodes.insert(node.to_owned(), fusion);
+    }
+
+    fn held_guides(&self) -> MutexGuard<'_, HashMap<String, PositionFix>> {
+        self.guides.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn observe(
@@ -589,9 +606,14 @@ impl FusionHub {
         fix: Option<&PositionFix>,
         now_s: f64,
     ) -> Option<FusionOutcome> {
-        self.lock()
-            .get_mut(node)
-            .map(|fusion| fusion.guide(fix, now_s))
+        let mut nodes = self.lock();
+        let mut guides = self.held_guides();
+        match fix {
+            Some(fix) => guides.insert(node.to_owned(), fix.clone()),
+            None => guides.remove(node),
+        };
+        drop(guides);
+        nodes.get_mut(node).map(|fusion| fusion.guide(fix, now_s))
     }
 
     pub(crate) fn state(&self, node: &str) -> Option<DfFusionState> {
@@ -686,33 +708,47 @@ pub(crate) fn start(state: &AppState) {
         tracing::error!("the fusion thread runs already");
         return;
     }
-    let worker = worker::Worker::new(
+    let (fusion, engine, surfaces) = (
         Arc::downgrade(&state.fusion),
         Arc::downgrade(&state.engine),
         Arc::downgrade(&state.surfaces),
     );
-    let spawned = std::thread::Builder::new()
-        .name("sdrmm-fusion".to_owned())
-        .spawn(move || worker.run(&jobs));
+    let triangulate = move || {
+        worker::Worker::new(fusion.clone(), engine.clone(), surfaces.clone()).run(&jobs);
+    };
+    let spawned = state
+        .supervisor
+        .thread("triangulation", Restart::OnPanic, triangulate);
     if let Err(error) = spawned {
         tracing::error!(%error, "could not start the fusion thread");
     }
-    crate::resolved::follow(state, "triangulation", |state| {
-        for (node, reason) in reconcile(state, &state.resolved.current().graph) {
-            tracing::warn!(node, reason, "triangulation refused");
-        }
-    });
 }
 
-pub(crate) fn reconcile(state: &AppState, graph: &PatchGraph) -> Vec<(String, String)> {
-    let mut refusals = Vec::new();
+/// Keeps a fusion grid for every triangulation the patch draws, and says on the node why one
+/// cannot run.
+pub(crate) const FOLLOWER: Follower = Follower::new(
+    Part {
+        name: "triangulation",
+        source: ProblemSource::Triangulation,
+    },
+    |_| {
+        Some(Arc::new(|state: &AppState, refusals: &mut Refusals| {
+            reconcile(state, &state.resolved.current().graph, refusals);
+        }))
+    },
+);
+
+pub(crate) fn reconcile(state: &AppState, graph: &PatchGraph, refusals: &mut Refusals) {
     let mut wanted = HashSet::new();
     for node in &graph.nodes {
         let NodeBody::Triangulation(triangulation) = &node.body else {
             continue;
         };
+        if triangulation.settings.method != FixMethod::Grid {
+            continue;
+        }
         if let Some(problem) = triangulation.settings.problem() {
-            refusals.push((node.id.clone(), problem.to_owned()));
+            refusals.refuse(&node.id, problem);
             continue;
         }
         wanted.insert(node.id.as_str());
@@ -725,7 +761,6 @@ pub(crate) fn reconcile(state: &AppState, graph: &PatchGraph) -> Vec<(String, St
             state.surfaces.forget(&node);
         }
     }
-    refusals
 }
 
 pub(crate) fn clear(state: &AppState, node: &str) -> Result<(), AppError> {

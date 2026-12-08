@@ -3,7 +3,9 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use sdrmm_device::{DeviceDriver, DeviceError, RxSink, SdrDevice, playback::PlaybackShared};
+use sdrmm_device::{
+    DeviceBackend, DeviceDriver, DeviceError, RxSink, SdrDevice, playback::PlaybackShared,
+};
 
 use super::*;
 
@@ -11,7 +13,7 @@ const RATE: f64 = 2_048_000.0;
 const CHUNK: usize = 2_048;
 const LEAD_SECONDS: f64 = 0.1;
 const LISTENERS: usize = 2;
-const RETUNE_EVERY_FRAMES: u64 = sdrmm_channels::AUDIO_RATE as u64 / 4;
+const RETUNE_EVERY_FRAMES: u64 = sdrmm_decoder::AUDIO_RATE as u64 / 4;
 const PATIENCE: Duration = Duration::from_secs(60);
 const STALL: Duration = Duration::from_secs(1);
 const FRAME: u64 = sdrmm_engine::audio::OPUS_FRAME_SAMPLES as u64;
@@ -43,7 +45,7 @@ impl Pace {
 
     fn allowed_samples(&self) -> u64 {
         self.heard().map_or(0, |frames| {
-            ((frames as f64 / f64::from(sdrmm_channels::AUDIO_RATE) + LEAD_SECONDS) * RATE) as u64
+            ((frames as f64 / f64::from(sdrmm_decoder::AUDIO_RATE) + LEAD_SECONDS) * RATE) as u64
         })
     }
 
@@ -89,13 +91,13 @@ struct PacedDriver {
 }
 
 impl DeviceDriver for PacedDriver {
-    fn id(&self) -> &'static str {
-        "paced"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::SDRCONNECT
     }
 
     fn probe(&self) -> Vec<sdrmm_wire::DeviceInfo> {
         vec![sdrmm_wire::DeviceInfo {
-            driver: "paced".to_string(),
+            driver: DeviceBackend::SDRCONNECT,
             key: "band".to_string(),
             label: "Paced band".to_string(),
             serial: None,
@@ -219,6 +221,7 @@ async fn listen(mut socket: WsClient, channels: usize, ear: &Ear) {
             fps: 30,
             bins: 4096,
             spectrum: false,
+            ..Default::default()
         },
     )
     .await;
@@ -247,7 +250,9 @@ async fn listen(mut socket: WsClient, channels: usize, ear: &Ear) {
                             assert!(audio.insert(stream_id, AudioClock::default()).is_none());
                             ear.ready.store(audio.len() == channels, Ordering::Release);
                         }
-                        ServerEvent::PipelineHealth { queues, websocket } => {
+                        ServerEvent::PipelineHealth {
+                            queues, websocket, ..
+                        } => {
                             diagnostics += 1;
                             reported = websocket.dropped;
                             let lossy: Vec<_> = queues
@@ -306,7 +311,7 @@ fn paced_engine(pace: Arc<Pace>) -> Arc<Engine> {
 async fn simultaneous_socket_listeners_keep_audio_continuous_during_retunes() {
     let names: Vec<String> = (0..8).map(|index| format!("ch{index}")).collect();
     let mut nodes = vec![
-        radio_of("paced", "band"),
+        radio_of(DeviceBackend::SDRCONNECT, "band"),
         of("scope", sdrmm_wire::NodeKind::Scope),
         of("spk", sdrmm_wire::NodeKind::Speaker),
     ];

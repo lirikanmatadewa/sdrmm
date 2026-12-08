@@ -1,9 +1,14 @@
+use std::collections::HashMap;
+
 use sdrmm_wire::{
-    CallGate, ChannelAddr, EVENTS_PORT, EventKind, Keeps, NodeProblem, ProblemSource,
-    ResolvedPatch, Runs, StateSnapshot,
+    CallGate, ChannelAddr, EVENTS_PORT, EventKind, Keeps, NodeBody, NodeProblem, PatchGraph,
+    ProblemSource, ResolvedPatch, Runs, StateSnapshot, TrunkTalkgroups,
 };
 
 use super::tracker::Bindings;
+
+/// The talkgroups of each trunk node that names any, by node id.
+pub(crate) type TalkgroupNames = HashMap<String, TrunkTalkgroups>;
 
 const SQUELCH_OFF: &str = "Squelch off, no calls";
 
@@ -29,7 +34,7 @@ pub(crate) fn bindings(
     let mut bound = Bindings::new();
     let mut problems = Vec::new();
     for node in &patch.nodes {
-        if !patch.delivers(&node.id, EVENTS_PORT, EventKind::Call) {
+        if !patch.delivers(&node.id, EVENTS_PORT, &EventKind::CALL) {
             continue;
         }
         let keep_audio = patch.keeps(&node.id, EVENTS_PORT, Keeps::Clips);
@@ -61,6 +66,19 @@ pub(crate) fn bindings(
     (bound, problems)
 }
 
+pub(crate) fn talkgroup_names(graph: &PatchGraph) -> TalkgroupNames {
+    graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.body {
+            NodeBody::Trunk(trunk) if !trunk.talkgroups.names.is_empty() => {
+                Some((node.id.clone(), trunk.talkgroups.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn addresses(runs: &Runs) -> Vec<ChannelAddr> {
     match runs {
         Runs::Channel {
@@ -83,7 +101,7 @@ fn gate_of(live: &StateSnapshot, addr: ChannelAddr) -> Result<CallGate, GateMiss
         .find(|set| set.id == addr.device_set)
         .and_then(|set| set.channels.iter().find(|info| info.id == addr.channel))
         .ok_or(GateMiss::Unknown)?;
-    let gate = sdrmm_channels::descriptor(info.settings.params.type_id())
+    let gate = sdrmm_decoder::descriptor(info.settings.params.type_id())
         .and_then(|descriptor| descriptor.calls)
         .ok_or(GateMiss::Unknown)?;
     match gate {

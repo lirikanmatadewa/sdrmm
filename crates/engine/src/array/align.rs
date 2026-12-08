@@ -1,5 +1,5 @@
 use num_complex::Complex;
-use sdrmm_channels::array_processor::MAX_LANES;
+use sdrmm_array::MAX_LANES;
 use sdrmm_device::{GapScope, LaneMark, UNKNOWN_ERROR, Uncertainty};
 
 use super::tap::LaneFeed;
@@ -162,6 +162,12 @@ impl Aligner {
 
     pub(crate) fn has_lost_lane(&self) -> bool {
         self.feeds.iter().any(Option::is_none)
+    }
+
+    pub(crate) fn stopped_lane(&self) -> Option<usize> {
+        self.feeds
+            .iter()
+            .position(|feed| feed.as_ref().is_some_and(LaneFeed::lost))
     }
 
     pub(crate) const fn index(&self) -> u64 {

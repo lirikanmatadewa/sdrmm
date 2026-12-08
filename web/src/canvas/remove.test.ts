@@ -13,14 +13,14 @@ function node(id: string, body: Partial<PatchNode> & Pick<PatchNode, "kind">): P
 const graph: PatchGraph = {
   nodes: [
     node("dev", { kind: "device", data: {} }),
-    node("high", { kind: "channel", data: { channel_type: "nfm" } }),
+    node("high", { kind: "channel", data: { channel_type: "voice" } }),
   ],
   edges: [{ from: { node: "dev", port: "iq3" }, to: { node: "high", port: "iq" } }],
 };
 
 describe("dropNodes", () => {
   it("only edits the graph and forgets the nodes' state, leaving the engine to the server", () => {
-    const finder = node("df", { kind: "df", data: {} });
+    const finder = node("df", { kind: "processor", data: { processor_type: "df", settings: {} } });
     const snapshot = {
       version: 4,
       graph: {

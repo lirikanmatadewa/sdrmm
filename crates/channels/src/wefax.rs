@@ -1,29 +1,61 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Control, KindSpec, SettingField};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 mod phasing;
 mod picture;
+pub(crate) fn wefax_decoder() -> Native<WefaxParams> {
+    let decoder = Native::new::<WefaxChannel>(|_| occupied_band())
+        .lossless("an analog picture carries no check")
+        .filter(|_| Ok(channel_filter()))
+        .form(wefax_form)
+        .kinds(wefax_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn wefax_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new("ioc", "IOC", Control::choice::<WefaxIoc>())
+            .title("Index of cooperation"),
+        SettingField::new("lpm", "LPM", Control::choice::<WefaxLpm>()).title("Lines per minute"),
+        SettingField::new("keep_partial", "Partial", Control::Toggle)
+            .title("Keep unfinished charts"),
+    ]
+}
+
+fn wefax_kinds() -> Vec<KindSpec> {
+    vec![crate::wefax::wefax_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 mod tones;
-mod track;
 
 use std::sync::LazyLock;
 
 use num_complex::Complex;
 use phasing::{Lock, Phasing, Scan};
 use picture::Picture;
-use sdrmm_dsp::{FirC, FmDemod, design_lowpass};
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EventKind,
-    WefaxIoc, WefaxParams, WefaxPicture,
-};
+use sdrmm_dsp::FmDemod;
+use sdrmm_dsp::SampleHistory;
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
 use tones::{Signal, ToneDetector, ToneKind};
-use track::Track;
 
-use crate::{
-    ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, DecodedImage,
-    check_input_rate,
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, DecodedImage, NativeChannel, Pacing,
+    VideoPicture, check_input_rate,
 };
 
 pub(crate) const INPUT_RATE_HZ: f64 = 12_000.0;
+const TRACK_CAPACITY: usize = 1 << 17;
 const FILTER_TAPS: usize = 127;
 
 pub(crate) const BLACK_HZ: f64 = 1_500.0;
@@ -35,6 +67,8 @@ pub(crate) const SOURCE: &str = "wefax";
 const WRITE_CHUNK: usize = 1 << 13;
 const FALLBACK_LINES: f64 = 3.0;
 const PROGRESS_LINES: u16 = 8;
+/// A chart redraws each time this many new lines have come in.
+const REDRAW: Pacing = Pacing::Lines(PROGRESS_LINES as usize);
 const MIN_KEPT_LINES: u16 = 8;
 const BOUNDARY_SLACK_BLOCKS: f64 = 1.5;
 
@@ -42,37 +76,27 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "wefax".to_owned(),
     name: "WEFAX".to_owned(),
     summary: "HF weather fax charts".to_owned(),
-    family: DecoderFamily::Weather,
+    family: DecoderFamily::WEATHER,
+    verification: sdrmm_wire::Verification::OwnModulator,
     bandwidth_hz: 1_600.0,
     input_rate_hz: INPUT_RATE_HZ,
     has_audio: false,
     has_video: true,
-    emits: vec![EventKind::Wefax],
+    emits: vec![EventKind::named("wefax")],
     ..ChannelDescriptor::default()
 });
 
-pub(crate) fn occupied_band(_p: &WefaxParams) -> (f64, f64) {
+pub(crate) fn occupied_band() -> (f64, f64) {
     (1_100.0, 2_700.0)
 }
 
-pub(crate) fn channel_filter(p: &WefaxParams) -> Result<ChannelFilter, ChannelError> {
-    let (low, high) = occupied_band(p);
-    let half = (high - low) / 2.0 / INPUT_RATE_HZ;
-    let center = (high + low) / 2.0 / INPUT_RATE_HZ;
-    Ok(ChannelFilter::Sideband(FirC::from_lowpass(
-        &design_lowpass(FILTER_TAPS, half),
-        center,
-    )))
+pub(crate) fn channel_filter() -> FilterSpec {
+    let (low, high) = occupied_band();
+    FilterSpec::band(FILTER_TAPS, low, high)
 }
 
-fn params(settings: &ChannelSettings) -> Result<&WefaxParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Wefax(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "wefax channel got {} params",
-            other.type_id()
-        ))),
-    }
+fn params(settings: &ChannelSettings) -> Result<WefaxParams, ChannelError> {
+    sdrmm_decoder::settings_of::<WefaxParams>(settings)
 }
 
 #[cfg(any(test, feature = "synth"))]
@@ -92,7 +116,7 @@ fn samples(ms: f64, rate: f64) -> f64 {
 pub struct WefaxChannel {
     demod: FmDemod,
     freq: Vec<f32>,
-    track: Track,
+    track: SampleHistory,
     tones: ToneDetector,
     phasing: Phasing,
     picture: Picture,
@@ -214,7 +238,7 @@ impl WefaxChannel {
             return false;
         }
         self.picture.scan_line(&self.track);
-        self.emit_progress(out);
+        self.picture.redraw(out);
         true
     }
 
@@ -235,27 +259,23 @@ impl WefaxChannel {
         self.finish(complete, boundary, out);
     }
 
-    fn emit_progress(&mut self, out: &mut ChannelOutputs) {
-        if self.picture.since_progress < PROGRESS_LINES {
-            return;
-        }
-        self.picture.since_progress = 0;
-        out.video.push(self.picture.snapshot());
-    }
-
     fn finish(&mut self, complete: bool, end: u64, out: &mut ChannelOutputs) {
         if !self.picture.active {
             return;
         }
         self.picture.active = false;
+        self.publish(complete, end, out);
+    }
+
+    fn publish(&mut self, complete: bool, end: u64, out: &mut ChannelOutputs) {
         let lines = self.picture.decoded;
         if lines == 0 || (!complete && (!self.params.keep_partial || lines < MIN_KEPT_LINES)) {
             return;
         }
         self.seq = self.seq.wrapping_add(1);
         let elapsed = end.saturating_sub(self.picture.started);
-        let picture = self.picture.snapshot();
-        out.events.push(DecoderEvent::Wefax(WefaxPicture {
+        let picture = VideoPicture::drawn(|picture| self.picture.draw(0, picture));
+        out.events.push(DecoderEvent::of(&WefaxPicture {
             seq: self.seq,
             ioc: self.picture.ioc,
             lpm: self.picture.lpm,
@@ -264,9 +284,8 @@ impl WefaxChannel {
             complete,
             duration_ms: (elapsed as f64 * 1_000.0 / self.rate) as u32,
         }));
-        out.video.push(picture.clone());
-        out.images.push(DecodedImage {
-            source: SOURCE,
+        out.publish(DecodedImage {
+            source: SOURCE.into(),
             mode: self.picture.label(),
             complete,
             lines,
@@ -274,47 +293,52 @@ impl WefaxChannel {
         });
     }
 
-    fn drop_all(&mut self) {
-        self.picture.active = false;
+    fn drop_all(&mut self, out: &mut ChannelOutputs) {
+        self.finish(false, self.track.head(), out);
         self.tones.reset(self.track.head());
         self.forget();
     }
 }
 
-impl ChannelRx for WefaxChannel {
+impl NativeChannel for WefaxChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         Ok(Self {
             demod: FmDemod::new(ctx.input_rate, 1.0),
-            freq: Vec::with_capacity(WRITE_CHUNK),
-            track: Track::new(),
+            freq: Vec::with_capacity(WRITE_CHUNK.max(ctx.largest_block)),
+            track: SampleHistory::new(TRACK_CAPACITY),
             tones: ToneDetector::new(ctx.input_rate),
             phasing: Phasing::new(),
             picture: Picture::empty(),
             rate: ctx.input_rate,
-            params: *params(&settings)?,
+            params: params(&settings)?,
             heard_ioc: None,
             armed_at: None,
             began: None,
             seq: 0,
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
-        let next = *params(&settings)?;
+impl Channel for WefaxChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
+        let next = params(&settings)?;
         if next.lpm != self.params.lpm {
-            self.drop_all();
+            self.drop_all(out);
         }
         self.params = next;
         Ok(())
     }
 
-    fn retuned(&mut self) {
-        self.drop_all();
+    fn retuned(&mut self, out: &mut ChannelOutputs) {
+        self.finish(false, self.track.head(), out);
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {

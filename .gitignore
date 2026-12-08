@@ -10,6 +10,7 @@
 /.media
 /.media-build
 /.llvm
+/.cef
 
 # Python
 __pycache__/
@@ -19,9 +20,6 @@ __pycache__/
 node_modules
 dist
 .pnpm-store
-
-# Tauri
-apps/desktop/gen
 
 # Generated (checked in, but ignore local build noise)
 *.tsbuildinfo
@@ -35,8 +33,6 @@ apps/desktop/gen
 .env
 .env.local
 
-# mdBook build output (docs/ is the source; the site is built in CI).
-docs/book
 
 # Off-air IQ captures from hardware sessions: hundreds of MB each, kept locally as
 # reproductions for decoder work (fixtures/ holds the small synthesized pairs instead).
@@ -56,6 +52,10 @@ web/playwright-report/
 .dev.vars
 site/worker/worker-configuration.d.ts
 site/downloads/worker-configuration.d.ts
+
+.superpowers
+
+promo/
 # pixi environments
 .pixi/*
 !.pixi/config.toml

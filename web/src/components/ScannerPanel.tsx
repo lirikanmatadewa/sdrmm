@@ -1,14 +1,13 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
-import { FaceBody, FaceFooter } from "../canvas/nodes/NodeShell";
-import { nodeAction, STATE_KEY, scanStatusOf } from "../lib/api";
+import { Inspect, InspectSection } from "../canvas/inspector";
+import { FaceBody, FaceEmpty, FaceFooter } from "../canvas/nodes/NodeShell";
+import { nodeAction, STATE_KEY } from "../lib/api";
 import { useScannerStore } from "../lib/scanner";
-import { pushToast } from "../lib/toasts";
 import type {
   BandPlan,
   ChannelInfo,
   DeviceSet,
-  NodeActed,
   ScanAction,
   ScanMode,
   ScannerStatus,
@@ -17,7 +16,7 @@ import type {
 } from "../lib/types";
 import { useBandPlan } from "../lib/useBandPlan";
 import { Button } from "./BaseControls";
-import { BTN, BTN_DANGER, BTN_PRIMARY, BTN_SM, listItem } from "./controls";
+import { BTN, BTN_SM, FACE_BTN, FACE_BTN_DANGER, listItem } from "./controls";
 import { ChipField, Chips, ChoiceChip, NumberChip, SettingChip, ToggleChip } from "./face/Chips";
 import { FaceFault } from "./face/Fault";
 import { Readout, Readouts } from "./face/Readouts";
@@ -25,15 +24,19 @@ import { FaceStats, Stat } from "./face/Stats";
 import { MHZ_DIGITS } from "./format";
 import { Icon } from "./Icon";
 import { NumberField, OptionalNumberField } from "./NumberField";
+import { rowKeys } from "./rowKeys";
 import {
   applyPreset,
   channelName,
   formatDb,
   formatMhz,
+  formatRound,
   liveStatus,
   MIN_STEP_KHZ,
   presetIn,
+  rangeNeed,
   rangeProblem,
+  recentHeard,
   scanPresets,
   stateLabel,
   sweepKind,
@@ -52,101 +55,85 @@ export function ScannerPanel({
   node,
   active,
   channel,
-  hint,
+  unwired,
   settings,
   onSettings,
 }: {
   node: string;
   active: DeviceSet | null;
   channel: ChannelInfo | null;
-  hint: string;
+  unwired: boolean;
   settings: ScanSettings;
   onSettings: (next: ScanSettings) => void;
 }) {
   const queryClient = useQueryClient();
   const { plan } = useBandPlan();
   const pushed = useScannerStore((s) => s.byNode[node]);
-  const clearLive = useScannerStore((s) => s.clear);
+  const forgetLive = useScannerStore((s) => s.forget);
   const status = liveStatus(active, node, pushed);
   const invalidate = (): void => void queryClient.invalidateQueries({ queryKey: STATE_KEY });
-  const keepLockouts = (acted: NodeActed): void => {
-    const finished = scanStatusOf(acted);
-    if (finished !== null) {
-      onSettings({ ...settings, lockouts: finished.settings.lockouts ?? [] });
-    }
-  };
   const scan = (action: ScanAction) => () => nodeAction(node, { action: "scan", with: action });
 
   const startMut = useMutation({
     mutationFn: scan("start"),
-    onError: (e) => pushToast(e.message),
     onSettled: invalidate,
   });
   const stopMut = useMutation({
     mutationFn: scan("stop"),
-    onSuccess: (acted) => {
-      keepLockouts(acted);
-      clearLive(node);
-    },
-    onError: (e) => pushToast(e.message),
+    onSuccess: () => forgetLive([node]),
     onSettled: invalidate,
   });
   const skipMut = useMutation({
     mutationFn: scan("skip"),
-    onSuccess: keepLockouts,
-    onError: (e) => pushToast(e.message),
+    onSettled: invalidate,
+  });
+  const jumpMut = useMutation({
+    mutationFn: (hz: number) => scan({ jump: { hz } })(),
     onSettled: invalidate,
   });
 
+  const need = unwired ? null : rangeNeed(settings);
   const problem = rangeProblem(settings);
-  const busy = startMut.isPending || stopMut.isPending || skipMut.isPending;
+  const busy = startMut.isPending || stopMut.isPending || skipMut.isPending || jumpMut.isPending;
   const decoder = active !== null && channel !== null;
   return (
     <>
-      <FaceBody title={active === null ? hint : undefined}>
-        {status !== null ? (
-          <>
-            <ScanReadouts status={status} active={active} plan={plan} />
-            {status.error != null && <FaceFault message={status.error} />}
-          </>
+      <FaceBody>
+        <ScanReadouts
+          status={status}
+          settings={settings}
+          active={active}
+          channel={channel}
+          plan={plan}
+          onJump={
+            status !== null && decoder && !busy && status.state !== "done" ? jumpMut.mutate : null
+          }
+        />
+        {need !== null ? (
+          <FaceEmpty hint={need} />
         ) : (
-          <>
-            <Readouts ruled={false}>
-              {channel !== null && (
-                <Readout label="Feeds">
-                  {channel.settings.params.type} at {formatMhz(channel.settings.frequency_hz)}
-                </Readout>
-              )}
-              <Readout label="Sweep">{sweepKind(active, null)}</Readout>
-            </Readouts>
-            <ScanSetup
-              settings={settings}
-              onSettings={onSettings}
-              plan={plan}
-              firmwareSweep={active?.capabilities.hardware_sweep === true}
-            />
-            {problem !== null && <FaceFault message={problem} />}
-          </>
+          <ScanFault status={status} unwired={unwired} problem={problem} />
         )}
       </FaceBody>
 
+      {status === null && (
+        <Inspect node={node}>
+          <ScanSetup
+            settings={settings}
+            onSettings={onSettings}
+            plan={plan}
+            firmwareSweep={active?.capabilities.hardware_sweep === true}
+          />
+        </Inspect>
+      )}
+
       <FaceFooter>
-        {status !== null ? (
-          <ScanStats status={status} />
-        ) : (
-          problem === null && (
-            <FaceStats>
-              <Stat label="Targets" title="Frequencies per sweep">
-                {targetCount(settings)}
-              </Stat>
-            </FaceStats>
-          )
-        )}
+        <ScanStats status={status} settings={settings} problem={problem} />
         {status !== null && decoder ? (
           <>
             <Button
               type="button"
-              className={BTN}
+              className={FACE_BTN}
               disabled={busy || status.state !== "holding"}
               title="Leave this frequency and lock it out"
               onClick={() => skipMut.mutate()}
@@ -155,7 +142,7 @@ export function ScannerPanel({
             </Button>
             <Button
               type="button"
-              className={status.state === "done" ? BTN : BTN_DANGER}
+              className={status.state === "done" ? FACE_BTN : FACE_BTN_DANGER}
               disabled={busy}
               onClick={() => stopMut.mutate()}
             >
@@ -163,28 +150,14 @@ export function ScannerPanel({
             </Button>
           </>
         ) : (
-          <>
-            <Button
-              type="button"
-              className={BTN}
-              onClick={() =>
-                onSettings({
-                  ...settings,
-                  ranges: [...(settings.ranges ?? []), nextRange(settings)],
-                })
-              }
-            >
-              Add range
-            </Button>
-            <Button
-              type="button"
-              className={BTN_PRIMARY}
-              disabled={!decoder || busy || problem !== null}
-              onClick={() => startMut.mutate()}
-            >
-              Start scan
-            </Button>
-          </>
+          <Button
+            type="button"
+            className={FACE_BTN}
+            disabled={!decoder || busy || unwired || need !== null || problem !== null}
+            onClick={() => startMut.mutate()}
+          >
+            Start scan
+          </Button>
         )}
       </FaceFooter>
     </>
@@ -196,56 +169,133 @@ function nextRange(settings: ScanSettings): ScanRange {
   return last ?? { start_hz: 145_600_000, stop_hz: 145_800_000, step_hz: 12_500 };
 }
 
-function ScanReadouts({
+function ScanFault({
   status,
-  active,
-  plan,
+  unwired,
+  problem,
 }: {
-  status: ScannerStatus;
-  active: DeviceSet | null;
-  plan: BandPlan | null;
+  status: ScannerStatus | null;
+  unwired: boolean;
+  problem: string | null;
 }) {
-  const name = channelName(plan, status.current_hz);
-  const mode = SCAN_MODES.find((entry) => entry.value === (status.settings.mode ?? "targets"));
+  if (status === null) {
+    return problem === null ? null : <FaceFault message={problem} />;
+  }
+  return unwired || status.error == null ? null : <FaceFault message={status.error} />;
+}
+
+/** The scan readouts, the same rows idle and scanning so the face keeps its shape. */
+export function ScanReadouts({
+  status,
+  settings,
+  active,
+  channel,
+  plan,
+  onJump,
+}: {
+  status: ScannerStatus | null;
+  settings: ScanSettings;
+  active: DeviceSet | null;
+  channel: ChannelInfo | null;
+  plan: BandPlan | null;
+  onJump: ((hz: number) => void) | null;
+}) {
+  const mode = SCAN_MODES.find(
+    (entry) => entry.value === ((status?.settings ?? settings).mode ?? "targets"),
+  );
   return (
     <Readouts ruled={false}>
+      <Readout label="Feeds">
+        {channel === null
+          ? null
+          : `${channel.settings.params.type} at ${formatMhz(channel.settings.frequency_hz)}`}
+      </Readout>
       <Readout label="State">
-        <span className={status.state === "scanning" ? "" : "text-accent"}>
-          {stateLabel(status)}
-        </span>
+        {status === null ? null : (
+          <span className={status.state === "scanning" ? "" : "text-accent"}>
+            {stateLabel(status)}
+          </span>
+        )}
       </Readout>
-      <Readout label="Frequency">
-        {formatMhz(status.current_hz)}
-        {name !== null && ` ${name}`}
+      <Readout label="Frequency">{status === null ? null : heldAt(status, plan)}</Readout>
+      <Readout label="Over noise">
+        {status === null ? null : formatDb(status.current_snr_db)}
       </Readout>
-      <Readout label="Over noise">{formatDb(status.current_snr_db)}</Readout>
+      <Readout label="Heard" title="Last busy frequencies, newest first. Click one to hold it.">
+        {status === null ? null : <HeardList status={status} onJump={onJump} />}
+      </Readout>
       <Readout label="Find">{mode?.label ?? "-"}</Readout>
       <Readout label="Sweep">{sweepKind(active, status)}</Readout>
       <Readout label="Span">
-        {formatMhz(status.first_hz)} to {formatMhz(status.last_hz)}
+        {status === null ? null : `${formatMhz(status.first_hz)} to ${formatMhz(status.last_hz)}`}
       </Readout>
     </Readouts>
   );
 }
 
-function ScanStats({ status }: { status: ScannerStatus }) {
-  const locked = status.settings.lockouts?.length ?? 0;
+function heldAt(status: ScannerStatus, plan: BandPlan | null): string {
+  const name = channelName(plan, status.current_hz);
+  return name === null ? formatMhz(status.current_hz) : `${formatMhz(status.current_hz)} ${name}`;
+}
+
+function HeardList({
+  status,
+  onJump,
+}: {
+  status: ScannerStatus;
+  onJump: ((hz: number) => void) | null;
+}) {
+  const heard = recentHeard(status);
+  if (heard.length === 0) {
+    return "-";
+  }
+  return (
+    <span className="flex gap-1.5">
+      {heard.map((hz) => (
+        <Button
+          key={hz}
+          type="button"
+          className={`hover:text-accent hover:underline ${hz === status.current_hz ? "text-accent" : ""}`}
+          disabled={onJump === null}
+          aria-label={`Hold ${formatMhz(hz)}`}
+          onClick={() => onJump?.(hz)}
+        >
+          {formatMhz(hz)}
+        </Button>
+      ))}
+    </span>
+  );
+}
+
+/** The scan counters, at zero before the first scan so the footer keeps its shape. */
+export function ScanStats({
+  status,
+  settings,
+  problem,
+}: {
+  status: ScannerStatus | null;
+  settings: ScanSettings;
+  problem: string | null;
+}) {
+  const planned = problem === null ? targetCount(settings) : "-";
+  const locked = (status?.settings ?? settings).lockouts?.length ?? 0;
   return (
     <FaceStats>
       <Stat label="Targets" title="Frequencies per sweep">
-        {status.targets}
+        {status?.targets ?? planned}
       </Stat>
       <Stat label="Sweeps" title="Sweeps finished">
-        {status.sweeps}
+        {status?.sweeps ?? 0}
       </Stat>
       <Stat label="Hits" title="Signals held">
-        {status.hits}
+        {status?.hits ?? 0}
       </Stat>
-      {locked > 0 && (
-        <Stat label="Locked" title="Frequencies locked out">
-          {locked}
-        </Stat>
-      )}
+      <Stat label="Round" title="Time to check every target once">
+        {formatRound(status?.round_ms)}
+      </Stat>
+      <Stat label="Locked" title="Frequencies locked out">
+        {locked}
+      </Stat>
     </FaceStats>
   );
 }
@@ -266,84 +316,100 @@ function ScanSetup({
   const patch = (next: Partial<ScanSettings>): void => onSettings({ ...settings, ...next });
   const patchRange = (index: number, next: Partial<ScanRange>): void =>
     patch({ ranges: ranges.map((r, i) => (i === index ? { ...r, ...next } : r)) });
+  const keys = rowKeys(ranges);
   return (
-    <Chips className="border-t border-line">
-      <BandChip settings={settings} plan={plan} onSettings={onSettings} />
-      {ranges.map((range, index) => (
-        <RangeChip
-          key={index}
-          range={range}
-          index={index}
-          numbered={ranges.length > 1}
-          onPatch={(next) => patchRange(index, next)}
-          onRemove={() => patch({ ranges: ranges.filter((_, i) => i !== index) })}
-        />
-      ))}
-      {(settings.frequencies ?? []).length > 0 && (
-        <FrequencyListChip
-          label="Channels"
-          title="Listed channels"
-          values={settings.frequencies ?? []}
-          plan={plan}
-          onChange={(frequencies) => patch({ frequencies })}
-        />
-      )}
-      <ChoiceChip
-        label="Find"
-        title="Scan mode"
-        value={mode}
-        options={SCAN_MODES}
-        onChange={(next) => patch({ mode: next })}
-      />
-      <NumberChip
-        label="Over noise"
-        title="How far over the noise floor counts as busy"
-        unit="dB"
-        value={settings.margin_db ?? 12}
-        min={1}
-        max={60}
-        step={1}
-        onCommit={(margin_db) => patch({ margin_db })}
-      />
-      {mode === "all" ? (
-        <NumberChip
-          label="Hold"
-          title="Time on each busy frequency, long enough for the decoder to read it"
-          unit="s"
-          value={(settings.hold_ms ?? 5000) / 1000}
-          min={0.5}
-          max={120}
-          step={0.5}
-          onCommit={(seconds) => patch({ hold_ms: Math.round(seconds * 1000) })}
-        />
-      ) : (
-        <FrequencyListChip
-          label="Priority"
-          title="Checked every 2 s and taken over anything else"
-          values={settings.priority ?? []}
-          plan={plan}
-          addable
-          onChange={(priority) => patch({ priority })}
-        />
-      )}
-      {(settings.lockouts ?? []).length > 0 && (
-        <FrequencyListChip
-          label="Lockouts"
-          title="Never held. Skip adds to this list."
-          values={settings.lockouts ?? []}
-          plan={plan}
-          onChange={(lockouts) => patch({ lockouts })}
-        />
-      )}
-      {firmwareSweep && (
-        <ToggleChip
-          label="Firmware sweep"
-          title="Let the radio sweep itself"
-          on={settings.hardware_sweep ?? true}
-          onChange={(hardware_sweep) => patch({ hardware_sweep })}
-        />
-      )}
-    </Chips>
+    <>
+      <InspectSection label="Frequencies">
+        <Chips inset="none">
+          <BandChip settings={settings} plan={plan} onSettings={onSettings} />
+          {ranges.map((range, index) => (
+            <RangeChip
+              key={keys[index]}
+              range={range}
+              index={index}
+              numbered={ranges.length > 1}
+              onPatch={(next) => patchRange(index, next)}
+              onRemove={() => patch({ ranges: ranges.filter((_, i) => i !== index) })}
+            />
+          ))}
+          {(settings.frequencies ?? []).length > 0 && (
+            <FrequencyListChip
+              label="Channels"
+              title="Listed channels"
+              values={settings.frequencies ?? []}
+              plan={plan}
+              onChange={(frequencies) => patch({ frequencies })}
+            />
+          )}
+        </Chips>
+        <Button
+          type="button"
+          className={`${BTN} self-start`}
+          onClick={() => patch({ ranges: [...ranges, nextRange(settings)] })}
+        >
+          Add range
+        </Button>
+      </InspectSection>
+      <InspectSection label="Scan">
+        <Chips inset="none">
+          <ChoiceChip
+            label="Find"
+            title="Scan mode"
+            value={mode}
+            options={SCAN_MODES}
+            onChange={(next) => patch({ mode: next })}
+          />
+          <NumberChip
+            label="Over noise"
+            title="How far over the noise floor counts as busy"
+            unit="dB"
+            value={settings.margin_db ?? 12}
+            min={1}
+            max={60}
+            step={1}
+            onCommit={(margin_db) => patch({ margin_db })}
+          />
+          {mode === "all" ? (
+            <NumberChip
+              label="Hold"
+              title="Time on each busy frequency, long enough for the decoder to read it"
+              unit="s"
+              value={(settings.hold_ms ?? 5000) / 1000}
+              min={0.5}
+              max={120}
+              step={0.5}
+              onCommit={(seconds) => patch({ hold_ms: Math.round(seconds * 1000) })}
+            />
+          ) : (
+            <FrequencyListChip
+              label="Priority"
+              title="Checked every 2 s and taken over anything else"
+              values={settings.priority ?? []}
+              plan={plan}
+              addable
+              onChange={(priority) => patch({ priority })}
+            />
+          )}
+          {(settings.lockouts ?? []).length > 0 && (
+            <FrequencyListChip
+              label="Lockouts"
+              title="Never held. Skip adds to this list."
+              values={settings.lockouts ?? []}
+              plan={plan}
+              onChange={(lockouts) => patch({ lockouts })}
+            />
+          )}
+          {firmwareSweep && (
+            <ToggleChip
+              label="Firmware sweep"
+              title="Let the radio sweep itself"
+              on={settings.hardware_sweep ?? true}
+              onChange={(hardware_sweep) => patch({ hardware_sweep })}
+            />
+          )}
+        </Chips>
+      </InspectSection>
+    </>
   );
 }
 

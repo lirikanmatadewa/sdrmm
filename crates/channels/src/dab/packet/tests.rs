@@ -1,8 +1,6 @@
-use sdrmm_dsp::crc16_msb;
-
 use super::*;
 
-fn packet(address: u16, continuity: u8, flags: u8, data: &[u8]) -> Vec<u8> {
+pub(in crate::dab) fn packet(address: u16, continuity: u8, flags: u8, data: &[u8]) -> Vec<u8> {
     let length = (data.len() + 5).div_ceil(24) * 24;
     let mut bytes = vec![
         ((length / 24 - 1) as u8) << 6 | (continuity & 3) << 4 | flags << 2 | (address >> 8) as u8,
@@ -11,7 +9,7 @@ fn packet(address: u16, continuity: u8, flags: u8, data: &[u8]) -> Vec<u8> {
     ];
     bytes.extend_from_slice(data);
     bytes.resize(length - 2, 0);
-    bytes.extend_from_slice(&(!crc16_msb(0x1021, 0xffff, &bytes)).to_be_bytes());
+    sdrmm_dsp::push_crc16_genibus(&mut bytes);
     bytes
 }
 
@@ -34,7 +32,7 @@ fn frame(data: &[u8]) -> Vec<u8> {
     while bytes.len() < APPLICATION {
         bytes.extend(packet(0, 0, 3, &[]));
     }
-    let rs = ReedSolomon::new(DVB_PRIMITIVE, 0, 16);
+    let rs = ReedSolomon::new(GF256_PRIMITIVE, 0, 16);
     let mut parity = [0u8; 198];
     for row in 0..12 {
         let data: Vec<u8> = (0..188).map(|col| bytes[col * 12 + row]).collect();
@@ -72,7 +70,7 @@ fn packet_mode_reassembles_groups_checks_continuity_and_ignores_other_addresses(
 fn packet_fec_repairs_bursts_before_packet_crc_and_preserves_fragment_boundaries() {
     let data: Vec<u8> = (0..200).collect();
     let clean = frame(&data);
-    let mut damaged = clean.clone();
+    let mut damaged = clean;
     for byte in &mut damaged[96..96 + 96] {
         *byte ^= 0x5a;
     }
@@ -110,6 +108,25 @@ fn uncorrectable_packet_fec_reports_failure_and_recovers_on_the_next_frame() {
 }
 
 #[test]
+fn one_uncorrectable_fec_row_still_delivers_packets_it_missed() {
+    let data = b"\0\0A packet data service";
+    let mut damaged = frame(data);
+    for column in 100..120 {
+        damaged[column * 12 + 5] ^= 0x27;
+    }
+    let mut decoder = PacketData::new(config(true));
+    let mut events = Vec::new();
+    decoder.push(&damaged, &mut events);
+    assert!(matches!(
+        &events[..],
+        [
+            Event::Error("Uncorrectable DAB packet-mode FEC frame"),
+            Event::Object(object)
+        ] if object.bytes == data[2..]
+    ));
+}
+
+#[test]
 fn packet_crc_damage_never_delivers_a_partial_group() {
     let mut bytes = packet(17, 0, 3, b"payload");
     bytes[6] ^= 1;
@@ -137,7 +154,7 @@ fn ip_data_groups_strip_headers_and_reassemble_reordered_segments() {
     let group = |index: u8, last: bool, part: &[u8]| {
         let mut bytes = vec![0x70, 0, if last { 128 } else { 0 }, index, 0x12, 0x12, 0x34];
         bytes.extend_from_slice(part);
-        bytes.extend_from_slice(&(!crc16_msb(0x1021, 0xffff, &bytes)).to_be_bytes());
+        sdrmm_dsp::push_crc16_genibus(&mut bytes);
         bytes
     };
     let mut events = Vec::new();

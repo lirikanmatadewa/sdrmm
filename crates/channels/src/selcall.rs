@@ -1,14 +1,21 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Control, EventContract, KindSpec, SettingField};
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{Decimator, ToneCorrelator, design_lowpass};
+use sdrmm_dsp::ToneCorrelator;
 use sdrmm_modem::analog::{AngleDemod, AngleDetector, AngleKind, AngleParams, AngleRx};
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EventKind,
-    SelcallParams, SelcallSequence, SelcallSystem,
-};
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily};
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
+};
 
 const INPUT_RATE_HZ: f64 = 48_000.0;
 const BANDWIDTH_HZ: f64 = 12_500.0;
@@ -89,11 +96,12 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "selcall".to_owned(),
     name: "Selcall (CCIR/ZVEI)".to_owned(),
     summary: "Selective calling tone sequences".to_owned(),
-    family: DecoderFamily::Paging,
+    family: DecoderFamily::PAGING,
+    verification: sdrmm_wire::Verification::OwnModulator,
     bandwidth_hz: BANDWIDTH_HZ,
     input_rate_hz: INPUT_RATE_HZ,
     has_audio: false,
-    emits: vec![EventKind::Selcall],
+    emits: vec![SelcallSequence::KIND],
     ..ChannelDescriptor::default()
 });
 
@@ -103,25 +111,16 @@ pub struct SelcallChannel {
     decoder: Decoder,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&SelcallParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Selcall(params) => Ok(params),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "selcall channel got {} params",
-            other.type_id()
-        ))),
-    }
+fn params(settings: &ChannelSettings) -> Result<SelcallParams, ChannelError> {
+    sdrmm_decoder::settings_of::<SelcallParams>(settings)
 }
 
 pub(crate) fn occupied_band() -> (f64, f64) {
     (-BANDWIDTH_HZ / 2.0, BANDWIDTH_HZ / 2.0)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(CHANNEL_TAPS, BANDWIDTH_HZ / 2.0 / INPUT_RATE_HZ),
-        1,
-    ))
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::lowpass(CHANNEL_TAPS, BANDWIDTH_HZ / 2.0)
 }
 
 fn demodulator() -> AngleDemod {
@@ -136,32 +135,32 @@ fn demodulator() -> AngleDemod {
     )
 }
 
-impl ChannelRx for SelcallChannel {
+impl NativeChannel for SelcallChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let params = params(&settings)?;
         Ok(Self {
-            demod: demodulator(),
-            audio: Vec::new(),
+            demod: demodulator().holding(ctx.largest_block),
+            audio: ctx.block(),
             decoder: Decoder::new(params.system),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for SelcallChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let params = params(&settings)?;
         if params.system != self.decoder.system {
             self.decoder = Decoder::new(params.system);
         }
         Ok(())
-    }
-
-    fn retuned(&mut self) {
-        self.demod = demodulator();
-        self.decoder.reset();
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
@@ -210,21 +209,6 @@ impl Decoder {
             symbols: Vec::with_capacity(CALL_SYMBOLS),
             durations_ms: Vec::with_capacity(CALL_SYMBOLS),
         }
-    }
-
-    fn reset(&mut self) {
-        for tone in &mut self.bank {
-            tone.reset();
-        }
-        self.samples = 0;
-        self.candidate = None;
-        self.candidate_decisions = 0;
-        self.active = None;
-        self.active_decisions = 0;
-        self.silence_decisions = 0;
-        self.completed = false;
-        self.symbols.clear();
-        self.durations_ms.clear();
     }
 
     fn push(&mut self, sample: f32, out: &mut ChannelOutputs) {
@@ -313,7 +297,7 @@ impl Decoder {
             let mut durations = [0; CALL_SYMBOLS];
             durations.copy_from_slice(&self.durations_ms);
             durations.sort_unstable();
-            out.events.push(DecoderEvent::Selcall(SelcallSequence {
+            out.events.push(DecoderEvent::of(&SelcallSequence {
                 system: self.system,
                 code: self.symbols.iter().collect(),
                 tone_ms: durations[CALL_SYMBOLS / 2],
@@ -323,33 +307,209 @@ impl Decoder {
     }
 }
 
+const SELCALL_BANDS: &[HzRange] = &[HzRange::mhz(136.0, 174.0), HzRange::mhz(400.0, 470.0)];
+
+fn selcall_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "Selcall (tone sequence over FM)",
+            &[Modulation::Fm],
+            HzRange::new(6_000.0, 25_000.0),
+            "a run of audio tones inside an FM channel",
+        )
+        .deviation(HzRange::new(1_000.0, 5_500.0))
+        .on(SELCALL_BANDS)
+        .prior(0.9),
+    ]
+}
+
+fn selcall_trial() -> sdrmm_wire::SignalTrial {
+    let systems = [SelcallSystem::Ccir1, SelcallSystem::Zvei1];
+    let settings = systems
+        .into_iter()
+        .filter_map(|system| sdrmm_wire::ChannelParams::of(&SelcallParams { system }).ok())
+        .collect();
+    sdrmm_wire::SignalTrial::proven_by(SelcallSequence::KIND).trying(settings)
+}
+
+pub(crate) fn selcall_decoder() -> Native<SelcallParams> {
+    let decoder = Native::new::<SelcallChannel>(|_| occupied_band())
+        .lossless("its text carries no check")
+        .filter(|_| Ok(channel_filter()))
+        .signatures(selcall_signatures)
+        .trial(selcall_trial)
+        .form(selcall_form)
+        .kinds(selcall_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS).recipes(synth::RECIPES),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn selcall_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new("system", "Plan", Control::choice::<SelcallSystem>())
+            .title("Selective calling tone plan"),
+    ]
+}
+
+fn selcall_kinds() -> Vec<KindSpec> {
+    vec![selcall_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{synth, testutil::settings};
+    use sdrmm_wire::ChannelParams;
 
-    fn decode(system: SelcallSystem, code: &str) -> Vec<DecoderEvent> {
+    use super::*;
+    use crate::synth;
+    use sdrmm_decoder_test_support::settings;
+
+    fn calls(events: &[DecoderEvent]) -> Vec<Option<SelcallSequence>> {
+        events
+            .iter()
+            .map(DecoderEvent::read::<SelcallSequence>)
+            .collect()
+    }
+
+    const CCIR_PUBLISHED_TONE_HZ: [(char, f64); 11] = [
+        ('0', 1_981.0),
+        ('1', 1_124.0),
+        ('2', 1_197.0),
+        ('3', 1_275.0),
+        ('4', 1_358.0),
+        ('5', 1_446.0),
+        ('6', 1_540.0),
+        ('7', 1_640.0),
+        ('8', 1_747.0),
+        ('9', 1_860.0),
+        ('E', 2_110.0),
+    ];
+
+    const ZVEI1_PUBLISHED_TONE_HZ: [(char, f64); 15] = [
+        ('0', 2_400.0),
+        ('1', 1_060.0),
+        ('2', 1_160.0),
+        ('3', 1_270.0),
+        ('4', 1_400.0),
+        ('5', 1_530.0),
+        ('6', 1_670.0),
+        ('7', 1_830.0),
+        ('8', 2_000.0),
+        ('9', 2_200.0),
+        ('A', 2_800.0),
+        ('B', 810.0),
+        ('C', 970.0),
+        ('D', 885.0),
+        ('E', 2_600.0),
+    ];
+
+    const PUBLISHED_REPEAT_SYMBOL: char = 'E';
+
+    fn published_hz(plan: &[(char, f64)], symbol: char) -> f64 {
+        plan.iter().find(|&&(name, _)| name == symbol).map_or_else(
+            || panic!("the published plan has no tone for {symbol}"),
+            |&(_, hz)| hz,
+        )
+    }
+
+    fn audio_at_published_tones(plan: &[(char, f64)], code: &str, tone_ms: u32) -> Vec<f32> {
+        let per_tone = (INPUT_RATE_HZ * f64::from(tone_ms) / 1_000.0) as usize;
+        let lead_in = (INPUT_RATE_HZ * 0.1) as usize;
+        let mut audio = vec![0.0; lead_in];
+        let mut previous_on_air = None;
+        for symbol in code.chars() {
+            let on_air = if previous_on_air == Some(symbol) {
+                PUBLISHED_REPEAT_SYMBOL
+            } else {
+                symbol
+            };
+            let hz = published_hz(plan, on_air);
+            let start = audio.len();
+            audio.resize(start + per_tone, 0.0);
+            for (index, sample) in audio[start..].iter_mut().enumerate() {
+                let phase = std::f64::consts::TAU * hz * index as f64 / INPUT_RATE_HZ;
+                *sample = 0.8 * phase.sin() as f32;
+            }
+            previous_on_air = Some(on_air);
+        }
+        audio.resize(audio.len() + (INPUT_RATE_HZ * 0.2) as usize, 0.0);
+        audio
+    }
+
+    #[test]
+    fn the_tone_plans_hold_the_published_ccir_and_zvei_frequencies() {
+        for (system, published) in [
+            (SelcallSystem::Ccir1, CCIR_PUBLISHED_TONE_HZ.as_slice()),
+            (SelcallSystem::Zvei1, ZVEI1_PUBLISHED_TONE_HZ.as_slice()),
+        ] {
+            for tone in tones(system) {
+                let symbol = if tone.repeat {
+                    PUBLISHED_REPEAT_SYMBOL
+                } else {
+                    tone.symbol
+                };
+                let expected = published_hz(published, symbol);
+                assert!(
+                    (tone.hz - expected).abs() < 0.5,
+                    "{system:?} {symbol} sits at {} against a published {expected}",
+                    tone.hz
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tones_at_the_published_frequencies_decode_to_their_call() {
+        for (system, published, tone_ms, code) in [
+            (
+                SelcallSystem::Ccir1,
+                CCIR_PUBLISHED_TONE_HZ.as_slice(),
+                100,
+                "12234",
+            ),
+            (
+                SelcallSystem::Zvei1,
+                ZVEI1_PUBLISHED_TONE_HZ.as_slice(),
+                70,
+                "A11D0",
+            ),
+        ] {
+            let mut decoder = Decoder::new(system);
+            let mut out = ChannelOutputs::default();
+            for sample in audio_at_published_tones(published, code, tone_ms) {
+                decoder.push(sample, &mut out);
+            }
+            assert!(
+                matches!(calls(&out.events).as_slice(), [Some(call)] if call.code == code),
+                "{system:?} {code} produced {:?}",
+                out.events
+            );
+        }
+    }
+
+    fn decode(system: SelcallSystem, code: &str) -> Vec<Option<SelcallSequence>> {
         let params = SelcallParams { system };
         let iq = synth::selcall::transmission(system, code, INPUT_RATE_HZ).unwrap();
         let mut channel = SelcallChannel::new(
-            ChannelCtx {
-                input_rate: INPUT_RATE_HZ,
-            },
-            settings(ChannelParams::Selcall(params)),
+            ChannelCtx::at(INPUT_RATE_HZ),
+            settings(ChannelParams::of(&params).expect("selcall settings")),
         )
         .unwrap();
         let mut out = ChannelOutputs::default();
         for block in iq.chunks(317) {
             channel.process(block, &mut out);
         }
-        out.events
+        calls(&out.events)
     }
 
     #[test]
     fn ccir_repeat_marker_decodes_to_the_repeated_digit() {
         assert!(matches!(
             decode(SelcallSystem::Ccir1, "12234").as_slice(),
-            [DecoderEvent::Selcall(call)] if call.code == "12234" && call.system == SelcallSystem::Ccir1
+            [Some(call)] if call.code == "12234" && call.system == SelcallSystem::Ccir1
         ));
     }
 
@@ -357,7 +517,7 @@ mod tests {
     fn zvei_group_symbols_and_repeat_marker_decode() {
         assert!(matches!(
             decode(SelcallSystem::Zvei1, "A11D0").as_slice(),
-            [DecoderEvent::Selcall(call)] if call.code == "A11D0" && call.system == SelcallSystem::Zvei1
+            [Some(call)] if call.code == "A11D0" && call.system == SelcallSystem::Zvei1
         ));
     }
 
@@ -365,7 +525,7 @@ mod tests {
     fn a_three_digit_run_alternates_the_repeat_marker() {
         assert!(matches!(
             decode(SelcallSystem::Ccir1, "11123").as_slice(),
-            [DecoderEvent::Selcall(call)] if call.code == "11123"
+            [Some(call)] if call.code == "11123"
         ));
     }
 
@@ -373,7 +533,7 @@ mod tests {
     fn noise_and_short_tones_do_not_form_a_call() {
         let mut decoder = Decoder::new(SelcallSystem::Ccir1);
         let mut out = ChannelOutputs::default();
-        for sample in synth::tone_audio(1_124.0, 0.8, INPUT_RATE_HZ, 800) {
+        for sample in sdrmm_modem::synth::tone_audio(1_124.0, 0.8, INPUT_RATE_HZ, 800) {
             decoder.push(sample, &mut out);
         }
         assert!(out.events.is_empty());

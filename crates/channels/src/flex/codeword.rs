@@ -1,8 +1,15 @@
-use sdrmm_dsp::pocsag_bch_decode;
+use sdrmm_dsp::{
+    ShortBch,
+    coding::fec::{Acceptance, chase},
+};
+
+/// BCH(31,21) plus an even parity bit, sent LSB first.
+const BCH: ShortBch<31> = ShortBch::new(0x769, 10);
 
 pub const WORDS: usize = 88;
 pub const PHASE_BITS: usize = WORDS * 32;
 const CHASE_BITS: usize = 4;
+const CORRECTABLE: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Word {
@@ -37,6 +44,19 @@ pub struct Received {
     reliability: [f32; 32],
 }
 
+impl Received {
+    pub const EMPTY: Self = Self {
+        raw: 0,
+        reliability: [0.0; 32],
+    };
+
+    /// Sets bit `bit` from its soft value: the sign is the bit, the size how sure it is.
+    pub fn set(&mut self, bit: usize, soft: f32) {
+        self.raw |= u32::from(soft > 0.0) << bit;
+        self.reliability[bit] = soft.abs();
+    }
+}
+
 fn reverse31(word: u32) -> u32 {
     word.reverse_bits() >> 1
 }
@@ -54,15 +74,21 @@ fn from_pocsag(pocsag: u32) -> u32 {
 }
 
 fn repaired(raw: u32) -> Option<u32> {
-    pocsag_bch_decode(to_pocsag(raw)).map(|(corrected, _)| from_pocsag(corrected))
+    BCH.decode_extended(to_pocsag(raw))
+        .map(|(corrected, _)| from_pocsag(corrected))
 }
 
 fn data_of(raw: u32) -> u32 {
     reverse21(to_pocsag(raw) >> 11)
 }
 
+#[cfg(any(test, feature = "synth"))]
+pub(crate) fn encode_word(data: u32) -> u32 {
+    from_pocsag(BCH.encode_extended(reverse21(data & 0x1F_FFFF)))
+}
+
 pub fn decode_word(raw: u32) -> Option<(u32, u32)> {
-    let (corrected, errors) = pocsag_bch_decode(to_pocsag(raw))?;
+    let (corrected, errors) = BCH.decode_extended(to_pocsag(raw))?;
     Some((reverse21(corrected >> 11), errors))
 }
 
@@ -70,17 +96,12 @@ pub fn deinterleave(bits: &[f32]) -> Option<[Received; WORDS]> {
     if bits.len() != PHASE_BITS {
         return None;
     }
-    let mut words = [Received {
-        raw: 0,
-        reliability: [0.0; 32],
-    }; WORDS];
+    let mut words = [Received::EMPTY; WORDS];
     let mut at = 0;
     for block in 0..11 {
         for bit in 0..32 {
             for word in &mut words[block * 8..block * 8 + 8] {
-                let soft = bits[at];
-                word.raw |= u32::from(soft > 0.0) << bit;
-                word.reliability[bit] = soft.abs();
+                word.set(bit, bits[at]);
                 at += 1;
             }
         }
@@ -91,56 +112,28 @@ pub fn deinterleave(bits: &[f32]) -> Option<[Received; WORDS]> {
 pub fn decode(received: &Received) -> Word {
     match decode_word(received.raw) {
         Some((data, errors)) => Word::Hard { data, errors },
-        None => chase(received),
+        None => chase_word(received),
     }
 }
 
-fn least_reliable(reliability: &[f32; 32]) -> [usize; CHASE_BITS] {
-    let mut order: [usize; 32] = std::array::from_fn(|bit| bit);
-    order.select_nth_unstable_by(CHASE_BITS, |&a, &b| {
-        reliability[a].total_cmp(&reliability[b])
-    });
-    std::array::from_fn(|index| order[index])
-}
-
-fn chase(received: &Received) -> Word {
-    let weak = least_reliable(&received.reliability);
-    let mut best: Option<(f32, u32)> = None;
-    for pattern in 1..1u32 << CHASE_BITS {
-        let flips = weak
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| pattern >> index & 1 == 1)
-            .fold(0u32, |mask, (_, &bit)| mask | 1 << bit);
-        let Some(candidate) = repaired(received.raw ^ flips) else {
-            continue;
-        };
-        let distance = distance(received, candidate);
-        if best.is_none_or(|(metric, _)| distance < metric) {
-            best = Some((distance, candidate));
-        }
-    }
-    best.map_or(Word::Lost, |(_, candidate)| Word::Soft {
-        data: data_of(candidate),
-        errors: (candidate ^ received.raw).count_ones(),
-    })
-}
-
-fn distance(received: &Received, candidate: u32) -> f32 {
-    let differ = candidate ^ received.raw;
-    (0..32)
-        .filter(|bit| differ >> bit & 1 == 1)
-        .map(|bit| received.reliability[bit])
-        .sum()
+fn chase_word(received: &Received) -> Word {
+    let acceptance = Acceptance::Radius(CORRECTABLE);
+    let raw = received.raw;
+    chase(raw, &received.reliability, CHASE_BITS, acceptance, repaired).map_or(
+        Word::Lost,
+        |candidate| Word::Soft {
+            data: data_of(candidate),
+            errors: (candidate ^ raw).count_ones(),
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdrmm_dsp::pocsag_bch_encode;
 
     fn codeword(data: u32) -> u32 {
-        from_pocsag(pocsag_bch_encode(reverse21(data)))
+        from_pocsag(BCH.encode_extended(reverse21(data)))
     }
 
     fn received(raw: u32, weak: &[usize]) -> Received {

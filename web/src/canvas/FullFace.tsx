@@ -1,13 +1,16 @@
 import { useEffect } from "react";
-import { useWorkspaceContext } from "./context";
-import { FACES, faceSize } from "./nodes";
-import { isTyping } from "./useHotkeys";
+import { useWorkspaceSelect } from "./context";
+import { nodeOf } from "./graph";
+import { NoInspect } from "./inspector";
+import { faceSize, NodeFace } from "./nodes";
+import { inPopup, isTyping } from "./useHotkeys";
 
 export function FullFace() {
-  const workspace = useWorkspaceContext();
-  const expanded = workspace.expanded;
-  const expand = workspace.expand;
-  const node = workspace.graph.nodes.find((candidate) => candidate.id === expanded) ?? null;
+  const expanded = useWorkspaceSelect((workspace) => workspace.expanded);
+  const expand = useWorkspaceSelect((workspace) => workspace.expand);
+  const node = useWorkspaceSelect((workspace) =>
+    expanded === null ? null : (nodeOf(workspace.graph, expanded) ?? null),
+  );
   const missing = expanded !== null && node === null;
 
   useEffect(() => {
@@ -34,19 +37,16 @@ export function FullFace() {
   if (node === null) {
     return null;
   }
-  const Face = FACES[node.kind];
   return (
     <div
       data-full={node.id}
       className="absolute inset-0 z-30 flex items-center justify-center bg-bg p-px"
     >
       <div className="max-h-full max-w-full" style={faceSize(node)}>
-        <Face node={node} />
+        <NoInspect>
+          <NodeFace node={node} />
+        </NoInspect>
       </div>
     </div>
   );
-}
-
-function inPopup(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement && target.closest('[role="dialog"], [role="menu"]') !== null;
 }

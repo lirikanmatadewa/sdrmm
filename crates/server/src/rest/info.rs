@@ -1,4 +1,13 @@
-use super::*;
+use axum::Extension;
+
+use crate::auth::Identity;
+
+use super::{
+    AboutResponse, ApiError, AppError, AppState, AuthInfo, BandPlan, BandRegionMatch,
+    BandRegionsResponse, ClientsResponse, DiagnosticsReport, DoctorReport, IntoResponse,
+    IonosondeReport, Json, LicenseTextResponse, LocateQuery, PatchCatalog, Path, Query, Response,
+    ServerStatus, State, ToolRequest, ToolResponse, ToolsResponse, TransportInfo, header,
+};
 
 #[utoipa::path(
     get, path = "/api/patch/catalog",
@@ -12,7 +21,7 @@ use super::*;
     )),
 )]
 pub(super) async fn get_patch_catalog() -> Json<PatchCatalog> {
-    Json(PatchCatalog::build())
+    Json(PatchCatalog::build().with_families_of(&sdrmm_decoder::descriptors()))
 }
 
 #[utoipa::path(
@@ -43,10 +52,23 @@ pub(super) async fn list_band_regions() -> Json<BandRegionsResponse> {
         (status = 404, description = "No such region", body = ApiError),
     ),
 )]
-pub(super) async fn get_band_plan(Path(region): Path<String>) -> Result<Json<BandPlan>, AppError> {
-    crate::bandplan::plan(&region)
-        .map(Json)
-        .ok_or_else(|| AppError::not_found(format!("no band plan for region {region}")))
+pub(super) async fn get_band_plan(Path(region): Path<String>) -> Result<Response, AppError> {
+    match crate::bandplan::plan_json(&region) {
+        None => Err(AppError::not_found(format!(
+            "no band plan for region {region}"
+        ))),
+        Some(Err(error)) => Err(AppError::internal(format!(
+            "band plan {region} does not serialize: {error}"
+        ))),
+        Some(Ok(json)) => Ok((
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "private, max-age=3600"),
+            ],
+            json.clone(),
+        )
+            .into_response()),
+    }
 }
 
 #[utoipa::path(
@@ -92,40 +114,6 @@ pub(super) async fn get_clients(State(state): State<AppState>) -> Json<ClientsRe
 }
 
 #[utoipa::path(
-    get, path = "/api/occupancy",
-    params(
-        ("min_samples" = Option<u64>, Query,
-         description = "Drop buckets observed fewer times than this. A duty cycle from three \
-                        sightings is not a measurement; the default keeps that out of the report"),
-    ),
-    responses((
-        status = 200,
-        description = "How much of the time each slice of spectrum has carried a signal, busiest \
-                       first. Accumulated from the spectrum tap of every running receiver against \
-                       absolute frequency, so a scan and a retune both add to the same picture",
-        body = OccupancyReport,
-    )),
-)]
-pub(super) async fn get_occupancy(
-    State(state): State<AppState>,
-    Query(query): Query<OccupancyQuery>,
-) -> Json<OccupancyReport> {
-    let occupancy = state
-        .engine
-        .occupancy()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Json(occupancy.report(query.min_samples.unwrap_or(DEFAULT_MIN_SAMPLES)))
-}
-
-pub(super) const DEFAULT_MIN_SAMPLES: u64 = 30;
-
-#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
-pub(super) struct OccupancyQuery {
-    min_samples: Option<u64>,
-}
-
-#[utoipa::path(
     get, path = "/api/ionosonde",
     responses((
         status = 200,
@@ -145,22 +133,40 @@ pub(super) async fn get_ionosonde(State(state): State<AppState>) -> Json<Ionoson
     get, path = "/api/auth",
     responses((
         status = 200,
-        description = "Whether this server requires the shared token. Answered without \
-                       authentication so a client can prompt before its first real request",
+        description = "Whether this server takes the shared token and offers sign-in. \
+                       Answered without authentication so a client can prompt before its \
+                       first real request",
         body = AuthInfo,
     )),
 )]
-pub(super) async fn get_auth(
-    State(state): State<AppState>,
-    relayed: Option<axum::Extension<sdrmm_tunnel::Relayed>>,
-) -> Json<AuthInfo> {
-    let token_required = match relayed {
-        Some(axum::Extension(relayed)) => relayed.user.is_empty(),
-        None => state.auth.required(),
-    };
+pub(super) async fn get_auth(State(state): State<AppState>) -> Json<AuthInfo> {
     Json(AuthInfo {
-        token_required,
-        login_url: None,
+        token_required: state.auth.token_required(),
+        sign_in: state.auth.oidc().is_some(),
+    })
+}
+
+#[utoipa::path(
+    get, path = "/api/transport",
+    responses((
+        status = 200,
+        description = "What a browser can connect over besides the WebSocket. Read it before \
+                       every WebTransport connection: the certificate to pin rotates",
+        body = TransportInfo,
+    )),
+)]
+pub(super) async fn get_transport(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+) -> Json<TransportInfo> {
+    let webtransport = state.webtransport.current();
+    let ticket = webtransport
+        .as_ref()
+        .and(identity.user())
+        .and_then(|user| state.auth.sessions.ticket(user.clone()));
+    Json(TransportInfo {
+        webtransport,
+        ticket,
     })
 }
 
@@ -227,6 +233,15 @@ pub(super) async fn get_diagnostics(
         doctor,
         log: log.lines(),
         dropped: log.dropped(),
+        faults: state
+            .supervisor
+            .faults()
+            .into_iter()
+            .map(|fault| sdrmm_wire::PartFault {
+                last: crate::diagnostics::redact_text(&fault.last),
+                ..fault
+            })
+            .collect(),
     }))
 }
 

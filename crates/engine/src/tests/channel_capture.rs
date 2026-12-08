@@ -14,8 +14,9 @@ async fn channel_levels_are_measured_and_pushed_without_invalidating_state() {
             ChannelSettings {
                 frequency_hz: TEST_CENTER_HZ,
                 squelch: sdrmm_wire::Squelch::Off,
-                params: ChannelParams::Nfm(NfmParams::default()),
+                params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .expect("channel");
@@ -84,8 +85,9 @@ async fn a_channel_level_reports_the_gate_that_let_audio_through() {
             ChannelSettings {
                 frequency_hz: TEST_CENTER_HZ,
                 squelch: sdrmm_wire::Squelch::Off,
-                params: ChannelParams::Nfm(NfmParams::default()),
+                params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .expect("passing channel");
@@ -96,8 +98,9 @@ async fn a_channel_level_reports_the_gate_that_let_audio_through() {
             ChannelSettings {
                 frequency_hz: TEST_CENTER_HZ,
                 squelch: sdrmm_wire::Squelch::Manual { level_db: 0.0 },
-                params: ChannelParams::Nfm(NfmParams::default()),
+                params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .expect("shut channel");
@@ -211,7 +214,7 @@ async fn a_channel_network_export_carries_that_channel_and_not_the_radio() {
     assert_eq!(live.node, "net");
     assert!(
         engine
-            .start_channel_network_export(ds, ch, "other".to_owned(), settings.clone())
+            .start_channel_network_export(ds, ch, "other".to_owned(), settings)
             .is_err(),
         "one export per channel"
     );

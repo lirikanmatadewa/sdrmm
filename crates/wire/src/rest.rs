@@ -3,7 +3,7 @@ use utoipa::ToSchema;
 
 use crate::{
     channel::{ChannelDescriptor, ChannelSettings},
-    decode::{DecoderEvent, DvMode},
+    decode::DecoderEvent,
     device::{DeviceInfo, DeviceSettings},
 };
 
@@ -40,13 +40,27 @@ pub struct VoiceCall {
     pub audio: Option<EventAudio>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talker_alias: Option<String>,
+    /// The name the trunk node gives the called talkgroup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talkgroup_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<u16>,
+    /// What a transcriber heard in the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 impl VoiceCall {
     #[must_use]
+    /// The mode as a decoder labels it, or its type id in capitals when it has no label.
     pub fn mode_label(&self) -> String {
-        DvMode::from_type_id(&self.mode)
-            .map_or_else(|| self.mode.to_uppercase(), |mode| mode.label().to_owned())
+        if self.mode.chars().any(char::is_uppercase) {
+            self.mode.clone()
+        } else {
+            self.mode.to_uppercase()
+        }
     }
 }
 
@@ -94,8 +108,25 @@ pub struct CapturedImagesResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DevicesResponse {
     pub devices: Vec<DeviceInfo>,
+    /// Every backend this server drives, built-in or plugin, for labels, reach and address hints.
+    #[serde(default)]
+    pub backends: Vec<crate::BackendSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<DeviceClaim>,
+    /// Ids of the radios added by address, which `DELETE /api/devices/network` removes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adopted: Vec<String>,
+    pub synthetic: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreached: Vec<UnreachedRadio>,
+}
+
+/// A USB radio on the bus whose driver cannot reach it, with the failing check that says why.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UnreachedRadio {
+    pub backend: crate::DeviceBackend,
+    pub name: String,
+    pub check: crate::DoctorCheck,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -469,6 +500,7 @@ pub enum ExportFormat {
     #[default]
     Csv,
     Json,
+    Txt,
 }
 
 #[derive(
@@ -498,6 +530,8 @@ pub struct DecoderLogQuery {
     pub limit: Option<u32>,
 }
 
+/// The most rows one decoder-log page returns. An export is not bound by it.
+pub const MAX_DECODER_LOG_ROWS: u32 = 5_000;
 pub const MAX_LOG_SOURCES: usize = crate::patch::MAX_EDGES;
 pub const MAX_LOG_KIND_LEN: usize = 32;
 
@@ -584,12 +618,107 @@ pub struct TemplateInfo {
     pub direction: crate::device::Direction,
     #[serde(default)]
     pub supported_devices: Vec<String>,
-    #[serde(default, skip_serializing_if = "is_one_lane")]
-    pub min_lanes: u32,
 }
 
-const fn is_one_lane(lanes: &u32) -> bool {
-    *lanes <= 1
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ExampleNeeds {
+    pub radios: u32,
+    pub lanes: u32,
+    pub recordings: u32,
+    pub min_freq_hz: f64,
+    pub max_freq_hz: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ExampleInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub needs: ExampleNeeds,
+    pub node_kinds: Vec<crate::patch::NodeKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ExamplesResponse {
+    pub examples: Vec<ExampleInfo>,
+}
+
+impl ExampleNeeds {
+    #[must_use]
+    pub fn of(graph: &crate::patch::PatchGraph, state: &crate::WorkspaceState) -> Self {
+        let counted = |pick: fn(&crate::patch::NodeBody) -> bool| {
+            u32::try_from(graph.nodes.iter().filter(|node| pick(&node.body)).count())
+                .unwrap_or(u32::MAX)
+        };
+        let lanes = graph
+            .nodes
+            .iter()
+            .filter(|node| node.body.kind() == crate::patch::NodeKind::Array)
+            .map(|node| graph.wired_lanes(&node.id))
+            .max()
+            .unwrap_or(0);
+        let (min_freq_hz, max_freq_hz) = span(state);
+        Self {
+            radios: counted(opens_radio),
+            lanes: u32::try_from(lanes).unwrap_or(u32::MAX),
+            recordings: counted(plays_a_recording),
+            min_freq_hz,
+            max_freq_hz,
+        }
+    }
+}
+
+/// A node that needs the operator to supply a radio: one pinned to hardware, or one pinned to
+/// nothing yet. A recording or a generator needs none.
+fn opens_radio(body: &crate::patch::NodeBody) -> bool {
+    match body {
+        crate::patch::NodeBody::Device(device) => device
+            .device
+            .as_ref()
+            .is_none_or(|pinned| !pinned.is_recording() && !pinned.is_generator()),
+        _ => false,
+    }
+}
+
+fn plays_a_recording(body: &crate::patch::NodeBody) -> bool {
+    pinned(body).is_some_and(crate::patch::DeviceRef::is_recording)
+}
+
+fn pinned(body: &crate::patch::NodeBody) -> Option<&crate::patch::DeviceRef> {
+    match body {
+        crate::patch::NodeBody::Device(device) => device.device.as_ref(),
+        _ => None,
+    }
+}
+
+fn span(state: &crate::WorkspaceState) -> (f64, f64) {
+    let mut tuned: Vec<f64> = state
+        .channels
+        .iter()
+        .map(|channel| channel.settings.frequency_hz)
+        .collect();
+    if tuned.is_empty() {
+        tuned = state
+            .devices
+            .iter()
+            .filter_map(|device| device.settings.center_hz)
+            .collect();
+    }
+    tuned
+        .iter()
+        .fold(None, |bounds: Option<(f64, f64)>, hz| {
+            Some(bounds.map_or((*hz, *hz), |(lo, hi)| (lo.min(*hz), hi.max(*hz))))
+        })
+        .unwrap_or((0.0, 0.0))
+}
+
+#[must_use]
+pub fn kinds_in(graph: &crate::patch::PatchGraph) -> Vec<crate::patch::NodeKind> {
+    let mut kinds: Vec<crate::patch::NodeKind> =
+        graph.nodes.iter().map(|node| node.body.kind()).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
 }
 
 const fn receive() -> crate::device::Direction {
@@ -606,12 +735,6 @@ impl TemplateInfo {
     pub fn unmet_by(&self, profile: &crate::device::DeviceProfile) -> Option<String> {
         if !profile.duplex.supports(self.direction) {
             return Some(format!("this radio does not {}", self.direction));
-        }
-        if self.min_lanes > 1
-            && (profile.rx_streams < self.min_lanes
-                || profile.coherence == crate::device::Coherence::None)
-        {
-            return Some(format!("needs {} lanes on one clock", self.min_lanes));
         }
         if !profile.reaches(self.min_freq_hz) || !profile.reaches(self.max_freq_hz) {
             let span = if self.min_freq_hz == self.max_freq_hz {
@@ -647,8 +770,70 @@ pub struct ClientsResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AuthInfo {
     pub token_required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login_url: Option<String>,
+    /// The server offers sign-in with an identity provider.
+    #[serde(default)]
+    pub sign_in: bool,
+}
+
+/// What a caller may do. Each role holds every right of the roles before it.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl UserRole {
+    pub const ALL: [Self; 3] = [Self::Viewer, Self::Operator, Self::Admin];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.as_str() == text)
+    }
+}
+
+/// Who the caller is. `name` is set for a signed-in user only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Me {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub role: UserRole,
+    pub signed_in: bool,
+}
+
+/// Where the browser goes after signing out: the identity provider's logout page, if it has one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SignedOut {
+    pub redirect: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TransportInfo {
+    pub webtransport: Option<WebTransportInfo>,
+    /// A short-lived, single-use key a signed-in browser puts in the WebTransport URL, which
+    /// carries no cookie.
+    pub ticket: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WebTransportInfo {
+    pub port: u16,
+    /// Hex SHA-256 of the session certificate, which a browser pins in
+    /// `serverCertificateHashes`. It changes as the certificate rotates, so read it before
+    /// every connection.
+    pub certificate_sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -692,7 +877,13 @@ pub struct ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{Capabilities, DcArtifact, DeviceProfile, Duplex, Range, StreamScope};
+    use crate::device::{
+        Capabilities, DcArtifact, DeviceBackend, DeviceProfile, Duplex, Range, StreamScope,
+    };
+    use crate::patch::{
+        ARRAY_LANE_PORT, IQ_PORT, NodeBody, NodeKind, PatchEdge, PatchGraph, PatchNode, PortRef,
+        Position,
+    };
 
     fn scoped(nodes: Option<&str>, sources: Option<&str>) -> DecoderLogQuery {
         DecoderLogQuery {
@@ -705,7 +896,7 @@ mod tests {
     #[test]
     fn each_radio_is_claimed_once_by_the_first_node_naming_it() {
         let device = |key: &str| DeviceInfo {
-            driver: "rtlsdr".to_owned(),
+            driver: DeviceBackend::RTLSDR,
             key: key.to_owned(),
             label: key.to_owned(),
             serial: None,
@@ -715,7 +906,7 @@ mod tests {
             id: id.to_owned(),
             body: crate::NodeBody::Device(crate::DeviceNode {
                 device: Some(crate::DeviceRef {
-                    backend: "rtlsdr".to_owned(),
+                    backend: DeviceBackend::RTLSDR,
                     serial: None,
                     key: key.map(str::to_owned),
                 }),
@@ -833,6 +1024,7 @@ mod tests {
             retune_keeps_phase: false,
             rx_inputs: Vec::new(),
             clean_fraction: None,
+            bank: None,
         }
         .profile()
     }
@@ -859,7 +1051,6 @@ mod tests {
             patch: None,
             direction: crate::device::Direction::Rx,
             supported_devices: Vec::new(),
-            min_lanes: 1,
         }
     }
 
@@ -958,6 +1149,164 @@ mod tests {
         assert!(parsed.supported_devices.is_empty());
     }
 
+    fn graph_with(nodes: &[(&str, NodeBody)], lanes: &[(&str, &str, &str)]) -> PatchGraph {
+        PatchGraph {
+            nodes: nodes
+                .iter()
+                .map(|(id, body)| PatchNode {
+                    id: (*id).to_owned(),
+                    body: body.clone(),
+                    position: Position { x: 0.0, y: 0.0 },
+                    size: None,
+                    label: None,
+                })
+                .collect(),
+            edges: lanes
+                .iter()
+                .map(|(from, to, lane_port)| PatchEdge {
+                    from: PortRef {
+                        node: (*from).to_owned(),
+                        port: IQ_PORT.to_owned(),
+                    },
+                    to: PortRef {
+                        node: (*to).to_owned(),
+                        port: (*lane_port).to_owned(),
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn tuned(channels: &[(&str, f64)], devices: &[(&str, f64)]) -> crate::WorkspaceState {
+        crate::WorkspaceState {
+            channels: channels
+                .iter()
+                .map(|(node, frequency_hz)| crate::WorkspaceChannel {
+                    node: (*node).to_owned(),
+                    settings: ChannelSettings::new(
+                        *frequency_hz,
+                        crate::ChannelParams::bare("probe"),
+                    ),
+                })
+                .collect(),
+            devices: devices
+                .iter()
+                .map(|(node, center_hz)| crate::WorkspaceDevice {
+                    node: (*node).to_owned(),
+                    settings: crate::DeviceSettings {
+                        center_hz: Some(*center_hz),
+                        ..crate::DeviceSettings::default()
+                    },
+                })
+                .collect(),
+            ..crate::WorkspaceState::new()
+        }
+    }
+
+    fn pinned(backend: crate::DeviceBackend, key: &str) -> NodeBody {
+        NodeBody::Device(crate::DeviceNode {
+            device: Some(crate::DeviceRef {
+                backend,
+                serial: None,
+                key: Some(key.to_owned()),
+            }),
+            ..crate::DeviceNode::default()
+        })
+    }
+
+    fn recording(stem: &str) -> NodeBody {
+        pinned(crate::DeviceBackend::RECORDING, stem)
+    }
+
+    #[test]
+    fn needs_counts_sources_and_lanes() {
+        let graph = graph_with(
+            &[
+                ("dev", NodeBody::Device(crate::DeviceNode::default())),
+                ("rec", recording("take")),
+                ("arr", NodeBody::Array(crate::ArrayNode::default())),
+            ],
+            &[("dev", "arr", ARRAY_LANE_PORT), ("rec", "arr", "lane2")],
+        );
+        let needs = ExampleNeeds::of(&graph, &crate::WorkspaceState::new());
+        assert_eq!(needs.radios, 1);
+        assert_eq!(needs.recordings, 1);
+        assert_eq!(needs.lanes, 2);
+    }
+
+    #[test]
+    fn needs_of_a_graph_without_sources_is_zero() {
+        let graph = graph_with(
+            &[("gen", pinned(crate::DeviceBackend::VIRTUAL, "gen-"))],
+            &[],
+        );
+        let needs = ExampleNeeds::of(&graph, &crate::WorkspaceState::new());
+        assert_eq!(needs.radios, 0);
+        assert_eq!(needs.recordings, 0);
+        assert_eq!(needs.lanes, 0);
+    }
+
+    #[test]
+    fn a_single_lane_array_needs_one_lane() {
+        let graph = graph_with(
+            &[
+                ("dev", NodeBody::Device(crate::DeviceNode::default())),
+                ("arr", NodeBody::Array(crate::ArrayNode::default())),
+            ],
+            &[("dev", "arr", ARRAY_LANE_PORT)],
+        );
+        assert_eq!(
+            ExampleNeeds::of(&graph, &crate::WorkspaceState::new()).lanes,
+            1
+        );
+    }
+
+    #[test]
+    fn needs_span_the_tuned_channels() {
+        let graph = graph_with(
+            &[("dev", NodeBody::Device(crate::DeviceNode::default()))],
+            &[],
+        );
+        let needs = ExampleNeeds::of(
+            &graph,
+            &tuned(&[("a", 131_550_000.0), ("b", 131_725_000.0)], &[]),
+        );
+        assert_eq!(needs.min_freq_hz, 131_550_000.0);
+        assert_eq!(needs.max_freq_hz, 131_725_000.0);
+    }
+
+    #[test]
+    fn needs_fall_back_to_the_device_center_without_channels() {
+        let graph = graph_with(
+            &[("dev", NodeBody::Device(crate::DeviceNode::default()))],
+            &[],
+        );
+        let needs = ExampleNeeds::of(&graph, &tuned(&[], &[("dev", 98_000_000.0)]));
+        assert_eq!(needs.min_freq_hz, 98_000_000.0);
+        assert_eq!(needs.max_freq_hz, 98_000_000.0);
+    }
+
+    #[test]
+    fn needs_without_any_tuning_are_zero() {
+        let graph = graph_with(&[], &[]);
+        let needs = ExampleNeeds::of(&graph, &crate::WorkspaceState::new());
+        assert_eq!(needs.min_freq_hz, 0.0);
+        assert_eq!(needs.max_freq_hz, 0.0);
+    }
+
+    #[test]
+    fn kinds_in_is_sorted_and_deduplicated() {
+        let graph = graph_with(
+            &[
+                ("s", NodeBody::Speaker(crate::SpeakerNode::default())),
+                ("d", NodeBody::Device(crate::DeviceNode::default())),
+                ("s2", NodeBody::Speaker(crate::SpeakerNode::default())),
+            ],
+            &[],
+        );
+        assert_eq!(kinds_in(&graph), vec![NodeKind::Device, NodeKind::Speaker]);
+    }
+
     #[test]
     fn error_codes_name_auth_and_rate_limits() {
         for (code, text) in [
@@ -971,20 +1320,4 @@ mod tests {
             );
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct OccupancyBucket {
-    pub freq_hz: u64,
-    pub duty: f32,
-    pub samples: u64,
-    pub by_hour: Vec<f32>,
-    pub last_seen: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct OccupancyReport {
-    pub bucket_hz: u64,
-    pub since: String,
-    pub buckets: Vec<OccupancyBucket>,
 }

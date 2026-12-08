@@ -8,27 +8,33 @@ use std::{
     time::Duration,
 };
 
+use sdrmm_serial::{SerialPortInfo, SerialPortType};
 use sdrmm_wire::{
-    NmeaDeviceInfo, NmeaDevicesResponse, NodeBody, PositionFix, PositionSource, ProblemSource,
-    ServerEvent,
+    NodeBody, PositionFix, PositionSource, ProblemSource, SerialDeviceInfo, SerialDevicesResponse,
+    ServerEvent, position::WAITING_FOR_FIX,
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::broadcast,
-    task::JoinHandle,
 };
-use tokio_serial::{SerialPortBuilderExt, SerialPortInfo, SerialPortType};
+use tokio_serial::SerialPortBuilderExt;
 
-use crate::{AppState, problems::ProblemBoard};
+use crate::{
+    AppState,
+    problems::ProblemBoard,
+    resolved::Part,
+    supervise::{self, Owned, Thread},
+};
 
 mod gpsd;
 mod nmea;
 mod pose;
+mod replay;
 mod routes;
 
 pub(crate) use routes::PositionRoutes;
 
-use gpsd::{GpsdOutcome, GpsdState};
+use gpsd::GpsdState;
 use nmea::NmeaState;
 
 const EVENT_CAPACITY: usize = 128;
@@ -40,12 +46,43 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const GPSD_MAX_LINE: usize = 16 * 1024;
 const NMEA_MAX_LINE: usize = 512;
 const MAX_ERROR_LEN: usize = 256;
-const WAITING: &str = "waiting for a position fix";
 
-#[derive(Clone, Debug, PartialEq)]
+/// The positions, handed to every node a position wire reaches.
+pub(crate) const POSITIONS: Part = Part {
+    name: "positions",
+    source: ProblemSource::Position,
+};
+
+/// What one line from a position source says.
+#[derive(Debug, PartialEq)]
+enum SourceOutcome {
+    Fix(PositionFix),
+    NoFix,
+    Nothing,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 struct PositionState {
     fix: Option<PositionFix>,
     error: Option<String>,
+    waiting: Option<String>,
+}
+
+impl PositionState {
+    fn awaiting_fix() -> Self {
+        Self {
+            waiting: Some(WAITING_FOR_FIX.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    fn of(fix: Option<PositionFix>, error: Option<String>) -> Self {
+        Self {
+            fix,
+            error,
+            waiting: None,
+        }
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -56,7 +93,7 @@ struct GpsConfiguration {
 
 struct SourceTask {
     source: PositionSource,
-    handle: JoinHandle<()>,
+    handle: Owned<()>,
 }
 
 #[derive(Clone)]
@@ -80,11 +117,12 @@ pub(crate) struct GpsHub {
     configuration: Mutex<GpsConfiguration>,
     routes: Arc<Mutex<Arc<PositionRoutes>>>,
     route_signal: Option<SyncSender<RouteState>>,
-    route_worker: Option<std::thread::JoinHandle<()>>,
+    route_worker: Option<Thread>,
     clear_before_route: Arc<AtomicBool>,
     events: broadcast::Sender<ServerEvent>,
     pose_seen: Mutex<HashMap<String, tokio::time::Instant>>,
     online: Mutex<HashSet<String>>,
+    replays: Mutex<HashMap<String, replay::Replay>>,
 }
 
 impl Default for GpsHub {
@@ -96,32 +134,22 @@ impl Default for GpsHub {
         let clear_before_route = Arc::new(AtomicBool::new(false));
         let route_clear = clear_before_route.clone();
         let (route_signal, route_rx) = std::sync::mpsc::sync_channel::<RouteState>(1);
-        let route_worker = match std::thread::Builder::new()
-            .name("sdrmm-gps-route".to_owned())
-            .spawn(move || {
-                while let Ok(state) = route_rx.recv() {
-                    if route_clear.swap(false, Ordering::AcqRel) {
-                        clear_position_consumers(&state);
-                    }
-                    let table = route_table
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let positions = route_latest
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    for (node, current) in positions {
-                        routes::push(
-                            &state.engine,
-                            &state.problems,
-                            &table,
-                            &node,
-                            current.fix.as_ref(),
-                        );
-                    }
+        let route_worker = match supervise::thread("GPS routing", move || {
+            while let Ok(state) = route_rx.recv() {
+                if route_clear.swap(false, Ordering::AcqRel) {
+                    clear_position_consumers(&state);
                 }
-            }) {
+                let table = route_table
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let positions = route_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                route_all(&state, &table, &positions);
+            }
+        }) {
             Ok(worker) => Some(worker),
             Err(error) => {
                 tracing::error!(%error, "could not start GPS routing thread");
@@ -139,6 +167,7 @@ impl Default for GpsHub {
             events: broadcast::channel(EVENT_CAPACITY).0,
             pose_seen: Mutex::new(HashMap::new()),
             online: Mutex::new(HashSet::new()),
+            replays: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -176,6 +205,7 @@ impl GpsHub {
                 _ => None,
             })
             .collect::<HashMap<_, _>>();
+        let replayed = self.reconcile_replays(state, &resolved);
         let next = GpsConfiguration {
             sources: wanted.clone(),
             routes: resolved.positions.clone(),
@@ -184,9 +214,6 @@ impl GpsHub {
             .routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.positions.clone();
-        state.problems.retain(&state.engine, |node, source| {
-            source != ProblemSource::Position || resolved.positions.reaches(node)
-        });
         let (configuration_changed, changed_sources) = {
             let mut current = self
                 .configuration
@@ -212,13 +239,13 @@ impl GpsHub {
                 .latest
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            latest.retain(|node, _| wanted.contains_key(node));
+            latest.retain(|node, _| wanted.contains_key(node) || replayed.contains(node));
             for node in &changed_sources {
                 latest.remove(node);
             }
         }
         for node in &changed_sources {
-            self.publish_state(state, node, None, Some(WAITING.to_owned()));
+            self.publish_waiting(state, node);
         }
 
         let mut tasks = self
@@ -231,9 +258,7 @@ impl GpsHub {
             .cloned()
             .collect();
         for node in removed {
-            if let Some(task) = tasks.remove(&node) {
-                task.handle.abort();
-            }
+            tasks.remove(&node);
         }
 
         for (node, source) in &wanted {
@@ -243,9 +268,7 @@ impl GpsHub {
             if unchanged {
                 continue;
             }
-            if let Some(old) = tasks.remove(node) {
-                old.handle.abort();
-            }
+            tasks.remove(node);
             if matches!(
                 source,
                 PositionSource::Fixed { .. } | PositionSource::Phone { .. }
@@ -257,7 +280,7 @@ impl GpsHub {
                     state,
                     node,
                     None,
-                    Some("no async runtime is available for this GPS source".to_owned()),
+                    Some("No async runtime for this GPS source".to_owned()),
                 );
                 continue;
             };
@@ -265,10 +288,10 @@ impl GpsHub {
             let app = state.clone();
             let task_node = node.clone();
             let task_source = source.clone();
-            let handle = runtime.spawn(async move {
+            let handle = supervise::spawn_on(&runtime, "GPS source", async move {
                 match task_source {
                     PositionSource::Gpsd { address } => {
-                        run_gpsd(hub, app, task_node, address).await
+                        run_gpsd(hub, app, task_node, address).await;
                     }
                     PositionSource::Nmea {
                         device,
@@ -324,32 +347,30 @@ impl GpsHub {
         fix: Option<PositionFix>,
         error: Option<String>,
     ) {
-        self.publish_routed(RouteState::from(state), node, fix, error);
+        self.publish_routed(RouteState::from(state), node, PositionState::of(fix, error));
     }
 
-    fn publish_routed(
-        &self,
-        route: RouteState,
-        node: &str,
-        fix: Option<PositionFix>,
-        error: Option<String>,
-    ) {
-        let next = PositionState { fix, error };
-        let changed = {
+    fn publish_waiting(&self, state: &AppState, node: &str) {
+        self.publish_routed(RouteState::from(state), node, PositionState::awaiting_fix());
+    }
+
+    fn publish_routed(&self, route: RouteState, node: &str, next: PositionState) {
+        let event = {
             let mut latest = self
                 .latest
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if latest.get(node) == Some(&next) {
-                false
+                None
             } else {
-                latest.insert(node.to_owned(), next.clone());
-                true
+                let event = position_event(node, &next);
+                latest.insert(node.to_owned(), next);
+                Some(event)
             }
         };
-        if changed {
+        if let Some(event) = event {
             self.send_route(route);
-            let _ = self.events.send(position_event(node, &next));
+            let _ = self.events.send(event);
         }
     }
 
@@ -388,10 +409,8 @@ impl GpsHub {
 impl Drop for GpsHub {
     fn drop(&mut self) {
         self.route_signal.take();
-        if let Some(worker) = self.route_worker.take()
-            && worker.join().is_err()
-        {
-            tracing::error!("GPS routing thread panicked");
+        if let Some(worker) = self.route_worker.take() {
+            worker.join();
         }
     }
 }
@@ -405,6 +424,7 @@ fn fixed_fix(lat: f64, lon: f64, altitude_m: Option<f64>) -> PositionFix {
         speed_mps: None,
         track_deg: None,
         time: crate::store::rfc3339(jiff::Timestamp::now()),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude::default(),
     }
 }
@@ -414,7 +434,24 @@ fn position_event(node: &str, state: &PositionState) -> ServerEvent {
         node: node.to_owned(),
         fix: state.fix.clone(),
         error: state.error.clone(),
+        waiting: state.waiting.clone(),
     }
+}
+
+/// One pass of the positions: every fix goes down its wires, and what a node could not take
+/// replaces what the last pass said, so a refusal leaves with its wire or its cause.
+fn route_all(
+    state: &RouteState,
+    table: &PositionRoutes,
+    positions: &HashMap<String, PositionState>,
+) {
+    state
+        .problems
+        .pass(&state.engine, POSITIONS.source, |refusals| {
+            for (node, current) in positions {
+                routes::push(&state.engine, refusals, table, node, current.fix.as_ref());
+            }
+        });
 }
 
 fn clear_position_consumers(state: &RouteState) {
@@ -433,10 +470,10 @@ fn clear_position_consumers(state: &RouteState) {
         {
             tracing::debug!(%error, device_set = set.id, "could not clear recording GPS fix");
         }
-        if set.time_machine.is_some()
-            && let Err(error) = state.engine.update_time_machine_position(set.id, None)
+        if set.pre_roll.is_some()
+            && let Err(error) = state.engine.update_pre_roll_position(set.id, None)
         {
-            tracing::debug!(%error, device_set = set.id, "could not clear held history GPS fix");
+            tracing::debug!(%error, device_set = set.id, "could not clear pre-roll GPS fix");
         }
     }
 }
@@ -493,14 +530,9 @@ async fn gpsd_session(
             .map_err(|error| format!("gpsd read: {error}"))?
     {
         match parser.line(&line, std::time::Instant::now()) {
-            GpsdOutcome::Fix(fix) => hub.publish_state(state, node, Some(fix), None),
-            GpsdOutcome::NoFix => hub.publish_state(
-                state,
-                node,
-                None,
-                Some("gpsd has no position fix".to_owned()),
-            ),
-            GpsdOutcome::Nothing => {}
+            SourceOutcome::Fix(fix) => hub.publish_state(state, node, Some(fix), None),
+            SourceOutcome::NoFix => hub.publish_waiting(state, node),
+            SourceOutcome::Nothing => {}
         }
     }
     Err("gpsd connection closed".to_owned())
@@ -545,11 +577,18 @@ async fn nmea_session(
             .map_err(|_| "NMEA read timed out".to_owned())?
             .map_err(|error| format!("NMEA read: {error}"))?
     {
-        if let Some(fix) = parser.parse(&line, std::time::Instant::now())
-            && published_at.is_none_or(|last| last.elapsed() >= update_interval)
-        {
-            hub.publish_state(state, node, Some(fix), None);
-            published_at = Some(std::time::Instant::now());
+        match parser.parse(&line, std::time::Instant::now()) {
+            SourceOutcome::Fix(fix)
+                if published_at.is_none_or(|last| last.elapsed() >= update_interval) =>
+            {
+                hub.publish_state(state, node, Some(fix), None);
+                published_at = Some(std::time::Instant::now());
+            }
+            SourceOutcome::NoFix => {
+                hub.publish_waiting(state, node);
+                published_at = None;
+            }
+            SourceOutcome::Fix(_) | SourceOutcome::Nothing => {}
         }
     }
     Err("NMEA device closed".to_owned())
@@ -593,19 +632,28 @@ where
     })
 }
 
-pub(crate) fn nmea_devices() -> Result<NmeaDevicesResponse, String> {
-    let ports = tokio_serial::available_ports()
+pub(crate) fn nmea_devices() -> Result<SerialDevicesResponse, String> {
+    let ports = sdrmm_serial::ports()
         .map_err(|error| format!("list serial devices: {error}"))?
         .into_iter()
-        .filter(is_openable_port)
-        .map(nmea_device_info)
+        .map(serial_device_info)
         .collect();
-    Ok(NmeaDevicesResponse {
+    Ok(SerialDevicesResponse {
         devices: offered_ports(ports),
     })
 }
 
-fn offered_ports(mut ports: Vec<NmeaDeviceInfo>) -> Vec<NmeaDeviceInfo> {
+pub(crate) fn serial_ports() -> Result<SerialDevicesResponse, String> {
+    let mut devices: Vec<SerialDeviceInfo> = sdrmm_serial::ports()
+        .map_err(|error| format!("list serial devices: {error}"))?
+        .into_iter()
+        .map(serial_device_info)
+        .collect();
+    devices.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(SerialDevicesResponse { devices })
+}
+
+fn offered_ports(mut ports: Vec<SerialDeviceInfo>) -> Vec<SerialDeviceInfo> {
     ports.retain(|port| receiver_rank(port) == RECEIVER || !describes(port, &PERIPHERAL_WORDS));
     ports.sort_by(|left, right| {
         receiver_rank(left)
@@ -622,18 +670,6 @@ fn offered_ports(mut ports: Vec<NmeaDeviceInfo>) -> Vec<NmeaDeviceInfo> {
     } else {
         receivers
     }
-}
-
-const PSEUDO_PORTS: [&str; 4] = [
-    "Bluetooth-Incoming-Port",
-    "debug-console",
-    "wlan-debug",
-    "WirelessiAP",
-];
-
-fn is_openable_port(info: &SerialPortInfo) -> bool {
-    let name = info.port_name.rsplit('/').next().unwrap_or(&info.port_name);
-    !name.starts_with("tty.") && !PSEUDO_PORTS.iter().any(|pseudo| name.contains(pseudo))
 }
 
 const GNSS_USB_VIDS: [u16; 2] = [0x1546, 0x091e];
@@ -661,7 +697,7 @@ const PERIPHERAL_WORDS: [&str; 14] = [
 
 const RECEIVER: u8 = 0;
 
-fn describes(device: &NmeaDeviceInfo, words: &[&str]) -> bool {
+fn describes(device: &SerialDeviceInfo, words: &[&str]) -> bool {
     device
         .product
         .iter()
@@ -672,7 +708,7 @@ fn describes(device: &NmeaDeviceInfo, words: &[&str]) -> bool {
         })
 }
 
-fn receiver_rank(device: &NmeaDeviceInfo) -> u8 {
+fn receiver_rank(device: &SerialDeviceInfo) -> u8 {
     if describes(device, &GNSS_WORDS)
         || device
             .usb_vid
@@ -686,8 +722,8 @@ fn receiver_rank(device: &NmeaDeviceInfo) -> u8 {
     }
 }
 
-fn nmea_device_info(info: SerialPortInfo) -> NmeaDeviceInfo {
-    let mut device = NmeaDeviceInfo {
+fn serial_device_info(info: SerialPortInfo) -> SerialDeviceInfo {
+    let mut device = SerialDeviceInfo {
         path: info.port_name,
         product: None,
         manufacturer: None,

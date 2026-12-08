@@ -106,7 +106,7 @@ impl<'a> Bench<'a> {
             heard: radio.hears(&after, &mine),
             kept: -(lost as i64),
             stays,
-            still: center_of(&after, lane.stream, &scope) == center_of(before, lane.stream, &scope),
+            still: center_of(&after, lane.stream, scope) == center_of(before, lane.stream, scope),
             reaches,
             load,
             order,
@@ -163,6 +163,7 @@ impl<'a> Bench<'a> {
 
 fn carried_info(decoder: &Placeable, stream: u32) -> ChannelInfo {
     ChannelInfo {
+        band: None,
         id: 0,
         stream,
         node: Some(decoder.node.clone()),

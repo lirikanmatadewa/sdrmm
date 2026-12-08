@@ -345,7 +345,7 @@ impl WebSocket {
                 };
                 if bytes.len() + block.len() > frame::MAX_PAYLOAD {
                     return self.broken(format!(
-                        "a fragmented WebSocket message exceeds the {} SDR-- will buffer",
+                        "a fragmented WebSocket message exceeds the {} SDRmm will buffer",
                         frame::MAX_PAYLOAD
                     ));
                 }
@@ -392,7 +392,7 @@ mod tests {
         let mut frame = vec![if fin { 0x80 | opcode } else { opcode }];
         match payload.len() {
             len if len < 126 => frame.push(len as u8),
-            len if len <= usize::from(u16::MAX) => {
+            len if u16::try_from(len).is_ok() => {
                 frame.push(126);
                 frame.extend_from_slice(&(len as u16).to_be_bytes());
             }
@@ -532,7 +532,7 @@ mod tests {
         let got = drain(&socket, 1);
         assert!(
             matches!(&got[0], Incoming::Text(text) if text == "beat"),
-            "the server saw the pong SDR-- sent back: {got:?}"
+            "the server saw the pong SDRmm sent back: {got:?}"
         );
     }
 

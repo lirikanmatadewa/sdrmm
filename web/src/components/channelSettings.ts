@@ -1,21 +1,43 @@
+import { AUDIO, CHANNEL_FREQUENCY_SEED_HZ, IF_FILTER_LIMITS } from "../lib/limits";
 import type {
   AudioProcessing,
+  ChannelBand,
   ChannelDescriptor,
   ChannelParams,
   ChannelSettings,
+  IfFilter,
+  IfNotch,
   NotchSettings,
-  ParamChoice,
-  ParamLimit,
   Squelch,
 } from "../lib/types";
-import type { Options } from "./controls";
+import { formatSignedHz } from "./format";
 
-export type ChannelTypeId = ChannelParams["type"];
+export function settledParams(
+  params: ChannelParams,
+  defaults: ChannelParams | undefined,
+): ChannelParams {
+  if (defaults === undefined || defaults.type !== params.type) {
+    return params;
+  }
+  const settled: Record<string, unknown> = { ...defaults.settings };
+  for (const [name, value] of Object.entries(params.settings as Record<string, unknown>)) {
+    if (value !== undefined) {
+      settled[name] = value;
+    }
+  }
+  return paramsWith(params.type, settled);
+}
 
-export type ChannelParamsOf<K extends ChannelTypeId> = Extract<
-  ChannelParams,
-  { type: K }
->["settings"];
+export function paramsWith(
+  type: string,
+  settings: Readonly<Record<string, unknown>>,
+): ChannelParams {
+  return { type, settings: settings };
+}
+
+export function channelFrequencyHz(settings: ChannelSettings): number {
+  return settings.frequency_hz ?? CHANNEL_FREQUENCY_SEED_HZ;
+}
 
 export function mergeChannelSettings(
   current: ChannelSettings,
@@ -26,7 +48,99 @@ export function mergeChannelSettings(
     squelch: edit.squelch ?? current.squelch ?? SQUELCH_OFF,
     params: edit.params ?? current.params,
     blanker: edit.blanker ?? current.blanker ?? {},
+    if_filter: edit.if_filter ?? current.if_filter ?? {},
   };
+}
+
+export const IF_LIMITS = {
+  maxNotches: IF_FILTER_LIMITS.notches,
+  edgeHz: IF_FILTER_LIMITS.edge_hz,
+  notchWidthHz: IF_FILTER_LIMITS.notch_width_hz,
+  notchWidthSeedHz: IF_FILTER_LIMITS.notch_width_seed_hz,
+  passbandHz: IF_FILTER_LIMITS.passband_hz,
+} as const;
+
+export type IfEdge = "low_hz" | "high_hz";
+
+export function ownIfEdgeHz(edge: IfEdge, own: ChannelBand): number {
+  return own[edge];
+}
+
+export function ifEdgeHz(filter: IfFilter, edge: IfEdge, own: ChannelBand): number {
+  return filter[edge] ?? ownIfEdgeHz(edge, own);
+}
+
+/** True when the edges leave less passband than the server accepts. */
+export function ifEdgesTooNarrow(filter: IfFilter, own: ChannelBand): boolean {
+  return ifEdgeHz(filter, "high_hz", own) - ifEdgeHz(filter, "low_hz", own) < IF_LIMITS.passbandHz;
+}
+
+/** An edge moved back onto the decoder's own is dropped, so the decoder keeps its filter. */
+export function withIfEdge(filter: IfFilter, edge: IfEdge, hz: number, own: ChannelBand): IfFilter {
+  return { ...filter, [edge]: hz === ownIfEdgeHz(edge, own) ? null : hz };
+}
+
+export function withIfNotchAdded(filter: IfFilter, atHz: number): IfFilter | null {
+  const notches = filter.notches ?? [];
+  if (notches.length >= IF_LIMITS.maxNotches) {
+    return null;
+  }
+  return {
+    ...filter,
+    notches: [...notches, { frequency_hz: atHz, width_hz: IF_LIMITS.notchWidthSeedHz }],
+  };
+}
+
+export function withIfNotchAt(filter: IfFilter, index: number, edit: Partial<IfNotch>): IfFilter {
+  const notches = (filter.notches ?? []).map((notch, at) =>
+    at === index ? { ...notch, ...edit } : notch,
+  );
+  return { ...filter, notches };
+}
+
+export function withIfNotchRemoved(filter: IfFilter, index: number): IfFilter {
+  return { ...filter, notches: (filter.notches ?? []).filter((_, at) => at !== index) };
+}
+
+export interface ChannelPassband {
+  lowHz: number;
+  highHz: number;
+  notches: readonly { atHz: number; widthHz: number }[];
+}
+
+/** What a channel decodes around its frequency: IF edges only narrow the decoder's own band. */
+export function channelPassband(filter: IfFilter | undefined, band: ChannelBand): ChannelPassband {
+  const own = { lowHz: band.low_hz, highHz: band.high_hz, notches: [] };
+  if (!(filter?.enabled ?? false)) {
+    return own;
+  }
+  return {
+    lowHz: Math.max(own.lowHz, filter?.low_hz ?? own.lowHz),
+    highHz: Math.min(own.highHz, filter?.high_hz ?? own.highHz),
+    notches: (filter?.notches ?? []).map((notch) => ({
+      atHz: notch.frequency_hz,
+      widthHz: notch.width_hz ?? IF_LIMITS.notchWidthSeedHz,
+    })),
+  };
+}
+
+export function ifFilterSummary(filter: IfFilter, own: ChannelBand): string {
+  const notches = filter.notches?.length ?? 0;
+  const edged = (filter.low_hz ?? null) !== null || (filter.high_hz ?? null) !== null;
+  if (!(filter.enabled ?? false)) {
+    return "off";
+  }
+  if (!edged && notches === 0) {
+    return "on";
+  }
+  const edges = (["low_hz", "high_hz"] as const).map((edge) =>
+    formatSignedHz(ifEdgeHz(filter, edge, own)),
+  );
+  const parts = edged ? [edges.join(" ")] : [];
+  if (notches > 0) {
+    parts.push(`${notches} notch${notches === 1 ? "" : "es"}`);
+  }
+  return parts.join(", ");
 }
 
 export const SQUELCH_RANGE_DB = { min: -120, max: 0 } as const;
@@ -72,69 +186,28 @@ export function nudgedSquelch(squelch: Squelch | undefined, deltaDb: number): Sq
   };
 }
 
-type Choice<V> = Extract<NonNullable<V>, string | number>;
-
-export function choiceOptions<V>(choices: readonly ParamChoice[], name: string): Options<V> {
-  const found = choices.find((choice) => choice.name === name);
-  return (found?.options ?? []).map((option) => ({
-    value: option.value as V,
-    label: option.label,
-    ...(option.title == null ? {} : { title: option.title }),
-  }));
-}
-
-export function choicesOf<S extends object, F extends keyof S & string>(
-  choices: readonly ParamChoice[],
-  _settings: S,
-  field: F,
-): Options<Choice<S[F]>> {
-  return choiceOptions(choices, field);
-}
-
-export function unsetAs<V, U extends string>(options: Options<V | null>, unset: U): Options<V | U> {
-  return options.map((option) => ({ ...option, value: option.value ?? unset }));
-}
-
-export interface NumberLimit {
-  min?: number;
-  max?: number;
-  step?: number;
-}
-
-export function limitOf(limits: readonly ParamLimit[] | undefined, name: string): NumberLimit {
-  const found = limits?.find((limit) => limit.name === name);
-  if (found === undefined) {
-    return {};
-  }
-  return { min: found.min, max: found.max, step: found.step ?? undefined };
-}
-
-export function scaledLimit(limit: NumberLimit, factor: number): NumberLimit {
-  return {
-    min: limit.min === undefined ? undefined : limit.min * factor,
-    max: limit.max === undefined ? undefined : limit.max * factor,
-    step: limit.step === undefined ? undefined : limit.step * factor,
-  };
-}
-
 export const AUDIO_DEFAULTS = {
-  blankerThreshold: 5,
-  clickThreshold: 6,
-  squelchAutoMarginDb: 8,
-  denoiseStrength: 0.5,
-  filterLowHz: 300,
-  filterHighHz: 3_000,
-  notchFreqHz: 1_000,
-  notchWidthHz: 100,
+  blankerThreshold: AUDIO.blanker_threshold_seed,
+  clickThreshold: AUDIO.click_threshold_seed,
+  squelchAutoMarginDb: AUDIO.squelch_auto_margin_seed_db,
+  denoiseStrength: AUDIO.denoise_strength_seed,
+  filterLowHz: AUDIO.filter_low_seed_hz,
+  filterHighHz: AUDIO.filter_high_seed_hz,
+  notchFreqHz: AUDIO.notch_freq_seed_hz,
+  notchWidthHz: AUDIO.notch_width_seed_hz,
+  peakFreqHz: AUDIO.peak_freq_seed_hz,
+  peakWidthHz: AUDIO.peak_width_seed_hz,
+  peakGainDb: AUDIO.peak_gain_seed_db,
 } as const;
 
 export const AUDIO_LIMITS = {
-  maxNotches: 4,
-  blankerThreshold: { min: 1.5, max: 20 },
-  clickThreshold: { min: 2, max: 20 },
-  squelchAutoMarginDb: { min: 2, max: 40 },
-  toneHz: { min: 30, max: 20_000 },
-  notchWidthHz: { min: 10, max: 2_000 },
+  maxNotches: AUDIO.notches,
+  blankerThreshold: AUDIO.blanker_threshold,
+  clickThreshold: AUDIO.click_threshold,
+  squelchAutoMarginDb: AUDIO.squelch_auto_margin_db,
+  toneHz: AUDIO.tone_hz,
+  notchWidthHz: AUDIO.notch_width_hz,
+  peakGainDb: AUDIO.peak_gain_db,
 } as const;
 
 export function mergeAudio(
@@ -174,6 +247,7 @@ export function audioChainActive(audio: AudioProcessing | undefined): boolean {
     (audio.click_removal?.enabled ?? false) ||
     (audio.filter?.enabled ?? false) ||
     (audio.notches?.length ?? 0) > 0 ||
+    (audio.peak?.enabled ?? false) ||
     (audio.auto_notch ?? false) ||
     (audio.denoise?.enabled ?? false) ||
     (audio.agc ?? "off") !== "off"
@@ -193,98 +267,29 @@ export interface RadioWindow {
   highHz: number;
 }
 
-/// What a radio can hear right now, edge to edge, with room for a channel of this width.
+/** The channel frequencies a radio can hear right now with the whole of `band` inside its span. */
 export function radioWindowHz(
   centerHz: number | null | undefined,
   spanHz: number | null | undefined,
-  descriptor: ChannelDescriptor | undefined,
+  band: ChannelBand | null,
 ): RadioWindow | null {
-  const limitHz = offsetLimitHz(spanHz, descriptor);
-  if (limitHz === null || centerHz == null || !Number.isFinite(centerHz)) {
+  if (spanHz == null || !Number.isFinite(spanHz) || spanHz <= 0) {
     return null;
   }
-  return { lowHz: centerHz - limitHz, highHz: centerHz + limitHz };
+  if (centerHz == null || !Number.isFinite(centerHz)) {
+    return null;
+  }
+  const lowHz = centerHz - spanHz / 2 - (band?.low_hz ?? 0);
+  const highHz = centerHz + spanHz / 2 - (band?.high_hz ?? 0);
+  return lowHz <= highHz ? { lowHz, highHz } : { lowHz: centerHz, highHz: centerHz };
 }
 
 export function reachesHz(frequencyHz: number, window: RadioWindow | null): boolean {
   return window === null || (frequencyHz >= window.lowHz && frequencyHz <= window.highHz);
 }
 
-const LORA_BANDWIDTH_HZ: Record<NonNullable<ChannelParamsOf<"lora">["bandwidth"]>, number> = {
-  khz7_8: 500_000 / 64,
-  khz10_4: 500_000 / 48,
-  khz15_6: 500_000 / 32,
-  khz20_8: 500_000 / 24,
-  khz31_25: 500_000 / 16,
-  khz41_7: 500_000 / 12,
-  khz62_5: 500_000 / 8,
-  khz125: 500_000 / 4,
-  khz250: 500_000 / 2,
-  khz500: 500_000,
-};
-
-const REMOTE_ID_WIDTH_HZ: Record<NonNullable<ChannelParamsOf<"remote_id">["link"]>, number> = {
-  bluetooth: 2_000_000,
-  bluetooth_band: 18_000_000,
-  wifi: 20_000_000,
-};
-
-const BLE_WIDTH_HZ: Record<NonNullable<ChannelParamsOf<"ble">["link"]>, number> = {
-  channel: 2_000_000,
-  band: 18_000_000,
-};
-
-const PER_BAUD: Record<NonNullable<ChannelParamsOf<"per">["baud"]>, number> = {
-  baud1200: 1_200,
-  baud2400: 2_400,
-  baud4800: 4_800,
-  baud9600: 9_600,
-};
-
-const AIRTIME_WIDTH_HZ: Record<NonNullable<ChannelParamsOf<"wifi_occupancy">["span"]>, number> = {
-  mhz20: 17_000_000,
-  mhz40: 37_000_000,
-  mhz80: 77_000_000,
-};
-
-export function paramBandwidthHz(params: ChannelParams): number | null {
-  if (params.type === "ble") {
-    return BLE_WIDTH_HZ[params.settings.link ?? "channel"];
-  }
-  if (params.type === "wifi_occupancy" || params.type === "ism_survey") {
-    return AIRTIME_WIDTH_HZ[params.settings.span ?? "mhz20"];
-  }
-  if (params.type === "per") {
-    return 3 * PER_BAUD[params.settings.baud ?? "baud9600"];
-  }
-  if (params.type === "remote_id") {
-    return REMOTE_ID_WIDTH_HZ[params.settings.link ?? "bluetooth"];
-  }
-  if (params.type === "lora") {
-    return LORA_BANDWIDTH_HZ[params.settings.bandwidth ?? "khz125"] ?? null;
-  }
-  return "bandwidth_hz" in params.settings && typeof params.settings.bandwidth_hz === "number"
-    ? params.settings.bandwidth_hz
-    : null;
-}
-
-export function channelWidthHz(
-  params: ChannelParams | undefined,
-  descriptor: ChannelDescriptor | undefined,
-): number | null {
-  const width =
-    (params === undefined ? null : paramBandwidthHz(params)) ?? descriptor?.bandwidth_hz;
-  return width !== undefined && Number.isFinite(width) && width > 0 ? width : null;
-}
-
-export function offsetLimitHz(
-  spanHz: number | null | undefined,
-  descriptor: ChannelDescriptor | undefined,
-): number | null {
-  if (spanHz == null || !Number.isFinite(spanHz) || spanHz <= 0) {
-    return null;
-  }
-  return Math.max(0, (spanHz - (descriptor?.bandwidth_hz ?? 0)) / 2);
+export function bandWidthHz(band: ChannelBand | null): number | null {
+  return band === null ? null : band.high_hz - band.low_hz;
 }
 
 export function clampOffsetHz(hz: number, limitHz: number | null): number {

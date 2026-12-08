@@ -1,14 +1,22 @@
 import type { Options } from "../../components/controls";
 import { ROTATOR_LIMITS } from "../../lib/limits";
-import type { RotatorAxes, RotatorLink, RotatorMode, RotatorNode, SkyPoint } from "../../lib/types";
+import type {
+  PatchNode,
+  RotatorAxes,
+  RotatorLead,
+  RotatorLink,
+  RotatorMode,
+  RotatorNode,
+  SkyPoint,
+} from "../../lib/types";
 import { compass } from "./satellite";
 
-export const ROTATOR_BAUDS = [1_200, 4_800, 9_600, 19_200, 38_400].map((baud) => ({
+export const ROTATOR_BAUDS = [1_200, 4_800, 9_600, 19_200, 38_400, 57_600, 115_200].map((baud) => ({
   value: String(baud),
 }));
 
 export const ROTATOR_MODES: Options<RotatorMode> = [
-  { value: "track", label: "Track", title: "Follow the wired satellite" },
+  { value: "track", label: "Track", title: "Follow the best pass in view" },
   { value: "manual", label: "Manual", title: "Point where you set" },
   { value: "park", label: "Park", title: "Go to the park position" },
   { value: "stop", label: "Stop", title: "Halt both axes" },
@@ -32,11 +40,30 @@ export function aimLabel(aim: SkyPoint | null | undefined, axes: RotatorAxes): s
   return axes === "azimuth" ? bearing : `${bearing}, ${aim.elevation_deg.toFixed(0)}°`;
 }
 
+/** What the rotator follows: the target's own name, else the node's label, else its id. */
+export function leadLabel(
+  lead: RotatorLead | null | undefined,
+  nodes: readonly PatchNode[],
+): string | null {
+  if (lead == null) {
+    return null;
+  }
+  return lead.name ?? nodes.find((node) => node.id === lead.node)?.label ?? lead.node;
+}
+
 export function elevationMax(axes: RotatorAxes, flip: boolean): number {
   if (axes === "azimuth") {
     return 0;
   }
   return flip ? ROTATOR_LIMITS.flip_elevation_deg : ROTATOR_LIMITS.level_elevation_deg;
+}
+
+export function flipsOver(link: RotatorLink | null | undefined): boolean {
+  return link?.type !== "winegard";
+}
+
+export function flipped(data: RotatorNode): boolean {
+  return (data.flip ?? false) && flipsOver(data.link);
 }
 
 export function withRange(data: RotatorNode, azimuthMaxDeg: number): Partial<RotatorNode> {
@@ -50,6 +77,12 @@ export function withRange(data: RotatorNode, azimuthMaxDeg: number): Partial<Rot
 export function serialLink(device: string): RotatorLink {
   return { type: "gs232", device, baud: ROTATOR_LIMITS.gs232_baud };
 }
+
+export function winegardLink(device: string): RotatorLink {
+  return { type: "winegard", device, baud: ROTATOR_LIMITS.winegard_baud };
+}
+
+export const VIRTUAL_LINK: RotatorLink = { type: "virtual" };
 
 export function rotctldLink(address: string = ROTATOR_LIMITS.rotctld_address): RotatorLink {
   return { type: "rotctld", address };

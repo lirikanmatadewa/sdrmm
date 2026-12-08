@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::{
     collections::HashSet,
     net::SocketAddr,
@@ -11,6 +13,7 @@ use std::{
 
 use axum::Router;
 use sdrmm_engine::Engine;
+use supervise::Restart;
 use tower_http::{
     compression::predicate::{NotForContentType, Predicate},
     cors::CorsLayer,
@@ -20,12 +23,14 @@ pub const HOTPLUG_INTERVAL: Duration = Duration::from_secs(5);
 pub const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 
 mod activity;
+mod aims;
 mod apply;
 mod array;
 mod assets;
 mod audio_fx;
 mod auth;
 mod bandplan;
+mod bearing_fix;
 mod calibration;
 mod calls;
 mod control;
@@ -36,11 +41,13 @@ pub mod denoise_models;
 pub(crate) mod df_fusion;
 pub mod diagnostics;
 pub mod doctor;
+mod encoders;
 mod event_output;
 mod events;
+mod examples;
+mod followers;
 mod fusion_routes;
 mod gps;
-mod health;
 mod images;
 mod ionosonde;
 mod json;
@@ -55,27 +62,39 @@ pub mod phones;
 mod placement;
 mod presence;
 mod problems;
-mod radar;
 mod rebind;
 mod recorders;
 mod reference;
-mod remote;
+mod remember;
+mod reports;
 mod resolved;
 mod rest;
 mod rotators;
+mod run_gate;
 mod satellites;
+mod schedules;
 mod sinks;
+mod sky_scans;
+mod speakers;
+mod speech_models;
 mod store;
+mod stream_out;
+mod supervise;
 mod surfaces;
 mod survey;
+mod sweeps;
 mod templates;
+mod test_workspace;
 pub mod tls;
+mod transcriber;
+mod transmit;
 mod trunking;
+mod voice_chat;
 mod workspace;
 mod ws;
 
-pub use remote::device_name;
-pub use store::{RemotePairing, Store, StoreError};
+pub use auth::OidcOptions;
+pub use store::{Store, StoreError};
 
 pub trait NativeShell: Send + Sync + std::fmt::Debug {
     fn reveal(&self, path: &Path) -> std::io::Result<()>;
@@ -86,8 +105,8 @@ pub trait NativeShell: Send + Sync + std::fmt::Debug {
 pub struct ServerOptions {
     pub dev_cors: bool,
     pub token: Option<String>,
+    pub oidc: Option<OidcOptions>,
     pub shell: Option<Arc<dyn NativeShell>>,
-    pub remote_app: Option<url::Url>,
 }
 
 #[derive(Clone)]
@@ -113,25 +132,38 @@ pub(crate) struct AppState {
     pub(crate) resolved: Arc<resolved::ResolvedHub>,
     pub(crate) problems: Arc<problems::ProblemBoard>,
     pub(crate) presence: Arc<presence::Presence>,
+    pub(crate) webtransport: Arc<ws::webtransport::Advert>,
+    pub(crate) pictures: Arc<ws::jpeg::Memo>,
+    pub(crate) spectra: Arc<ws::spectrum::SpectrumShare>,
     pub(crate) control: Arc<control::ControlBus>,
+    pub(crate) runs: Arc<run_gate::RunGate>,
     pub(crate) satellites: Arc<satellites::SatelliteHub>,
+    pub(crate) schedules: Arc<schedules::ScheduleHub>,
     pub(crate) rotators: Arc<rotators::RotatorHub>,
+    pub(crate) aims: Arc<aims::AimHub>,
+    pub(crate) sky_scans: Arc<sky_scans::SkyScanHub>,
     pub(crate) reference: Arc<reference::Reference>,
+    pub(crate) sweeps: Arc<sweeps::SweepGate>,
     pub(crate) cps: Arc<cps::CpsHub>,
     pub(crate) fusion: df_fusion::SharedFusion,
     pub(crate) shell: Option<Arc<dyn NativeShell>>,
     pub(crate) arrays: Arc<array::ArrayHub>,
-    pub(crate) radar: Arc<radar::RadarHub>,
+    pub(crate) reports: Arc<reports::ReportHub>,
     pub(crate) surfaces: Arc<surfaces::SurfaceHub>,
     pub(crate) survey: Arc<survey::SurveyHub>,
+    pub(crate) encoders: Arc<encoders::EncoderLinks>,
     pub(crate) phones: Arc<phones::Phones>,
     pub(crate) gate: Arc<phones::gate::PhoneGate>,
     pub(crate) server_id: Arc<str>,
     pub(crate) server_name: Arc<str>,
     pub(crate) dev_cors: bool,
     pub(crate) data_dir: Option<PathBuf>,
-    pub(crate) remote: Arc<remote::RemoteHub>,
+    pub(crate) chat_sessions: Arc<voice_chat::Sessions>,
     pub(crate) denoise: Arc<denoise_models::Downloads>,
+    pub(crate) speech: Arc<speech_models::SpeechModels>,
+    pub(crate) transcribers: Arc<transcriber::TranscriberHub>,
+    pub(crate) streams: Arc<stream_out::StreamHub>,
+    pub(crate) supervisor: supervise::Supervisor,
     started: std::time::Instant,
 }
 
@@ -139,11 +171,14 @@ impl AppState {
     fn new(engine: Arc<Engine>, store: Arc<Store>) -> Self {
         let server_id = store.server_id();
         let phones = Arc::new(phones::Phones::new(store.clone()));
+        let runs = Arc::new(run_gate::RunGate::default());
+        let sessions = Arc::new(auth::Sessions::new(store.clone()));
+        let chat_sessions = Arc::new(voice_chat::Sessions::new(store.clone(), None));
+        let supervisor = supervise::Supervisor::new(Arc::downgrade(&engine));
         Self {
             engine,
-            remote: Arc::new(remote::RemoteHub::new(None, store.clone(), health::idle())),
             store,
-            auth: auth::Auth::default(),
+            auth: auth::Auth::open(sessions),
             db_path: None,
             recordings_gate: Arc::new(std::sync::Mutex::new(())),
             apply_gate: Arc::new(std::sync::Mutex::new(())),
@@ -159,27 +194,41 @@ impl AppState {
             unrestored: Arc::new(std::sync::Mutex::new(Vec::new())),
             restored: Arc::new(std::sync::Mutex::new(HashSet::new())),
             gps: Arc::new(gps::GpsHub::default()),
-            resolved: Arc::default(),
+            resolved: Arc::new(resolved::ResolvedHub::default().gated_by(runs.clone())),
             problems: Arc::default(),
             presence: Arc::default(),
-            control: Arc::default(),
+            webtransport: Arc::default(),
+            pictures: Arc::default(),
+            spectra: Arc::default(),
+            control: Arc::new(control::ControlBus::gated_by(runs.clone())),
+            runs,
             satellites: Arc::new(satellites::SatelliteHub::default()),
+            schedules: Arc::default(),
             rotators: Arc::default(),
+            aims: Arc::default(),
+            sky_scans: Arc::default(),
             reference: Arc::default(),
             cps: Arc::new(cps::CpsHub::default()),
+            sweeps: Arc::default(),
             fusion: Arc::new(df_fusion::FusionHub::default()),
             shell: None,
             arrays: Arc::default(),
-            radar: Arc::default(),
+            reports: Arc::default(),
             surfaces: Arc::default(),
             survey: Arc::default(),
+            encoders: Arc::default(),
             phones,
             gate: Arc::default(),
             server_id,
             server_name: net::host_label().into(),
             dev_cors: false,
             data_dir: None,
+            chat_sessions,
             denoise: Arc::default(),
+            speech: Arc::default(),
+            transcribers: Arc::default(),
+            streams: Arc::default(),
+            supervisor,
             started: std::time::Instant::now(),
         }
     }
@@ -246,21 +295,24 @@ fn openapi_route(api: &utoipa::openapi::OpenApi) -> axum::routing::MethodRouter<
     })
 }
 
-fn configure(state: &mut AppState, options: &ServerOptions) -> health::Reporter {
-    state.auth = auth::Auth::new(options.token.as_deref());
-    state.shell = options.shell.clone();
+fn configure(state: &mut AppState, options: &ServerOptions) -> std::io::Result<()> {
+    let oidc = options
+        .oidc
+        .clone()
+        .map(|oidc| {
+            if let Some(secret) = &oidc.client_secret {
+                diagnostics::hide_secret(secret);
+            }
+            auth::Oidc::new(oidc).map_err(std::io::Error::other)
+        })
+        .transpose()?;
+    state.auth = state.auth.configured(options.token.as_deref(), oidc);
+    state.shell.clone_from(&options.shell);
     state.dev_cors = options.dev_cors;
-    let health = health::Reporter::new(state);
-    health.refresh();
-    state.remote = Arc::new(remote::RemoteHub::new(
-        options.remote_app.as_ref(),
-        state.store.clone(),
-        health.subscribe(),
-    ));
     if let Some(token) = &options.token {
         diagnostics::hide_secret(token);
     }
-    health
+    Ok(())
 }
 
 #[cfg(test)]
@@ -270,10 +322,9 @@ fn router_with_state(state: AppState, options: &ServerOptions) -> (Router, Backg
 
 #[cfg(test)]
 fn main_router(mut state: AppState, options: &ServerOptions, tls: bool) -> (Router, Background) {
-    let health = configure(&mut state, options);
-    let background = start_runtime(&state, health);
+    configure(&mut state, options).expect("sign-in client");
+    let background = start_runtime(&state);
     let app = app(&state, auth::ListenerRole::Main, tls);
-    state.remote.attach(app.clone());
     (app, background)
 }
 
@@ -300,7 +351,8 @@ fn app(state: &AppState, role: auth::ListenerRole, tls: bool) -> Router {
         tower_http::compression::CompressionLayer::new().compress_when(
             tower_http::compression::predicate::DefaultPredicate::new()
                 .and(NotForContentType::const_new("application/x-tar"))
-                .and(NotForContentType::const_new("audio/wav")),
+                .and(NotForContentType::const_new("audio/wav"))
+                .and(NotForContentType::const_new("video/mp2t")),
         ),
     );
     if state.dev_cors && role == auth::ListenerRole::Main {
@@ -309,42 +361,44 @@ fn app(state: &AppState, role: auth::ListenerRole, tls: bool) -> Router {
     app
 }
 
-fn start_runtime(state: &AppState, health: health::Reporter) -> Background {
-    let background = start_background(state, health);
+fn start_runtime(state: &AppState) -> Background {
+    let background = start_background(state);
     workspace::spawn_autosave(state);
     placement::spawn_settling(state);
-    resolved::follow(state, "positions", |state| state.gps.reconcile(state));
-    resolved::follow(state, "satellites", |state| {
-        state.satellites.reconcile(state)
+    resolved::track(state, "positions", |state| state.gps.reconcile(state));
+    resolved::track(state, "satellites", |state| {
+        state.satellites.reconcile(state);
     });
-    resolved::follow(state, "rotators", |state| state.rotators.reconcile(state));
-    resolved::follow(state, "control", |state| {
+    resolved::track(state, "rotators", |state| state.rotators.reconcile(state));
+    resolved::track(state, "control", |state| {
         state
             .control
             .settle(&state.engine, &state.resolved.current().patch);
     });
-    audio_fx::follow(state);
+    run_gate::follow(state);
+    schedules::follow(state);
+    stream_out::follow(state);
     array::start_pump(state);
-    radar::start(state);
+    reports::start(state);
+    aims::start(state);
+    sky_scans::follow(state);
     df_fusion::start(state);
     fusion_routes::start(state);
+    bearing_fix::start(state);
+    transcriber::start(state);
     sinks::start(state);
-    survey::follow(state);
+    followers::start(state);
     missions::watch::spawn(state);
     state.gps.spawn_watchdog(state);
+    state.gps.spawn_replay(state);
     phones::spawn_flusher(state);
     background
 }
 
+/// Stops every background part when the server it belongs to goes.
 struct Background {
-    tasks: Vec<BackgroundTask>,
-    remote: Arc<remote::RemoteHub>,
+    supervisor: supervise::Supervisor,
     detached: bool,
-}
-
-enum BackgroundTask {
-    Task(tokio::task::JoinHandle<()>),
-    Owned,
 }
 
 #[cfg(test)]
@@ -356,144 +410,100 @@ impl Background {
 
 impl Drop for Background {
     fn drop(&mut self) {
-        if self.detached {
-            return;
-        }
-        self.remote.shutdown();
-        for task in &self.tasks {
-            if let BackgroundTask::Task(task) = task {
-                task.abort();
-            }
+        if !self.detached {
+            self.supervisor.stop();
         }
     }
 }
 
-fn start_background(state: &AppState, health: health::Reporter) -> Background {
-    let resolved = {
-        let state = state.clone();
-        spawn_task("sdrmm-resolved", move || resolved::run(state))
-    };
-    let decoded = {
-        let router = decoded::Router {
-            engine: Arc::downgrade(&state.engine),
-            resolved: state.resolved.subscribe(),
-            feed: state.decoded.clone(),
-            reference: state.reference.clone(),
-            activity: state.activity.clone(),
-        };
-        spawn_task("sdrmm-decoded", move || decoded::run(router))
-    };
-    let activity = {
-        let engine = Arc::downgrade(&state.engine);
-        let activity = state.activity.clone();
-        let resolved = state.resolved.subscribe();
-        spawn_task("sdrmm-activity", move || {
-            activity::run(engine, activity, resolved)
+fn start_background(state: &AppState) -> Background {
+    let parts = &state.supervisor;
+    let kept = state.clone();
+    parts.keep("patch resolver", Restart::OnPanic, move || {
+        resolved::run(kept.clone())
+    });
+    let kept = state.clone();
+    parts.keep("decoded records", Restart::OnPanic, move || {
+        decoded::run(decoded::Router {
+            engine: Arc::downgrade(&kept.engine),
+            resolved: kept.resolved.subscribe(),
+            feed: kept.decoded.clone(),
+            reference: kept.reference.clone(),
+            activity: kept.activity.clone(),
         })
-    };
-    let rebind = {
-        let state = state.clone();
-        spawn_task("sdrmm-rebind", move || rebind::run(state))
-    };
-    let log = {
-        let engine = Arc::downgrade(&state.engine);
-        let store = state.store.clone();
-        let dropped = state.decoder_log_dropped.clone();
-        let records = state.decoded.subscribe();
-        spawn_task("sdrmm-decoderlog", move || {
-            decoderlog::run(records, engine, store, dropped)
+    });
+    let kept = state.clone();
+    parts.keep("activity", Restart::OnPanic, move || {
+        activity::run(
+            Arc::downgrade(&kept.engine),
+            kept.activity.clone(),
+            kept.resolved.subscribe(),
+        )
+    });
+    let kept = state.clone();
+    parts.keep("rebind", Restart::OnPanic, move || {
+        rebind::run(kept.clone(), rebind::Saved::active(&kept))
+    });
+    let kept = state.clone();
+    parts.keep("decoder log", Restart::OnPanic, move || {
+        decoderlog::run(
+            kept.decoded.subscribe(),
+            Arc::downgrade(&kept.engine),
+            kept.store.clone(),
+            kept.decoder_log_dropped.clone(),
+        )
+    });
+    let kept = state.clone();
+    parts.keep("trunking", Restart::OnPanic, move || {
+        trunking::watch_patch(
+            Arc::downgrade(&kept.engine),
+            kept.store.clone(),
+            kept.resolved.subscribe(),
+        )
+    });
+    let kept = state.clone();
+    parts.keep("monitors", Restart::OnPanic, move || {
+        monitor::run(monitor::Watch {
+            engine: Arc::downgrade(&kept.engine),
+            resolved: kept.resolved.subscribe(),
+            problems: kept.problems.clone(),
+            calls: kept.calls.clone(),
         })
-    };
-    let patch = {
-        let engine = Arc::downgrade(&state.engine);
-        let store = state.store.clone();
-        let resolved = state.resolved.subscribe();
-        spawn_task("sdrmm-trunking", move || {
-            trunking::watch_patch(engine, store, resolved)
+    });
+    let kept = state.clone();
+    parts.keep("calls", Restart::OnPanic, move || {
+        calls::run(calls::CallWatch {
+            engine: Arc::downgrade(&kept.engine),
+            calls: kept.calls.clone(),
+            resolved: kept.resolved.subscribe(),
+            problems: kept.problems.clone(),
         })
-    };
-    let monitor = {
-        let watch = monitor::Watch {
-            engine: Arc::downgrade(&state.engine),
-            resolved: state.resolved.subscribe(),
-            problems: state.problems.clone(),
-            calls: state.calls.clone(),
-        };
-        spawn_task("sdrmm-monitors", move || monitor::run(watch))
-    };
-    let calls = {
-        let watch = calls::CallWatch {
-            engine: Arc::downgrade(&state.engine),
-            calls: state.calls.clone(),
-            resolved: state.resolved.subscribe(),
-            problems: state.problems.clone(),
-        };
-        spawn_task("sdrmm-calls", move || calls::run(watch))
-    };
-    let images = {
-        let state = state.clone();
-        spawn_task("sdrmm-images", move || images::run(state))
-    };
-    let event_output = {
-        let engine = Arc::downgrade(&state.engine);
-        let patch = state.resolved.subscribe();
-        let calls = state.calls.clone();
-        let records = state.decoded.subscribe();
-        let shell = state.shell.clone();
-        spawn_task("sdrmm-event-output", move || {
-            event_output::run(records, engine, patch, calls, shell)
-        })
-    };
-    let health = spawn_task("sdrmm-health", move || health.run());
+    });
+    let kept = state.clone();
+    parts.keep("images", Restart::OnPanic, move || {
+        images::run(kept.clone())
+    });
+    let kept = state.clone();
+    parts.keep("event outputs", Restart::OnPanic, move || {
+        event_output::run(
+            kept.decoded.subscribe(),
+            Arc::downgrade(&kept.engine),
+            kept.resolved.subscribe(),
+            kept.calls.clone(),
+            kept.shell.clone(),
+            kept.store.clone(),
+        )
+    });
     Background {
-        tasks: vec![
-            resolved,
-            decoded,
-            activity,
-            rebind,
-            log,
-            patch,
-            calls,
-            images,
-            event_output,
-            monitor,
-            health,
-        ],
-        remote: state.remote.clone(),
+        supervisor: state.supervisor.clone(),
         detached: false,
     }
-}
-
-fn spawn_task<F, Fut>(name: &'static str, make: F) -> BackgroundTask
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let _guard = handle.enter();
-        return BackgroundTask::Task(tokio::spawn(make()));
-    }
-    let spawned = std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || {
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(make()),
-                Err(err) => tracing::error!(error = %err, name, "no runtime for a background task"),
-            }
-        });
-    if let Err(err) = spawned {
-        tracing::error!(error = %err, name, "failed to start a background task");
-    }
-    BackgroundTask::Owned
 }
 
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     pub scheme: &'static str,
-    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    task: supervise::Owned<std::io::Result<()>>,
     _gate: phones::gate::GateGuard,
     _background: Background,
 }
@@ -502,38 +512,41 @@ impl ServerHandle {
     pub async fn join(mut self) -> std::io::Result<()> {
         match (&mut self.task).await {
             Ok(res) => res,
-            Err(join_err) => Err(std::io::Error::other(join_err)),
+            Err(ended) => Err(std::io::Error::other(ended)),
         }
-    }
-}
-
-impl Drop for ServerHandle {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
 pub async fn serve(config: Config, engine: Arc<Engine>) -> std::io::Result<ServerHandle> {
     refuse_phone_token(&config.options)?;
+    #[cfg(feature = "dvsi")]
+    if !sdrmm_codec::voice::chip::install_vocoder_chips(Arc::new(sdrmm_dvsi::Chips::new())) {
+        tracing::debug!("vocoder chips already installed");
+    }
     engine.start_hotplug_prober(HOTPLUG_INTERVAL)?;
     engine.start_level_meter(LEVEL_INTERVAL)?;
-    engine.start_occupancy_collector(HOTPLUG_INTERVAL)?;
     log_start(&config, &engine);
+    tidy_recordings(&engine);
     let store = Store::open(config.db_path.as_deref()).map_err(std::io::Error::other)?;
     workspace::adopt_named_devices(&engine, &store);
     let mut state = AppState::new(engine, Arc::new(store));
-    let health = configure(&mut state, &config.options);
+    configure(&mut state, &config.options)?;
     state.db_path = config.db_path.clone();
     state.data_dir = config
         .db_path
         .as_deref()
         .and_then(Path::parent)
         .map(Path::to_path_buf);
+    state.chat_sessions = Arc::new(voice_chat::Sessions::new(
+        state.store.clone(),
+        state.data_dir.clone(),
+    ));
     if let Some(dir) = &state.data_dir {
         state
             .engine
             .denoise_models()
             .set_dir(dir.join("denoise-models"));
+        state.speech.set_dir(dir.join("speech-models"));
         state.reference.attach(dir.join("reference"));
     }
     let served = config
@@ -550,27 +563,36 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> std::io::Result<Serve
         config.tls.as_ref(),
         served.as_ref(),
     ));
-    let mut background = start_runtime(&state, health);
+    let background = start_runtime(&state);
     let reference = state.reference.clone();
-    background
-        .tasks
-        .push(spawn_task("sdrmm-reference", move || reference.run()));
+    state
+        .supervisor
+        .keep("reference data", Restart::OnPanic, move || {
+            reference.clone().run()
+        });
     let app = app(&state, auth::ListenerRole::Main, served.is_some());
-    state.remote.attach(app.clone());
     let scheme = if served.is_some() { "https" } else { "http" };
-    tracing::info!(%local_addr, scheme, "SDR-- server listening");
-    let task = match served {
-        Some(served) => {
-            let server = axum_server::from_tcp_rustls(
-                listener,
-                axum_server::tls_rustls::RustlsConfig::from_config(served.config),
-            )?;
-            tokio::spawn(async move { server.serve(app.into_make_service()).await })
-        }
-        None => {
-            let listener = tokio::net::TcpListener::from_std(listener)?;
-            tokio::spawn(async move { axum::serve(listener, app).await })
-        }
+    if served.is_some()
+        && let Err(error) = ws::webtransport::start(&state, local_addr)
+    {
+        tracing::warn!(%error, "WebTransport is off");
+    }
+    tracing::info!(%local_addr, scheme, "SDRmm server listening");
+    let task = if let Some(served) = served {
+        let server = axum_server::from_tcp_rustls(
+            listener,
+            axum_server::tls_rustls::RustlsConfig::from_config(served.config),
+        )?
+        .map(tls::redirect::RedirectPlain::before);
+        supervise::spawn("web server", async move {
+            server.serve(app.into_make_service()).await
+        })
+    } else {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        supervise::spawn(
+            "web server",
+            async move { axum::serve(listener, app).await },
+        )
     };
     let gate = phones::gate::GateGuard::new(state.gate.clone());
     state.gate.restore(&state).await;
@@ -598,17 +620,65 @@ fn refuse_phone_token(options: &ServerOptions) -> std::io::Result<()> {
 }
 
 fn log_start(config: &Config, engine: &Engine) {
-    match &config.db_path {
-        Some(path) => tracing::info!(db = %path.display(), "opening database"),
-        None => tracing::info!("using in-memory database (nothing will persist)"),
+    if let Some(path) = &config.db_path {
+        tracing::info!(db = %path.display(), "opening database");
+    } else {
+        tracing::info!("using in-memory database (nothing will persist)");
     }
-    match engine.recordings_dir() {
-        Some(dir) => tracing::info!(dir = %dir.display(), "recordings directory"),
-        None => tracing::info!("recording disabled (engine has no recordings directory)"),
+    if let Some(dir) = engine.recordings_dir() {
+        tracing::info!(dir = %dir.display(), "recordings directory");
+    } else {
+        tracing::info!("recording disabled (engine has no recordings directory)");
     }
-    match &config.options.token {
-        Some(_) => tracing::info!("shared-token auth enabled"),
-        None => tracing::info!("no token: LAN-trusted, unauthenticated"),
+    if config.options.token.is_some() {
+        tracing::info!("shared-token auth enabled");
+    } else {
+        tracing::info!("no token: LAN-trusted, unauthenticated");
+    }
+}
+
+fn tidy_recordings(engine: &Engine) {
+    let Some(dir) = engine.recordings_dir() else {
+        return;
+    };
+    sweep_import_spools(dir);
+    recover_unfinished_takes(dir);
+}
+
+fn recover_unfinished_takes(dir: &Path) {
+    match sdrmm_recorder::recover_unfinished(dir) {
+        Ok(recovery) => {
+            for stem in recovery.recovered {
+                tracing::info!(stem = %stem.display(), "recovered a take a crash cut off");
+            }
+            for (stem, error) in recovery.failed {
+                tracing::warn!(
+                    stem = %stem.display(),
+                    %error,
+                    "could not recover a take a crash cut off"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                %error,
+                "could not look for takes a crash cut off"
+            );
+        }
+    }
+}
+
+fn sweep_import_spools(dir: &Path) {
+    match sdrmm_recorder::sweep_spools(dir) {
+        Ok(removed) => {
+            for path in removed {
+                tracing::info!(path = %path.display(), "removed a spool a crashed import left");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "could not clear old import spools");
+        }
     }
 }
 
@@ -628,8 +698,7 @@ fn main_listener(
             stable_key: own_key && served.is_some(),
             names: served
                 .filter(|_| named)
-                .map(|served| served.names.clone())
-                .unwrap_or_default(),
+                .map_or_default(|served| served.names.clone()),
         },
         own_key: served
             .filter(|_| own_key)
@@ -639,3 +708,12 @@ fn main_listener(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+/// Every test in this binary runs against the built-in decoders and processors, installed once
+/// before main.
+#[ctor::ctor(unsafe)]
+fn install_for_tests() {
+    sdrmm_channels::builtin::install();
+    sdrmm_array::builtin::install();
+}

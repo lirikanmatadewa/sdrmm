@@ -3,13 +3,15 @@ import { recordEvent } from "../lib/diagnostics";
 import { unwrapTrail } from "../lib/map/bounds";
 import { setSourceData } from "../lib/map/sources";
 import { entityKey, lastSeenMs } from "../lib/sinks";
-import type { Entity, Hue, MapSymbol } from "../lib/types";
+import type { Entity, Hue } from "../lib/types";
 import { type Lnglat, lnglat } from "./geometry";
-import { addShape, emptyShapes, type ShapeFeatures } from "./shapes";
+import { addShape, emptyShapes, type LineFeature, type ShapeFeatures } from "./shapes";
 import {
   DOT_RADIUS,
   ICON_SCALE,
   iconName,
+  type KnownSymbol,
+  knownSymbol,
   LABEL_OFFSET_EM,
   labelInk,
   SYMBOL_ICON,
@@ -28,6 +30,7 @@ export const SINK_SOURCES = {
 export const SINK_LAYERS = [
   "sink-fills",
   "sink-lines",
+  "sink-dashed",
   "sink-trails",
   "sink-pins",
   "sink-pin-labels",
@@ -41,13 +44,13 @@ export const HIT_SLOP_PX = 9;
 export const FADE_AFTER_MS = 300_000;
 const MIN_FRESH = 0.25;
 
-const SYMBOLS = Object.keys(SYMBOL_ICON) as MapSymbol[];
+const SYMBOLS = Object.keys(SYMBOL_ICON) as KnownSymbol[];
 
 export interface EntityProps {
   key: string;
   color: string;
   label: string;
-  symbol: MapSymbol;
+  symbol: KnownSymbol;
   offset: number;
   radius: number;
   heading?: number;
@@ -80,6 +83,7 @@ export function entityCollection(entities: readonly Entity[], colors: HueColors)
       continue;
     }
     const heading = place.heading_deg ?? undefined;
+    const symbol = knownSymbol(entity.symbol);
     features.push({
       type: "Feature",
       geometry: { type: "Point", coordinates: lnglat(place.at) },
@@ -87,9 +91,9 @@ export function entityCollection(entities: readonly Entity[], colors: HueColors)
         key: entityKey(entity.key),
         color: colors[entity.hue],
         label: entityLabel(entity),
-        symbol: entity.symbol,
-        offset: LABEL_OFFSET_EM[entity.symbol],
-        radius: DOT_RADIUS[entity.symbol],
+        symbol,
+        offset: LABEL_OFFSET_EM[symbol],
+        radius: DOT_RADIUS[symbol],
         ...(heading === undefined ? {} : { heading }),
       },
     });
@@ -300,9 +304,6 @@ export function installSinkLayers(
   enabled: boolean,
 ): boolean {
   removeSinkLayers(map);
-  if (map.getLayer("sink-dashed") !== undefined) {
-    map.removeLayer("sink-dashed");
-  }
   if (!enabled) {
     return true;
   }
@@ -320,25 +321,31 @@ export function installSinkLayers(
   return icons;
 }
 
+export interface SinkDrawing {
+  points: EntityCollection;
+  lines: { features: LineFeature[] };
+}
+
 export function drawSinkFeed(
   map: MapLibreMap,
   entities: readonly Entity[],
   colors: HueColors,
   trails: boolean,
   now: number,
-): EntityCollection {
+): SinkDrawing {
   const points = entityCollection(entities, colors);
   const shapes = shapeCollections(entities, colors, now);
+  const lines = collection(shapes.lines);
   const source = (id: string) => map.getSource<GeoJSONSource>(id);
   setSourceData(source(SINK_SOURCES.entities), points);
-  setSourceData(source(SINK_SOURCES.lines), collection(shapes.lines));
+  setSourceData(source(SINK_SOURCES.lines), lines);
   setSourceData(source(SINK_SOURCES.fills), collection(shapes.fills));
   setSourceData(source(SINK_SOURCES.pins), collection(shapes.pins));
   setSourceData(
     source(SINK_SOURCES.trails),
     trails ? trailCollection(entities, colors) : collection([]),
   );
-  return points;
+  return { points, lines };
 }
 
 export function hitEntity(map: MapLibreMap, event: MapMouseEvent): string | null {

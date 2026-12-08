@@ -1,101 +1,78 @@
-use std::{f64::consts::TAU, sync::LazyLock};
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Control, EventContract, KindSpec, NumberSpec, SettingField};
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+mod encoder;
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub(crate) use encoder::nfm_encoder;
+pub use encoder::{NfmEncoderSettings, NfmModulator};
+pub use model::*;
+use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{Compander, Decimator, Highpass, RealDecimator, design_lowpass};
+use sdrmm_dsp::{Compander, Preemphasis, RealDecimator};
 use sdrmm_modem::analog::{AngleDemod, AngleDetector, AngleKind, AngleParams, AngleRx};
 use sdrmm_wire::{
-    CallGate, ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily,
-    EventKind, NfmParams, NfmScramblerMode, NfmToneMode, ScramblerStatus, ToneSquelchStatus,
+    CallGate, ChannelDescriptor, ChannelHealth, ChannelSettings, ChannelStatus, DecoderEvent,
+    DecoderFamily,
 };
 
-use crate::{
-    AUDIO_RATE, ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, ChannelTx,
-    TxPayload, check_input_rate, clamp_full_scale,
-    tone_squelch::{AUDIO_CORNER_HZ, ToneSquelch, is_standard_ctcss, is_standard_dcs},
-    tx::{Burst, TxQueue},
-    voice_inversion::{
+use sdrmm_decoder::{
+    AUDIO_RATE, Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
+};
+use sdrmm_dsp::audio::clip::clamp_full_scale;
+use sdrmm_modem::analog::{
+    inversion::{
         DEFAULT_INVERSION_HZ, Inversion, InversionDetector, MAX_INVERSION_HZ, MIN_INVERSION_HZ,
-        VoiceInverter, is_supported_inversion,
+        VoiceInverter,
+    },
+    tone_squelch::{CTCSS_TONES_HZ, DCS_CODES, ToneSquelch, is_standard_ctcss, is_standard_dcs},
+    voice::{
+        EMPHASIS_REFERENCE_HZ, EMPHASIS_TAU_US, SubaudibleCut, VOICE_CUTOFF_HZ, VoiceDeemphasis,
+        voice_lowpass,
     },
 };
+use sdrmm_wire::ToneSquelchStatus;
 
-const VOICE_CUTOFF_HZ: f64 = 3_400.0;
 const COMPANDER_REFERENCE_RMS: f32 = 0.25;
 const COMPANDER_RANGE_DB: f32 = 40.0;
 const COMPANDER_HEADROOM_DB: f32 = 9.0;
-const AUDIO_TAPS: usize = 129;
 const CHANNEL_TAPS: usize = 129;
 
 static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescriptor {
     type_id: "nfm".to_owned(),
     name: "NFM".to_owned(),
     summary: "Narrowband FM voice with CTCSS and DCS".to_owned(),
-    family: DecoderFamily::AnalogVoice,
+    family: DecoderFamily::ANALOG_VOICE,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: 12_500.0,
     input_rate_hz: 48_000.0,
     has_audio: true,
-    emits: vec![EventKind::Tone, EventKind::Scrambler],
+    emits: vec![ToneSquelchStatus::KIND, ScramblerStatus::KIND],
     calls: Some(CallGate::Squelch),
+    analog_voice: true,
     ..ChannelDescriptor::default()
 });
 
 pub struct NfmChannel {
     demod: AngleDemod,
+    subaudible_cut: SubaudibleCut,
+    deemphasis: VoiceDeemphasis,
     audio_lp: RealDecimator,
     demod_buf: Vec<f32>,
     tone: Option<Tone>,
+    /// The tone was switched off and its footer still shows its last lock.
+    tone_dropped: bool,
     scrambler: Option<Scrambler>,
-    expander: Option<Expander>,
+    expander: Option<Compander>,
+    /// The most samples one block carries, which a part built on new settings holds room for.
+    block: usize,
 }
 
-struct Expander {
-    subaudible_cut: Option<Highpass>,
-    key: Vec<f32>,
-    compander: Compander,
-}
-
-impl Expander {
-    fn new(p: &NfmParams) -> Self {
-        Self {
-            subaudible_cut: subaudible_cut(p),
-            key: Vec::new(),
-            compander: Compander::expander(
-                DESCRIPTOR.input_rate_hz,
-                COMPANDER_REFERENCE_RMS,
-                COMPANDER_RANGE_DB,
-                COMPANDER_HEADROOM_DB,
-            ),
-        }
-    }
-
-    fn configure(&mut self, p: &NfmParams) {
-        if self.subaudible_cut.is_some() != (p.tone_mode == NfmToneMode::Off) {
-            self.subaudible_cut = subaudible_cut(p);
-        }
-    }
-
-    fn reset(&mut self) {
-        if let Some(cut) = &mut self.subaudible_cut {
-            cut.reset();
-        }
-        self.compander.reset();
-    }
-
-    fn step(&mut self, audio: &mut [f32]) {
-        let Some(cut) = &mut self.subaudible_cut else {
-            self.compander.process(audio);
-            return;
-        };
-        self.key.clear();
-        self.key.extend_from_slice(audio);
-        cut.process(&mut self.key);
-        self.compander.process_keyed(audio, &self.key);
-    }
-}
-
-fn subaudible_cut(p: &NfmParams) -> Option<Highpass> {
-    (p.tone_mode == NfmToneMode::Off)
-        .then(|| Highpass::new(DESCRIPTOR.input_rate_hz, AUDIO_CORNER_HZ))
+fn audio_preemphasis(rate: f64) -> Preemphasis {
+    Preemphasis::new(rate, EMPHASIS_TAU_US, EMPHASIS_REFERENCE_HZ)
 }
 
 struct Scrambler {
@@ -106,34 +83,28 @@ struct Scrambler {
 }
 
 impl Scrambler {
-    fn new(p: &NfmParams) -> Self {
+    fn new(p: &NfmParams, block: usize) -> Self {
         let rate = DESCRIPTOR.input_rate_hz;
         Self {
             mode: p.scrambler_mode,
-            inverter: VoiceInverter::new(rate, p.inversion_hz.unwrap_or(DEFAULT_INVERSION_HZ)),
-            detector: detector_for(p, rate),
+            inverter: VoiceInverter::new(rate, p.inversion_hz.unwrap_or(DEFAULT_INVERSION_HZ))
+                .holding(block),
+            detector: detector_for(p, block),
             reported: ScramblerStatus::default(),
         }
     }
 
-    fn configure(&mut self, p: &NfmParams) {
+    fn configure(&mut self, p: &NfmParams, block: usize) {
         self.mode = p.scrambler_mode;
         if let Some(hz) = p.inversion_hz {
             self.inverter.set_carrier(hz);
         }
         match (&mut self.detector, p.scrambler_mode) {
             (slot @ None, NfmScramblerMode::Auto) => {
-                *slot = detector_for(p, DESCRIPTOR.input_rate_hz);
+                *slot = detector_for(p, block);
             }
             (slot, mode) if mode != NfmScramblerMode::Auto => *slot = None,
             _ => {}
-        }
-    }
-
-    fn reset(&mut self) {
-        self.inverter.reset();
-        if let Some(detector) = &mut self.detector {
-            detector.reset();
         }
     }
 
@@ -164,13 +135,16 @@ impl Scrambler {
         };
         if status.inversion_hz != self.reported.inversion_hz {
             self.reported = status;
-            out.events.push(DecoderEvent::Scrambler(status));
+            out.events.push(DecoderEvent::of(&status));
         }
     }
 }
 
-fn detector_for(p: &NfmParams, rate: f64) -> Option<InversionDetector> {
-    (p.scrambler_mode == NfmScramblerMode::Auto).then(|| InversionDetector::new(rate))
+/// The detector an automatic descrambler listens with, holding room for blocks of up to
+/// `block` samples.
+fn detector_for(p: &NfmParams, block: usize) -> Option<InversionDetector> {
+    (p.scrambler_mode == NfmScramblerMode::Auto)
+        .then(|| InversionDetector::new(DESCRIPTOR.input_rate_hz).holding(block))
 }
 
 struct Tone {
@@ -178,23 +152,24 @@ struct Tone {
     ctcss_hz: Option<f64>,
     dcs_code: Option<u16>,
     detector: ToneSquelch,
-    highpass: Highpass,
     reported: ToneSquelchStatus,
+    /// The footer has not shown this mode's lock yet.
+    announce: bool,
 }
 
 impl Tone {
-    fn new(p: &NfmParams) -> Self {
+    fn new(p: &NfmParams, block: usize) -> Self {
         Self {
             mode: p.tone_mode,
             ctcss_hz: p.ctcss_hz,
             dcs_code: p.dcs_code,
-            detector: ToneSquelch::new(),
-            highpass: Highpass::new(DESCRIPTOR.input_rate_hz, AUDIO_CORNER_HZ),
+            detector: ToneSquelch::new().holding(block),
             reported: ToneSquelchStatus {
                 ctcss_hz: None,
                 dcs_code: None,
                 open: p.tone_mode == NfmToneMode::Detect,
             },
+            announce: true,
         }
     }
 
@@ -202,16 +177,21 @@ impl Tone {
         self.mode = p.tone_mode;
         self.ctcss_hz = p.ctcss_hz;
         self.dcs_code = p.dcs_code;
+        self.announce = true;
     }
 
-    fn reset(&mut self) {
-        self.detector.reset();
-        self.highpass.reset();
+    /// Locked while the tone set is heard, or with none set, while any tone is.
+    fn health(&self) -> ChannelHealth {
+        let heard = self.reported.ctcss_hz.is_some() || self.reported.dcs_code.is_some();
+        let locked = match self.mode {
+            NfmToneMode::Ctcss | NfmToneMode::Dcs => self.reported.open,
+            NfmToneMode::Off | NfmToneMode::Detect => heard,
+        };
+        ChannelHealth::default().lock(locked)
     }
 
-    fn step(&mut self, demodulated: &mut [f32], out: &mut ChannelOutputs) -> bool {
+    fn step(&mut self, demodulated: &[f32], out: &mut ChannelOutputs) -> bool {
         let heard = self.detector.process(demodulated);
-        self.highpass.process(demodulated);
         let open = match self.mode {
             NfmToneMode::Off | NfmToneMode::Detect => true,
             NfmToneMode::Ctcss => match (heard.ctcss_hz, self.ctcss_hz) {
@@ -225,38 +205,26 @@ impl Tone {
             dcs_code: heard.dcs_code,
             open,
         };
-        if status != self.reported {
-            self.reported = status.clone();
-            out.events.push(DecoderEvent::Tone(status));
+        let changed = status != self.reported;
+        if changed {
+            out.events.push(DecoderEvent::of(&status));
+            self.reported = status;
+        }
+        if changed || std::mem::take(&mut self.announce) {
+            out.status = Some(ChannelStatus {
+                health: self.health(),
+                ..ChannelStatus::default()
+            });
         }
         open
     }
 }
 
-fn params(settings: &ChannelSettings) -> Result<&NfmParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Nfm(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "nfm channel got {} params",
-            other.type_id()
-        ))),
-    }
-}
-
-fn check_bandwidth(p: &NfmParams) -> Result<(), ChannelError> {
-    let rate = DESCRIPTOR.input_rate_hz;
-    if p.bandwidth_hz.is_finite() && p.bandwidth_hz > 0.0 && p.bandwidth_hz < rate {
-        Ok(())
-    } else {
-        Err(ChannelError::InvalidSettings(format!(
-            "nfm bandwidth must be in (0, {rate}) Hz, got {}",
-            p.bandwidth_hz
-        )))
-    }
+fn params(settings: &ChannelSettings) -> Result<NfmParams, ChannelError> {
+    sdrmm_decoder::settings_within(settings, nfm_form)
 }
 
 fn check_params(p: &NfmParams) -> Result<(), ChannelError> {
-    check_bandwidth(p)?;
     match p.tone_mode {
         NfmToneMode::Ctcss if !p.ctcss_hz.is_some_and(is_standard_ctcss) => {
             Err(ChannelError::InvalidSettings(format!(
@@ -276,12 +244,9 @@ fn check_params(p: &NfmParams) -> Result<(), ChannelError> {
 
 fn check_scrambler(p: &NfmParams) -> Result<(), ChannelError> {
     match p.scrambler_mode {
-        NfmScramblerMode::Inversion if !p.inversion_hz.is_some_and(is_supported_inversion) => {
-            Err(ChannelError::InvalidSettings(format!(
-                "nfm inversion needs a carrier in {MIN_INVERSION_HZ}..={MAX_INVERSION_HZ} Hz, got {:?}",
-                p.inversion_hz
-            )))
-        }
+        NfmScramblerMode::Inversion if p.inversion_hz.is_none() => Err(
+            ChannelError::InvalidSettings("nfm inversion needs a carrier".to_owned()),
+        ),
         _ => Ok(()),
     }
 }
@@ -299,77 +264,80 @@ fn discriminator(rate: f64, p: &NfmParams) -> AngleDemod {
     )
 }
 
+/// Peak deviation is a fifth of the channel width: 2.5 kHz on 12.5 kHz, 5 kHz on 25 kHz.
+const DEVIATION_RATIO: f64 = 5.0;
+
 fn deviation_hz(p: &NfmParams) -> f64 {
-    p.bandwidth_hz / 5.0
+    p.bandwidth_hz / DEVIATION_RATIO
 }
 
-pub(crate) fn channel_filter(p: &NfmParams) -> Result<ChannelFilter, ChannelError> {
-    check_bandwidth(p)?;
-    let cutoff = p.bandwidth_hz / 2.0 / DESCRIPTOR.input_rate_hz;
-    Ok(ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(CHANNEL_TAPS, cutoff),
-        1,
-    )))
+pub(crate) fn channel_filter(p: &NfmParams) -> FilterSpec {
+    FilterSpec::lowpass(CHANNEL_TAPS, p.bandwidth_hz / 2.0)
 }
 
 fn audio_lowpass() -> RealDecimator {
-    RealDecimator::new(
-        &design_lowpass(AUDIO_TAPS, VOICE_CUTOFF_HZ / f64::from(AUDIO_RATE)),
-        1,
+    voice_lowpass(f64::from(AUDIO_RATE))
+}
+
+fn expander() -> Compander {
+    Compander::expander(
+        DESCRIPTOR.input_rate_hz,
+        COMPANDER_REFERENCE_RMS,
+        COMPANDER_RANGE_DB,
+        COMPANDER_HEADROOM_DB,
     )
 }
 
-impl ChannelRx for NfmChannel {
+impl NativeChannel for NfmChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
-        let p = params(&settings)?;
+        let p = &params(&settings)?;
         check_params(p)?;
         Ok(Self {
-            demod: discriminator(ctx.input_rate, p),
+            demod: discriminator(ctx.input_rate, p).holding(ctx.largest_block),
+            subaudible_cut: SubaudibleCut::new(ctx.input_rate),
+            deemphasis: VoiceDeemphasis::new(ctx.input_rate),
             audio_lp: audio_lowpass(),
-            demod_buf: Vec::new(),
-            tone: (p.tone_mode != NfmToneMode::Off).then(|| Tone::new(p)),
-            scrambler: (p.scrambler_mode != NfmScramblerMode::Off).then(|| Scrambler::new(p)),
-            expander: p.compander.then(|| Expander::new(p)),
+            demod_buf: ctx.block(),
+            tone: (p.tone_mode != NfmToneMode::Off).then(|| Tone::new(p, ctx.largest_block)),
+            tone_dropped: false,
+            scrambler: (p.scrambler_mode != NfmScramblerMode::Off)
+                .then(|| Scrambler::new(p, ctx.largest_block)),
+            expander: p.compander.then(expander),
+            block: ctx.largest_block,
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
-        let p = params(&settings)?;
+impl Channel for NfmChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
+        let p = &params(&settings)?;
         check_params(p)?;
-        self.demod = discriminator(DESCRIPTOR.input_rate_hz, p);
+        let block = self.block;
+        self.demod = discriminator(DESCRIPTOR.input_rate_hz, p).holding(block);
         match (&mut self.tone, p.tone_mode) {
-            (_, NfmToneMode::Off) => self.tone = None,
+            (_, NfmToneMode::Off) => self.tone_dropped |= self.tone.take().is_some(),
             (Some(tone), _) => tone.configure(p),
-            (none, _) => *none = Some(Tone::new(p)),
+            (none, _) => *none = Some(Tone::new(p, block)),
         }
         match (&mut self.scrambler, p.scrambler_mode) {
             (_, NfmScramblerMode::Off) => self.scrambler = None,
-            (Some(scrambler), _) => scrambler.configure(p),
-            (none, _) => *none = Some(Scrambler::new(p)),
+            (Some(scrambler), _) => scrambler.configure(p, block),
+            (none, _) => *none = Some(Scrambler::new(p, block)),
         }
         match (&mut self.expander, p.compander) {
             (_, false) => self.expander = None,
-            (Some(expander), true) => expander.configure(p),
-            (none, true) => *none = Some(Expander::new(p)),
+            (Some(_), true) => {}
+            (none, true) => *none = Some(expander()),
         }
         Ok(())
-    }
-
-    fn retuned(&mut self) {
-        if let Some(tone) = &mut self.tone {
-            tone.reset();
-        }
-        if let Some(scrambler) = &mut self.scrambler {
-            scrambler.reset();
-        }
-        if let Some(expander) = &mut self.expander {
-            expander.reset();
-        }
     }
 
     fn needs_gated_input(&self) -> bool {
@@ -380,13 +348,18 @@ impl ChannelRx for NfmChannel {
         self.demod.process(iq, &mut self.demod_buf);
         let mut open = true;
         if let Some(tone) = &mut self.tone {
-            open = tone.step(&mut self.demod_buf, out);
+            open = tone.step(&self.demod_buf, out);
         }
+        if std::mem::take(&mut self.tone_dropped) {
+            out.status = Some(ChannelStatus::default());
+        }
+        self.subaudible_cut.process(&mut self.demod_buf);
+        self.deemphasis.process(&mut self.demod_buf);
         if let Some(scrambler) = &mut self.scrambler {
             scrambler.step(&mut self.demod_buf, out);
         }
         if let Some(expander) = &mut self.expander {
-            expander.step(&mut self.demod_buf);
+            expander.process(&mut self.demod_buf);
         }
         self.audio_lp.process(&self.demod_buf, &mut out.audio_pcm);
         clamp_full_scale(&mut out.audio_pcm);
@@ -399,133 +372,133 @@ impl ChannelRx for NfmChannel {
     }
 }
 
-pub struct NfmTx {
-    rate: f64,
-    deviation_hz: f64,
-    queue: TxQueue<f32>,
-    audio_lp: RealDecimator,
-    compressor: Option<Compander>,
-    inverter: Option<VoiceInverter>,
-    filtered: Vec<f32>,
-    burst: Burst,
-    phase: f64,
-}
+const PMR446: &[HzRange] = &[HzRange::mhz(446.0, 446.2)];
 
-fn tx_compressor(p: &NfmParams, rate: f64) -> Option<Compander> {
-    p.compander.then(|| {
-        Compander::compressor(
-            rate,
-            COMPANDER_REFERENCE_RMS,
-            COMPANDER_RANGE_DB,
-            COMPANDER_HEADROOM_DB,
+const MARINE_VHF: &[HzRange] = &[HzRange::mhz(156.0, 162.05)];
+
+fn nfm_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "FM voice (narrowband)",
+            &[Modulation::Fm],
+            HzRange::new(6_000.0, 25_000.0),
+            "channel-width FM with no symbol structure",
         )
-    })
+        .deviation(HzRange::new(1_000.0, 5_000.0)),
+        SignalSignature::new(
+            "PMR446 voice (FM)",
+            &[Modulation::Fm],
+            HzRange::new(6_000.0, 14_000.0),
+            "narrowband FM on a licence-free PMR446 channel",
+        )
+        .deviation(HzRange::new(1_000.0, 3_500.0))
+        .on(PMR446),
+        SignalSignature::new(
+            "Marine VHF voice (FM)",
+            &[Modulation::Fm],
+            HzRange::new(8_000.0, 25_000.0),
+            "narrowband FM in the maritime VHF band",
+        )
+        .deviation(HzRange::new(2_000.0, 5_500.0))
+        .on(MARINE_VHF),
+    ]
 }
 
-fn tx_inverter(p: &NfmParams, rate: f64) -> Option<VoiceInverter> {
-    match p.scrambler_mode {
-        NfmScramblerMode::Inversion => Some(VoiceInverter::new(
-            rate,
-            p.inversion_hz.unwrap_or(DEFAULT_INVERSION_HZ),
-        )),
-        NfmScramblerMode::Off | NfmScramblerMode::Auto => None,
+/// Opens the filter on the narrowest offered width a quarter past the heard width.
+fn nfm_tune(signal: &sdrmm_wire::IdentSignal, p: &mut NfmParams) -> f64 {
+    p.bandwidth_hz = sdrmm_decoder::fitting_width(&BANDWIDTHS_HZ, signal.bandwidth_hz * 1.25);
+    0.0
+}
+
+pub(crate) fn nfm_decoder() -> Native<NfmParams> {
+    let decoder =
+        Native::new::<NfmChannel>(|p: &NfmParams| (-p.bandwidth_hz / 2.0, p.bandwidth_hz / 2.0))
+            .lossless("analog audio carries no frames")
+            .filter(|p| Ok(channel_filter(p)))
+            .signatures(nfm_signatures)
+            .tune(nfm_tune)
+            .check(check_params)
+            .form(nfm_form)
+            .kinds(nfm_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
     }
 }
 
-impl ChannelTx for NfmTx {
-    fn descriptor() -> &'static ChannelDescriptor {
-        &DESCRIPTOR
-    }
+const CTCSS_DEFAULT_HZ: f64 = 88.5;
+const DCS_DEFAULT_CODE: u16 = 23;
+const INVERSION_DEFAULT_HZ: f64 = 3_300.0;
+const BANDWIDTHS_HZ: [f64; 2] = [12_500.0, 25_000.0];
 
-    fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
-        check_input_rate(ctx, &DESCRIPTOR)?;
-        let p = params(&settings)?;
-        check_bandwidth(p)?;
-        check_scrambler(p)?;
-        Ok(Self {
-            rate: ctx.input_rate,
-            deviation_hz: deviation_hz(p),
-            queue: TxQueue::new(DESCRIPTOR.type_id.as_str(), f64::from(AUDIO_RATE)),
-            audio_lp: audio_lowpass(),
-            compressor: tx_compressor(p, f64::from(AUDIO_RATE)),
-            inverter: tx_inverter(p, f64::from(AUDIO_RATE)),
-            filtered: Vec::new(),
-            burst: Burst::new(ctx.input_rate),
-            phase: 0.0,
-        })
-    }
+pub(crate) fn nfm_form() -> Vec<SettingField> {
+    vec![
+        SettingField::bandwidth(&BANDWIDTHS_HZ),
+        SettingField::new("tone_mode", "Tone", Control::choice::<NfmToneMode>())
+            .title("Tone squelch")
+            .quiet(NfmToneMode::Off),
+        SettingField::new(
+            "ctcss_hz",
+            "CTCSS",
+            Control::values(&CTCSS_TONES_HZ, |hz| format!("{hz:.1} Hz")),
+        )
+        .title("CTCSS tone")
+        .fallback(CTCSS_DEFAULT_HZ)
+        .when("tone_mode", [NfmToneMode::Ctcss]),
+        SettingField::new(
+            "dcs_code",
+            "DCS",
+            Control::values(&DCS_CODES, |code| format!("{code:03}")),
+        )
+        .title("DCS code")
+        .fallback(DCS_DEFAULT_CODE)
+        .when("tone_mode", [NfmToneMode::Dcs]),
+        SettingField::new(
+            "scrambler_mode",
+            "Scrambler",
+            Control::choice::<NfmScramblerMode>(),
+        )
+        .title("Voice scrambler")
+        .quiet(NfmScramblerMode::Off),
+        SettingField::new(
+            "inversion_hz",
+            "Carrier",
+            NumberSpec::hz(MIN_INVERSION_HZ, MAX_INVERSION_HZ, 50.0),
+        )
+        .title("Inversion carrier")
+        .fallback(INVERSION_DEFAULT_HZ)
+        .when("scrambler_mode", [NfmScramblerMode::Inversion]),
+        SettingField::new("compander", "Compander", Control::Toggle)
+            .title("Expand audio that was sent with 2:1 compression"),
+    ]
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
-        let p = params(&settings)?;
-        check_bandwidth(p)?;
-        check_scrambler(p)?;
-        self.deviation_hz = deviation_hz(p);
-        self.compressor = tx_compressor(p, f64::from(AUDIO_RATE));
-        self.inverter = tx_inverter(p, f64::from(AUDIO_RATE));
-        Ok(())
-    }
-
-    fn submit(&mut self, payload: TxPayload) -> Result<(), ChannelError> {
-        let TxPayload::Audio(pcm) = payload else {
-            return Err(ChannelError::InvalidPayload(
-                "nfm carries audio, not frames".to_owned(),
-            ));
-        };
-        self.queue.accept(pcm.len())?;
-        self.audio_lp.process(&pcm, &mut self.filtered);
-        if let Some(compressor) = &mut self.compressor {
-            compressor.process(&mut self.filtered);
-        }
-        if let Some(inverter) = &mut self.inverter {
-            inverter.process(&mut self.filtered);
-        }
-        clamp_full_scale(&mut self.filtered);
-        self.queue.extend(self.filtered.iter().copied());
-        Ok(())
-    }
-
-    fn generate(&mut self, out: &mut [Complex<f32>]) -> usize {
-        let mut written = 0;
-        for slot in out {
-            let Some(envelope) = self.burst.next(!self.queue.is_empty()) else {
-                break;
-            };
-            let audio = self.queue.pop().unwrap_or(0.0);
-            self.phase += TAU * self.deviation_hz * f64::from(audio) / self.rate;
-            if self.phase > TAU {
-                self.phase -= TAU;
-            } else if self.phase < -TAU {
-                self.phase += TAU;
-            }
-            *slot = Complex::from_polar(envelope, self.phase as f32);
-            written += 1;
-        }
-        written
-    }
+fn nfm_kinds() -> Vec<KindSpec> {
+    vec![tone_kind(), scrambler_kind()]
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests {
-    use sdrmm_wire::AmParams;
+    use sdrmm_wire::ChannelParams;
 
     use super::*;
-    use crate::{
-        synth::{
-            burst, fm_modulate,
-            nfm::{ctcss_audio, dcs_audio, mix, speech_audio},
-            tone_audio,
-        },
-        testutil::{complex_noise, dominant_tone, fm_iq, rms, run_ragged, settings},
-        tx::MAX_QUEUE_S,
+    use crate::synth::nfm::{ctcss_audio, dcs_audio, mix, speech_audio};
+    use sdrmm_decoder::encoder::burst;
+    use sdrmm_decoder::encoder::{EncoderError, Modulator, NativeModulator, TxPayload};
+    use sdrmm_decoder_test_support::{
+        complex_noise, dominant_tone, fm_iq, rms, run_ragged, settings, tone_amplitude,
     };
+    use sdrmm_modem::synth::{fm_modulate, tone_audio};
 
     const RATE: f64 = 48_000.0;
     const DEVIATION_HZ: f64 = 2_500.0;
 
     fn channel() -> NfmChannel {
         NfmChannel::new(
-            ChannelCtx { input_rate: RATE },
-            settings(ChannelParams::Nfm(NfmParams::default())),
+            ChannelCtx::at(RATE),
+            settings(ChannelParams::of(&NfmParams::default()).expect("nfm settings")),
         )
         .unwrap()
     }
@@ -545,10 +518,16 @@ mod tests {
     #[test]
     fn apply_wide_bandwidth_rescales_deviation() {
         let mut chan = channel();
-        chan.apply(settings(ChannelParams::Nfm(NfmParams {
-            bandwidth_hz: 25_000.0,
-            ..NfmParams::default()
-        })))
+        chan.apply(
+            settings(
+                ChannelParams::of(&NfmParams {
+                    bandwidth_hz: 25_000.0,
+                    ..NfmParams::default()
+                })
+                .expect("nfm settings"),
+            ),
+            &mut ChannelOutputs::default(),
+        )
         .unwrap();
         let audio = run_ragged(&mut chan, &fm_iq(RATE, 1_000.0, 5_000.0, 48_000));
         let window = &audio[2_000..14_000];
@@ -573,11 +552,14 @@ mod tests {
     fn out_of_range_bandwidth_is_rejected() {
         for bad in [0.0, -1.0, 48_000.0, f64::NAN] {
             let built = NfmChannel::new(
-                ChannelCtx { input_rate: RATE },
-                settings(ChannelParams::Nfm(NfmParams {
-                    bandwidth_hz: bad,
-                    ..NfmParams::default()
-                })),
+                ChannelCtx::at(RATE),
+                settings(
+                    ChannelParams::of(&NfmParams {
+                        bandwidth_hz: bad,
+                        ..NfmParams::default()
+                    })
+                    .expect("nfm settings"),
+                ),
             );
             assert!(
                 matches!(built, Err(ChannelError::InvalidSettings(_))),
@@ -589,24 +571,101 @@ mod tests {
     #[test]
     fn mismatched_params_variant_is_rejected() {
         let mut chan = channel();
-        let err = chan.apply(settings(ChannelParams::Am(AmParams::default())));
-        assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
-        let built = NfmChannel::new(
-            ChannelCtx { input_rate: RATE },
-            settings(ChannelParams::Am(AmParams::default())),
+        let err = chan.apply(
+            settings(ChannelParams::bare("am")),
+            &mut ChannelOutputs::default(),
         );
+        assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
+        let built = NfmChannel::new(ChannelCtx::at(RATE), settings(ChannelParams::bare("am")));
         assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
 
     #[test]
     fn wrong_input_rate_is_rejected() {
         let built = NfmChannel::new(
-            ChannelCtx {
-                input_rate: 240_000.0,
-            },
-            settings(ChannelParams::Nfm(NfmParams::default())),
+            ChannelCtx::at(240_000.0),
+            settings(ChannelParams::of(&NfmParams::default()).expect("nfm settings")),
         );
         assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
+    }
+
+    const EMPHASIS_PROBES: [f64; 5] = [200.0, 500.0, 1_000.0, 2_000.0, 3_000.0];
+    const LINK_TOP_HZ: f64 = 2_400.0;
+
+    fn curve_db(hz: f64) -> f64 {
+        let turn = |hz: f64| std::f64::consts::TAU * hz * f64::from(EMPHASIS_TAU_US) * 1e-6;
+        10.0 * ((1.0 + turn(EMPHASIS_REFERENCE_HZ).powi(2)) / (1.0 + turn(hz).powi(2))).log10()
+    }
+
+    fn response_db(hz: f64, mut through: impl FnMut(&mut [f32])) -> f64 {
+        let mut audio = tone_audio(hz, 0.2, RATE, 48_000);
+        through(&mut audio);
+        let heard = tone_amplitude(&audio[24_000..], hz, RATE);
+        20.0 * f64::from(heard / 0.2).log10()
+    }
+
+    #[test]
+    fn de_emphasis_follows_the_published_750_us_curve() {
+        for hz in EMPHASIS_PROBES {
+            let mut filter = VoiceDeemphasis::new(RATE);
+            let measured = response_db(hz, |audio| filter.process(audio));
+            let want = curve_db(hz);
+            assert!(
+                (measured - want).abs() < 0.3,
+                "{hz} Hz: {measured:.2} dB against the curve's {want:.2} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_emphasis_is_the_mirror_image_of_de_emphasis() {
+        for hz in EMPHASIS_PROBES {
+            let mut lift = audio_preemphasis(RATE);
+            let measured = response_db(hz, |audio| lift.process(audio));
+            let want = -curve_db(hz);
+            assert!(
+                (measured - want).abs() < 0.3,
+                "{hz} Hz: {measured:.2} dB against the curve's {want:.2} dB"
+            );
+            let mut lift = audio_preemphasis(RATE);
+            let mut fall = VoiceDeemphasis::new(RATE);
+            let paired = response_db(hz, |audio| {
+                lift.process(audio);
+                fall.process(audio);
+            });
+            assert!(paired.abs() < 0.1, "{hz} Hz: the pair tilts {paired:.2} dB");
+        }
+    }
+
+    #[test]
+    fn a_flat_transmission_arrives_with_its_highs_rolled_off() {
+        let heard = |hz: f64| {
+            let audio = run_ragged(&mut channel(), &fm_iq(RATE, hz, DEVIATION_HZ, 96_000));
+            20.0 * f64::from(tone_amplitude(&audio[48_000..], hz, RATE)).log10()
+        };
+        let tilt = heard(LINK_TOP_HZ) - heard(EMPHASIS_REFERENCE_HZ);
+        let want = curve_db(LINK_TOP_HZ);
+        assert!(
+            (tilt - want).abs() < 1.0,
+            "flat air arrives tilted {tilt:.2} dB, not {want:.2} dB"
+        );
+    }
+
+    #[test]
+    fn the_transmitter_lifts_the_highs_the_receiver_takes_back_out() {
+        let heard = |hz: f64| {
+            let mut tx = transmitter();
+            tx.submit(TxPayload::Audio(tone_audio(hz, 0.3, RATE, 96_000)))
+                .unwrap();
+            let iq = burst(&mut tx);
+            let audio = run_ragged(&mut channel(), &iq);
+            20.0 * f64::from(tone_amplitude(&audio[48_000..], hz, RATE)).log10()
+        };
+        let tilt = heard(LINK_TOP_HZ) - heard(EMPHASIS_REFERENCE_HZ);
+        assert!(
+            tilt.abs() < 1.0,
+            "the link tilts {tilt:.2} dB between 1 kHz and {LINK_TOP_HZ} Hz"
+        );
     }
 
     const SUBAUDIBLE: f32 = 0.15;
@@ -622,8 +681,8 @@ mod tests {
         }
     }
 
-    fn tone_channel(p: NfmParams) -> NfmChannel {
-        NfmChannel::new(ctx(), settings(ChannelParams::Nfm(p))).unwrap()
+    fn tone_channel(p: &NfmParams) -> NfmChannel {
+        NfmChannel::new(ctx(), settings(ChannelParams::of(p).expect("nfm settings"))).unwrap()
     }
 
     fn signalling_iq(subaudible: &[f32]) -> Vec<Complex<f32>> {
@@ -643,10 +702,10 @@ mod tests {
             out.reset();
             chan.process(&iq[pos..end], &mut out);
             for event in &out.events {
-                let DecoderEvent::Tone(status) = event else {
-                    panic!("nfm emitted {}", event.kind())
+                let Some(status) = event.read::<ToneSquelchStatus>() else {
+                    panic!("nfm emitted {}", event.kind)
                 };
-                statuses.push(status.clone());
+                statuses.push(status);
             }
             audio.extend_from_slice(&out.audio_pcm);
             pos = end;
@@ -658,7 +717,7 @@ mod tests {
     fn detect_names_the_ctcss_tone_under_the_voice() {
         for tone_hz in [67.0, 88.5, 162.2, 165.5, 254.1] {
             let iq = signalling_iq(&ctcss_audio(tone_hz, SUBAUDIBLE, RATE, TONE_LEN));
-            let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+            let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
             let (statuses, _) = run_tone(&mut chan, &iq);
             let last = statuses.last().expect("a tone must be reported");
             assert_eq!(last.ctcss_hz, Some(tone_hz), "{tone_hz} Hz: {statuses:?}");
@@ -671,7 +730,7 @@ mod tests {
     fn a_neighbouring_standard_tone_is_not_named_instead() {
         for (sent, neighbour) in [(69.3, 67.0), (162.2, 165.5), (206.5, 203.5)] {
             let iq = signalling_iq(&ctcss_audio(sent, SUBAUDIBLE, RATE, TONE_LEN));
-            let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+            let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
             let (statuses, _) = run_tone(&mut chan, &iq);
             let named = statuses.last().and_then(|s| s.ctcss_hz);
             assert_eq!(named, Some(sent), "{sent} Hz was named {named:?}");
@@ -683,7 +742,7 @@ mod tests {
     fn detect_reads_the_dcs_code_under_the_voice() {
         for code in [23u16, 114, 754, 172] {
             let iq = signalling_iq(&dcs_audio(code, SUBAUDIBLE, RATE, TONE_LEN));
-            let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+            let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
             let (statuses, _) = run_tone(&mut chan, &iq);
             let last = statuses.last().expect("a code must be reported");
             assert_eq!(last.dcs_code, Some(code), "{code:03}: {statuses:?}");
@@ -696,7 +755,7 @@ mod tests {
             .iter()
             .map(|s| -s)
             .collect();
-        let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+        let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
         let (statuses, _) = run_tone(&mut chan, &signalling_iq(&inverted));
         assert_eq!(statuses.last().and_then(|s| s.dcs_code), Some(47));
     }
@@ -707,7 +766,7 @@ mod tests {
             let word = dcs_audio(23, SUBAUDIBLE, RATE, TONE_LEN);
             let bias = (offset_hz / DEVIATION_HZ) as f32;
             let biased: Vec<f32> = word.iter().map(|s| s + bias).collect();
-            let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+            let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
             let (statuses, _) = run_tone(&mut chan, &signalling_iq(&biased));
             assert_eq!(
                 statuses.last().and_then(|s| s.dcs_code),
@@ -717,11 +776,46 @@ mod tests {
         }
     }
 
+    fn last_status(chan: &mut NfmChannel, iq: &[Complex<f32>]) -> Option<ChannelStatus> {
+        let mut out = ChannelOutputs::default();
+        let mut last = None;
+        for block in iq.chunks(4_096) {
+            out.reset();
+            chan.process(block, &mut out);
+            last = out.status.take().or(last);
+        }
+        last
+    }
+
+    #[test]
+    fn the_footer_locks_while_the_wanted_tone_is_heard() {
+        let iq = signalling_iq(&ctcss_audio(88.5, SUBAUDIBLE, RATE, TONE_LEN));
+        for (want, locked) in [(88.5, true), (91.5, false)] {
+            let mut chan = tone_channel(&tone_params(NfmToneMode::Ctcss, Some(want), None));
+            let health = last_status(&mut chan, &iq).map(|status| status.health);
+            assert_eq!(
+                health.and_then(|health| health.lock),
+                Some(locked),
+                "{want}"
+            );
+
+            chan.apply(
+                settings(
+                    ChannelParams::of(&tone_params(NfmToneMode::Off, None, None)).expect("nfm"),
+                ),
+                &mut ChannelOutputs::default(),
+            )
+            .expect("tone off");
+            let cleared = last_status(&mut chan, &iq[..4_096]).expect("a cleared footer");
+            assert!(cleared.health.is_empty(), "{want}: {cleared:?}");
+        }
+    }
+
     #[test]
     fn ctcss_squelch_passes_only_its_own_tone() {
         for (sent, open) in [(88.5, true), (91.5, false)] {
             let iq = signalling_iq(&ctcss_audio(sent, SUBAUDIBLE, RATE, TONE_LEN));
-            let mut chan = tone_channel(tone_params(NfmToneMode::Ctcss, Some(88.5), None));
+            let mut chan = tone_channel(&tone_params(NfmToneMode::Ctcss, Some(88.5), None));
             let (statuses, audio) = run_tone(&mut chan, &iq);
             assert_eq!(statuses.last().map(|s| s.open), Some(open), "{sent} Hz");
             assert_eq!(audio.len(), iq.len(), "{sent} Hz");
@@ -738,7 +832,7 @@ mod tests {
     fn dcs_squelch_passes_only_its_own_code() {
         for (sent, open) in [(23u16, true), (114, false)] {
             let iq = signalling_iq(&dcs_audio(sent, SUBAUDIBLE, RATE, TONE_LEN));
-            let mut chan = tone_channel(tone_params(NfmToneMode::Dcs, None, Some(23)));
+            let mut chan = tone_channel(&tone_params(NfmToneMode::Dcs, None, Some(23)));
             let (statuses, audio) = run_tone(&mut chan, &iq);
             assert_eq!(statuses.last().map(|s| s.open), Some(open), "{sent:03}");
             let settled = rms(&audio[audio.len() / 2..]);
@@ -747,39 +841,34 @@ mod tests {
     }
 
     #[test]
-    fn the_subaudible_tone_is_taken_out_of_the_audio_it_opens() {
+    fn the_subaudible_tone_is_taken_out_of_the_audio_in_every_tone_mode() {
         let iq = signalling_iq(&ctcss_audio(88.5, SUBAUDIBLE, RATE, TONE_LEN));
-        let mut chan = tone_channel(tone_params(NfmToneMode::Ctcss, Some(88.5), None));
-        let (_, audio) = run_tone(&mut chan, &iq);
-        let settled = &audio[audio.len() / 2..];
-        let (freq, ratio) = dominant_tone(settled, RATE);
-        assert!((995.0..1_005.0).contains(&freq), "dominant {freq} Hz");
-        assert!(ratio > 10.0, "voice-to-rest ratio {ratio}");
-
-        let mut plain = channel();
-        let (_, plain_audio) = run_tone(&mut plain, &iq);
-        let plain_settled = &plain_audio[plain_audio.len() / 2..];
-        assert!(
-            subaudible_rms(plain_settled) > 4.0 * subaudible_rms(settled),
-            "highpass removed {:.4} -> {:.4}",
-            subaudible_rms(plain_settled),
-            subaudible_rms(settled)
-        );
-    }
-
-    fn subaudible_rms(audio: &[f32]) -> f32 {
-        let mut correlator = sdrmm_dsp::ToneCorrelator::new(RATE, 88.5, (RATE * 0.1) as usize);
-        audio
-            .iter()
-            .map(|&s| correlator.push(s))
-            .fold(0.0, f32::max)
+        for p in [
+            tone_params(NfmToneMode::Ctcss, Some(88.5), None),
+            NfmParams::default(),
+        ] {
+            let mut chan = tone_channel(&p);
+            let (_, audio) = run_tone(&mut chan, &iq);
+            let settled = &audio[audio.len() / 2..];
+            let (freq, ratio) = dominant_tone(settled, RATE);
+            assert!(
+                (995.0..1_005.0).contains(&freq),
+                "{p:?}: dominant {freq} Hz"
+            );
+            assert!(ratio > 10.0, "{p:?}: voice-to-rest ratio {ratio}");
+            let rumble = tone_amplitude(settled, 88.5, RATE);
+            assert!(
+                rumble < SUBAUDIBLE / 10.0,
+                "{p:?}: 88.5 Hz still at {rumble}"
+            );
+        }
     }
 
     #[test]
     fn a_tone_that_stops_closes_the_gate_again() {
         let mut with_tone = ctcss_audio(88.5, SUBAUDIBLE, RATE, TONE_LEN);
         with_tone.extend(std::iter::repeat_n(0.0, TONE_LEN));
-        let mut chan = tone_channel(tone_params(NfmToneMode::Ctcss, Some(88.5), None));
+        let mut chan = tone_channel(&tone_params(NfmToneMode::Ctcss, Some(88.5), None));
         let (statuses, _) = run_tone(&mut chan, &signalling_iq(&with_tone));
         assert_eq!(
             statuses.first().map(|s| s.open),
@@ -793,7 +882,7 @@ mod tests {
     #[test]
     fn only_changes_are_reported() {
         let iq = signalling_iq(&ctcss_audio(88.5, SUBAUDIBLE, RATE, TONE_LEN));
-        let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+        let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
         let (statuses, _) = run_tone(&mut chan, &iq);
         assert_eq!(statuses.len(), 1, "{statuses:?}");
     }
@@ -801,10 +890,10 @@ mod tests {
     #[test]
     fn a_carrier_with_no_signalling_says_nothing_and_opens_nothing() {
         let iq = signalling_iq(&vec![0.0; TONE_LEN]);
-        let mut detect = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+        let mut detect = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
         assert!(run_tone(&mut detect, &iq).0.is_empty());
 
-        let mut gated = tone_channel(tone_params(NfmToneMode::Ctcss, Some(88.5), None));
+        let mut gated = tone_channel(&tone_params(NfmToneMode::Ctcss, Some(88.5), None));
         let (statuses, audio) = run_tone(&mut gated, &iq);
         assert!(statuses.is_empty(), "{statuses:?}");
         assert_eq!(rms(&audio[audio.len() / 2..]), 0.0);
@@ -812,7 +901,7 @@ mod tests {
 
     #[test]
     fn noise_names_no_tone_and_opens_no_gate() {
-        let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+        let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
         let (statuses, _) = run_tone(&mut chan, &complex_noise(0x7013_5511, 0.5, TONE_LEN));
         for status in &statuses {
             assert_eq!(status.ctcss_hz, None, "{statuses:?}");
@@ -823,12 +912,14 @@ mod tests {
     #[test]
     fn retuning_forgets_the_tone() {
         let iq = signalling_iq(&ctcss_audio(88.5, SUBAUDIBLE, RATE, TONE_LEN));
-        let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
+        let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
         assert_eq!(
             run_tone(&mut chan, &iq).0.last().unwrap().ctcss_hz,
             Some(88.5)
         );
-        chan.retuned();
+        sdrmm_decoder_test_support::retune(&mut chan, &mut ChannelOutputs::default(), || {
+            tone_channel(&tone_params(NfmToneMode::Detect, None, None))
+        });
         let quiet = signalling_iq(&vec![0.0; TONE_LEN]);
         let (statuses, _) = run_tone(&mut chan, &quiet);
         assert_eq!(
@@ -843,11 +934,14 @@ mod tests {
         assert!(!channel().needs_gated_input());
         for mode in [NfmToneMode::Detect, NfmToneMode::Ctcss] {
             let ctcss_hz = (mode == NfmToneMode::Ctcss).then_some(88.5);
-            assert!(tone_channel(tone_params(mode, ctcss_hz, None)).needs_gated_input());
+            assert!(tone_channel(&tone_params(mode, ctcss_hz, None)).needs_gated_input());
         }
-        let mut chan = tone_channel(tone_params(NfmToneMode::Detect, None, None));
-        chan.apply(settings(ChannelParams::Nfm(NfmParams::default())))
-            .unwrap();
+        let mut chan = tone_channel(&tone_params(NfmToneMode::Detect, None, None));
+        chan.apply(
+            settings(ChannelParams::of(&NfmParams::default()).expect("nfm settings")),
+            &mut ChannelOutputs::default(),
+        )
+        .unwrap();
         assert!(!chan.needs_gated_input());
     }
 
@@ -861,14 +955,20 @@ mod tests {
             tone_params(NfmToneMode::Dcs, None, Some(24)),
             tone_params(NfmToneMode::Dcs, None, Some(999)),
         ] {
-            let built = NfmChannel::new(ctx(), settings(ChannelParams::Nfm(p.clone())));
+            let built = NfmChannel::new(
+                ctx(),
+                settings(ChannelParams::of(&p).expect("nfm settings")),
+            );
             assert!(
                 matches!(built, Err(ChannelError::InvalidSettings(_))),
                 "{p:?} must be refused"
             );
             let mut chan = channel();
             assert!(matches!(
-                chan.apply(settings(ChannelParams::Nfm(p))),
+                chan.apply(
+                    settings(ChannelParams::of(&p).expect("nfm settings")),
+                    &mut ChannelOutputs::default()
+                ),
                 Err(ChannelError::InvalidSettings(_))
             ));
         }
@@ -903,10 +1003,10 @@ mod tests {
             out.reset();
             chan.process(&iq[pos..end], &mut out);
             for event in &out.events {
-                let DecoderEvent::Scrambler(status) = event else {
-                    panic!("nfm emitted {}", event.kind())
+                let Some(status) = event.read::<ScramblerStatus>() else {
+                    panic!("nfm emitted {}", event.kind)
                 };
-                statuses.push(*status);
+                statuses.push(status);
             }
             audio.extend_from_slice(&out.audio_pcm);
             pos = end;
@@ -928,7 +1028,10 @@ mod tests {
     #[test]
     fn inversion_puts_a_scrambled_voice_back_where_it_started() {
         let iq = scrambled_iq(&tone_audio(1_000.0, 0.7, RATE, 48_000), 3_300.0);
-        let mut chan = tone_channel(scrambler_params(NfmScramblerMode::Inversion, Some(3_300.0)));
+        let mut chan = tone_channel(&scrambler_params(
+            NfmScramblerMode::Inversion,
+            Some(3_300.0),
+        ));
         let (statuses, audio) = run_scrambler(&mut chan, &iq);
         let (freq, ratio) = dominant_tone(&audio[8_000..44_000], RATE);
         assert!((995.0..1_005.0).contains(&freq), "recovered {freq} Hz");
@@ -940,7 +1043,7 @@ mod tests {
     fn auto_locks_onto_the_carrier_and_reports_it() {
         let speech = speech_audio(RATE, 6 * RATE as usize);
         let iq = scrambled_iq(&speech, 3_000.0);
-        let mut chan = tone_channel(scrambler_params(NfmScramblerMode::Auto, None));
+        let mut chan = tone_channel(&scrambler_params(NfmScramblerMode::Auto, None));
         let (statuses, _) = run_scrambler(&mut chan, &iq);
         let found = statuses
             .last()
@@ -956,14 +1059,14 @@ mod tests {
     fn auto_leaves_a_clear_voice_alone() {
         let speech = speech_audio(RATE, 6 * RATE as usize);
         let iq = fm_modulate(&speech, DEVIATION_HZ, RATE);
-        let mut chan = tone_channel(scrambler_params(NfmScramblerMode::Auto, None));
+        let mut chan = tone_channel(&scrambler_params(NfmScramblerMode::Auto, None));
         let (statuses, _) = run_scrambler(&mut chan, &iq);
         assert!(statuses.is_empty(), "{statuses:?}");
     }
 
     #[test]
     fn auto_finds_no_carrier_in_noise() {
-        let mut chan = tone_channel(scrambler_params(NfmScramblerMode::Auto, None));
+        let mut chan = tone_channel(&scrambler_params(NfmScramblerMode::Auto, None));
         let noise = complex_noise(0x51a3_7b19, 0.5, 6 * RATE as usize);
         let (statuses, _) = run_scrambler(&mut chan, &noise);
         assert!(statuses.is_empty(), "{statuses:?}");
@@ -977,14 +1080,17 @@ mod tests {
             scrambler_params(NfmScramblerMode::Inversion, Some(9_000.0)),
             scrambler_params(NfmScramblerMode::Inversion, Some(f64::NAN)),
         ] {
-            let built = NfmChannel::new(ctx(), settings(ChannelParams::Nfm(p.clone())));
+            let built = NfmChannel::new(
+                ctx(),
+                settings(ChannelParams::of(&p).expect("nfm settings")),
+            );
             assert!(
                 matches!(built, Err(ChannelError::InvalidSettings(_))),
                 "{p:?} must be refused"
             );
-            let built = NfmTx::new(ctx(), settings(ChannelParams::Nfm(p.clone())));
+            let built = modulator_for(&p);
             assert!(
-                matches!(built, Err(ChannelError::InvalidSettings(_))),
+                matches!(built, Err(EncoderError::Settings { .. })),
                 "{p:?} must be refused by the transmitter"
             );
         }
@@ -992,9 +1098,9 @@ mod tests {
 
     #[test]
     fn tx_scrambles_what_the_matching_receiver_takes_apart() {
-        let params =
-            ChannelParams::Nfm(scrambler_params(NfmScramblerMode::Inversion, Some(3_300.0)));
-        let mut tx = NfmTx::new(ctx(), settings(params.clone())).unwrap();
+        let scrambled = scrambler_params(NfmScramblerMode::Inversion, Some(3_300.0));
+        let params = ChannelParams::of(&scrambled).expect("nfm settings");
+        let mut tx = modulator_for(&scrambled).unwrap();
         tx.submit(TxPayload::Audio(tone_audio(1_000.0, 1.0, RATE, 24_000)))
             .unwrap();
         let iq = burst(&mut tx);
@@ -1021,15 +1127,19 @@ mod tests {
         20.0 * (rms(&audio[audio.len() / 2..]) / COMPANDER_REFERENCE_RMS).log10()
     }
 
-    fn heard_over_the_air(tx: NfmParams, rx: NfmParams, amplitude: f32) -> f32 {
-        let mut transmitter = NfmTx::new(ctx(), settings(ChannelParams::Nfm(tx))).unwrap();
+    fn heard_over_the_air(tx: &NfmParams, rx: &NfmParams, amplitude: f32) -> f32 {
+        let mut transmitter = modulator_for(tx).unwrap();
         transmitter
             .submit(TxPayload::Audio(tone_audio(
                 1_000.0, amplitude, RATE, 96_000,
             )))
             .unwrap();
         let iq = burst(&mut transmitter);
-        let mut receiver = NfmChannel::new(ctx(), settings(ChannelParams::Nfm(rx))).unwrap();
+        let mut receiver = NfmChannel::new(
+            ctx(),
+            settings(ChannelParams::of(rx).expect("nfm settings")),
+        )
+        .unwrap();
         level_db(&run_ragged(&mut receiver, &iq))
     }
 
@@ -1052,7 +1162,7 @@ mod tests {
             let sent =
                 20.0 * (amplitude / std::f32::consts::SQRT_2 / COMPANDER_REFERENCE_RMS).log10();
             let heard =
-                heard_over_the_air(compander_params(true), compander_params(true), amplitude);
+                heard_over_the_air(&compander_params(true), &compander_params(true), amplitude);
             assert!(
                 (heard - sent).abs() < 2.0,
                 "sent {sent:.2} dB, heard {heard:.2} dB"
@@ -1062,10 +1172,10 @@ mod tests {
 
     #[test]
     fn the_expander_gives_back_the_dynamic_range_the_compressor_took_away() {
-        let squeezed = heard_over_the_air(compander_params(true), compander_params(false), LOUD)
-            - heard_over_the_air(compander_params(true), compander_params(false), QUIET);
-        let restored = heard_over_the_air(compander_params(true), compander_params(true), LOUD)
-            - heard_over_the_air(compander_params(true), compander_params(true), QUIET);
+        let squeezed = heard_over_the_air(&compander_params(true), &compander_params(false), LOUD)
+            - heard_over_the_air(&compander_params(true), &compander_params(false), QUIET);
+        let restored = heard_over_the_air(&compander_params(true), &compander_params(true), LOUD)
+            - heard_over_the_air(&compander_params(true), &compander_params(true), QUIET);
         let sent = 20.0 * (LOUD / QUIET).log10();
         assert!(
             (squeezed - sent / 2.0).abs() < 2.0,
@@ -1081,7 +1191,7 @@ mod tests {
     fn a_compandered_link_lifts_a_quiet_voice_out_of_the_channel_noise() {
         let tone_to_noise = |compander: bool| {
             let params = compander_params(compander);
-            let mut tx = NfmTx::new(ctx(), settings(ChannelParams::Nfm(params.clone()))).unwrap();
+            let mut tx = modulator_for(&params).unwrap();
             tx.submit(TxPayload::Audio(tone_audio(1_000.0, QUIET, RATE, 96_000)))
                 .unwrap();
             let mut iq = burst(&mut tx);
@@ -1089,7 +1199,11 @@ mod tests {
             for (slot, hiss) in iq.iter_mut().zip(&noise) {
                 *slot += hiss;
             }
-            let mut rx = NfmChannel::new(ctx(), settings(ChannelParams::Nfm(params))).unwrap();
+            let mut rx = NfmChannel::new(
+                ctx(),
+                settings(ChannelParams::of(&params).expect("nfm settings")),
+            )
+            .unwrap();
             let audio = run_ragged(&mut rx, &iq);
             dominant_tone(&audio[audio.len() / 2..], RATE).1
         };
@@ -1105,9 +1219,11 @@ mod tests {
     fn a_subaudible_tone_does_not_hold_the_expander_up() {
         let voice = tone_audio(1_000.0, SOFT, RATE, TONE_LEN);
         let level = |audio: &[f32]| {
-            let mut chan =
-                NfmChannel::new(ctx(), settings(ChannelParams::Nfm(compander_params(true))))
-                    .unwrap();
+            let mut chan = NfmChannel::new(
+                ctx(),
+                settings(ChannelParams::of(&compander_params(true)).expect("nfm settings")),
+            )
+            .unwrap();
             voice_level_db(&run_ragged(
                 &mut chan,
                 &fm_modulate(audio, DEVIATION_HZ, RATE),
@@ -1125,33 +1241,56 @@ mod tests {
     fn switching_the_compander_off_leaves_the_audio_as_it_was() {
         let iq = fm_iq(RATE, 1_000.0, DEVIATION_HZ, 48_000);
         let plain = run_ragged(&mut channel(), &iq);
-        let mut chan =
-            NfmChannel::new(ctx(), settings(ChannelParams::Nfm(compander_params(true)))).unwrap();
-        chan.apply(settings(ChannelParams::Nfm(compander_params(false))))
-            .unwrap();
+        let mut chan = NfmChannel::new(
+            ctx(),
+            settings(ChannelParams::of(&compander_params(true)).expect("nfm settings")),
+        )
+        .unwrap();
+        chan.apply(
+            settings(ChannelParams::of(&compander_params(false)).expect("nfm settings")),
+            &mut ChannelOutputs::default(),
+        )
+        .unwrap();
         assert_eq!(run_ragged(&mut chan, &iq), plain);
     }
 
     const fn ctx() -> ChannelCtx {
-        ChannelCtx { input_rate: RATE }
+        ChannelCtx::at(RATE)
     }
 
     fn ramp_len() -> usize {
-        Burst::new(RATE).ramp_len()
+        sdrmm_modem::keying::Burst::new(RATE).ramp_len()
     }
 
-    fn transmitter() -> NfmTx {
-        NfmTx::new(ctx(), settings(ChannelParams::Nfm(NfmParams::default()))).unwrap()
+    fn transmitter() -> NfmModulator {
+        NfmModulator::new(&NfmEncoderSettings::default()).unwrap()
+    }
+
+    /// The encoder set the way a receiver on `p` hears it.
+    fn modulator_for(p: &NfmParams) -> Result<NfmModulator, EncoderError> {
+        let inversion = p.scrambler_mode == NfmScramblerMode::Inversion;
+        let unset = if inversion {
+            f64::NAN
+        } else {
+            DEFAULT_INVERSION_HZ
+        };
+        NfmModulator::new(&NfmEncoderSettings {
+            bandwidth_hz: p.bandwidth_hz,
+            inversion,
+            inversion_hz: p.inversion_hz.unwrap_or(unset),
+            compander: p.compander,
+        })
     }
 
     #[test]
     fn tx_round_trips_a_tone_through_the_demodulator() {
         for bandwidth_hz in [12_500.0, 25_000.0] {
-            let params = ChannelParams::Nfm(NfmParams {
+            let heard = NfmParams {
                 bandwidth_hz,
                 ..NfmParams::default()
-            });
-            let mut tx = NfmTx::new(ctx(), settings(params.clone())).unwrap();
+            };
+            let params = ChannelParams::of(&heard).expect("nfm settings");
+            let mut tx = modulator_for(&heard).unwrap();
             tx.submit(TxPayload::Audio(tone_audio(1_000.0, 1.0, RATE, 24_000)))
                 .unwrap();
             let iq = burst(&mut tx);
@@ -1176,92 +1315,5 @@ mod tests {
                 "{bandwidth_hz} Hz: rms {amplitude}"
             );
         }
-    }
-
-    #[test]
-    fn tx_apply_rescales_deviation() {
-        let wide = settings(ChannelParams::Nfm(NfmParams {
-            bandwidth_hz: 25_000.0,
-            ..NfmParams::default()
-        }));
-        let mut tx = transmitter();
-        tx.apply(wide.clone()).unwrap();
-        tx.submit(TxPayload::Audio(tone_audio(1_000.0, 1.0, RATE, 24_000)))
-            .unwrap();
-        let iq = burst(&mut tx);
-
-        let mut rx = channel();
-        rx.apply(wide).unwrap();
-        let amplitude = rms(&run_ragged(&mut rx, &iq)[2_000..20_000]);
-        assert!((0.6..0.8).contains(&amplitude), "rms {amplitude}");
-    }
-
-    #[test]
-    fn tx_ramps_the_burst_edges_and_holds_a_constant_envelope_between() {
-        let ramp = ramp_len();
-        let mut tx = transmitter();
-        tx.submit(TxPayload::Audio(vec![0.0; 4_800])).unwrap();
-        let iq = burst(&mut tx);
-
-        assert!(iq[0].norm() < 0.01, "first sample {}", iq[0].norm());
-        for (k, pair) in iq[..ramp].windows(2).enumerate() {
-            assert!(pair[1].norm() > pair[0].norm(), "rise not monotonic at {k}");
-        }
-        let tail = &iq[iq.len() - ramp..];
-        for (k, pair) in tail.windows(2).enumerate() {
-            assert!(pair[1].norm() < pair[0].norm(), "fall not monotonic at {k}");
-        }
-        assert!(
-            tail[ramp - 1].norm() < 0.01,
-            "last sample {}",
-            tail[ramp - 1].norm()
-        );
-        for (k, s) in iq[ramp..iq.len() - ramp].iter().enumerate() {
-            assert!(
-                (s.norm() - 1.0).abs() < 1e-5,
-                "envelope {} at {k}",
-                s.norm()
-            );
-        }
-    }
-
-    #[test]
-    fn tx_radiates_nothing_until_audio_is_submitted() {
-        let mut tx = transmitter();
-        let mut block = [Complex::new(9.0, 9.0); 64];
-        assert_eq!(tx.generate(&mut block), 0);
-        assert_eq!(block[0], Complex::new(9.0, 9.0));
-    }
-
-    #[test]
-    fn tx_rejects_a_frame_payload() {
-        let mut tx = transmitter();
-        let err = tx.submit(TxPayload::Frame(vec![0x7E]));
-        assert!(matches!(err, Err(ChannelError::InvalidPayload(_))));
-    }
-
-    #[test]
-    fn tx_refuses_a_backlog_past_the_queue_bound() {
-        let mut tx = transmitter();
-        let over = (MAX_QUEUE_S * f64::from(AUDIO_RATE)) as usize + 1;
-        assert!(matches!(
-            tx.submit(TxPayload::Audio(vec![0.0; over])),
-            Err(ChannelError::InvalidPayload(_))
-        ));
-        let mut block = [Complex::new(0.0, 0.0); 16];
-        assert_eq!(tx.generate(&mut block), 0);
-    }
-
-    #[test]
-    fn tx_rejects_mismatched_params_and_input_rate() {
-        let built = NfmTx::new(ctx(), settings(ChannelParams::Am(AmParams::default())));
-        assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
-        let built = NfmTx::new(
-            ChannelCtx {
-                input_rate: 240_000.0,
-            },
-            settings(ChannelParams::Nfm(NfmParams::default())),
-        );
-        assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
 }

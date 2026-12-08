@@ -1,25 +1,26 @@
 use std::sync::{Arc, TryLockError, atomic::Ordering};
 
-use sdrmm_channels::{
-    ChannelError,
-    array_processor::{LaneFormat, ProcessorDescriptor, ProcessorNeeds, processor_descriptor},
+use sdrmm_array::{
+    Descriptor, LaneFormat, Params, ProcessorDescriptor, ProcessorNeeds, descriptor, parse_params,
+    processor_plugin,
 };
+use sdrmm_decoder::ChannelError;
 use sdrmm_device::lock;
-use sdrmm_wire::{GpuUse, ProcessorParams, ServerEvent, StateScope, array::MAX_VIRTUAL_LANES};
+use sdrmm_wire::{ServerEvent, StateScope, array::MAX_VIRTUAL_LANES};
 
 use super::{ArrayState, find, find_mut};
 use crate::{
     DeviceSetState, Engine, EngineError, Inner, RebuildEntry, VirtualLaneState,
     array::{
-        ArrayShape, Command, ControlConfig, HostPlan, HostSinks, LiveFrame, ProcessorAction,
-        ProcessorHost, ProcessorSpec, ProcessorStats, RadarPlan, SteerInput, SteerMailbox,
-        prepare_dedicated,
+        ArrayShape, Command, ControlConfig, DedicatedPlan, HostPlan, HostSinks, LiveFrame,
+        ProcessorAction, ProcessorHost, ProcessorSpec, ProcessorStats, SteerInput, SteerMailbox,
+        engine_host,
     },
     lock_runtime,
     runtime::{VirtualLaneSink, capture::RetiredLane},
 };
 
-const NO_TRACKS: &str = "No tracks here";
+const NO_ACTION: &str = "Not supported here";
 const NOT_RUNNING: &str = "Not running";
 const NO_LANE_RADIO: &str = "No radio for lane outputs";
 const TOO_MANY_LANES: &str = "Max 16 lane outputs";
@@ -36,10 +37,12 @@ pub(crate) struct LaneOut {
 #[derive(Clone)]
 pub(crate) struct ProcessorRecord {
     pub(crate) spec: ProcessorSpec,
-    pub(crate) kind: &'static str,
+    /// The settings parsed for the type that runs them; absent while the type is refused.
+    pub(crate) params: Option<Params>,
+    pub(crate) kind: String,
     pub(crate) lanes: Vec<LaneOut>,
     pub(crate) stats: Arc<ProcessorStats>,
-    pub(crate) radar: Option<Arc<RadarPlan>>,
+    pub(crate) dedicated: Option<Arc<dyn DedicatedPlan>>,
     pub(crate) needs: ProcessorNeeds,
     pub(crate) installed: bool,
     pub(crate) error: Option<String>,
@@ -50,39 +53,22 @@ impl ProcessorRecord {
         self.needs.phase || self.needs.geometry
     }
 
-    const fn takes_actions(&self) -> bool {
-        matches!(self.spec.params, ProcessorParams::PassiveRadar(_)) || probe(&self.spec.params)
+    fn takes(&self, action: ProcessorAction) -> bool {
+        descriptor(self.spec.params.type_id()).is_some_and(|descriptor| descriptor.takes(action))
     }
 
     fn refused(spec: &ProcessorSpec, error: &EngineError) -> Self {
         Self {
             spec: spec.clone(),
-            kind: spec.params.type_id(),
+            params: None,
+            kind: spec.params.type_id().to_owned(),
             lanes: Vec::new(),
             stats: Arc::new(ProcessorStats::default()),
-            radar: None,
+            dedicated: None,
             needs: ProcessorNeeds::default(),
             installed: false,
             error: Some(error.to_string()),
         }
-    }
-}
-
-#[cfg(feature = "probe")]
-const fn probe(params: &ProcessorParams) -> bool {
-    matches!(params, ProcessorParams::Probe(_))
-}
-
-#[cfg(not(feature = "probe"))]
-const fn probe(_: &ProcessorParams) -> bool {
-    false
-}
-
-fn gpu_of(params: &ProcessorParams) -> GpuUse {
-    if let ProcessorParams::PassiveRadar(radar) = params {
-        radar.gpu
-    } else {
-        GpuUse::Off
     }
 }
 
@@ -103,13 +89,13 @@ struct Opened {
 }
 
 fn wired_ports(
-    descriptor: &ProcessorDescriptor,
+    descriptor: &dyn ProcessorDescriptor,
     names: &[String],
 ) -> Result<Vec<(usize, String)>, EngineError> {
+    let lane_ports = descriptor.lane_ports();
     let mut ports: Vec<(usize, String)> = Vec::with_capacity(names.len());
     for name in names {
-        let port = descriptor
-            .lane_ports
+        let port = lane_ports
             .iter()
             .position(|port| port == name)
             .ok_or_else(|| EngineError::Processor(format!("No port {name}")))?;
@@ -190,6 +176,12 @@ fn free_stream(state: &DeviceSetState) -> Result<u32, EngineError> {
         .ok_or_else(|| ChannelError::Refused(TOO_MANY_LANES).into())
 }
 
+fn reopens(record: &ProcessorRecord, type_ids: &[String]) -> bool {
+    let type_id = record.spec.params.type_id();
+    type_ids.iter().any(|reloaded| reloaded == type_id)
+        || (!record.installed && processor_plugin(type_id).is_some())
+}
+
 fn processor<'a>(
     inner: &'a Inner,
     node: &str,
@@ -202,7 +194,7 @@ fn processor<'a>(
 }
 
 impl Engine {
-    pub fn apply_processor(&self, spec: ProcessorSpec) -> Result<(), EngineError> {
+    pub fn apply_processor(&self, spec: &ProcessorSpec) -> Result<(), EngineError> {
         let _edits = lock(&self.array_edits);
         let moved = self
             .lock()
@@ -212,14 +204,41 @@ impl Engine {
         if moved {
             self.drop_processor(&spec.node)?;
         }
-        let installed = self.install_processor(&spec, None, false);
+        let installed = self.install_processor(spec, None, false);
         if let Err(error) = &installed {
-            self.note_processor_refusal(&spec, error);
+            self.note_processor_refusal(spec, error);
         }
         self.emit(ServerEvent::StateChanged {
             scope: StateScope::Arrays,
         });
         installed
+    }
+
+    /// Rebuilds every processor of `type_ids` on the factory loaded now, and every one refused
+    /// for a type that has since loaded. Their settings, wires and stats stay.
+    pub fn reopen_processors(&self, type_ids: &[String]) -> Vec<EngineError> {
+        let _edits = lock(&self.array_edits);
+        let due: Vec<ProcessorSpec> = self
+            .lock()
+            .arrays
+            .values()
+            .flat_map(|state| state.processors.values())
+            .filter(|record| reopens(record, type_ids))
+            .map(|record| record.spec.clone())
+            .collect();
+        let mut errors = Vec::new();
+        for spec in &due {
+            if let Err(error) = self.install_processor(spec, None, true) {
+                self.note_processor_refusal(spec, &error);
+                errors.push(error);
+            }
+        }
+        if !due.is_empty() {
+            self.emit(ServerEvent::StateChanged {
+                scope: StateScope::Arrays,
+            });
+        }
+        errors
     }
 
     pub fn remove_processor(&self, node: &str) -> Result<(), EngineError> {
@@ -246,8 +265,8 @@ impl Engine {
     pub fn processor_action(&self, node: &str, action: ProcessorAction) -> Result<(), EngineError> {
         let inner = self.lock();
         let (state, record) = processor(&inner, node)?;
-        if !record.takes_actions() {
-            return Err(EngineError::Processor(NO_TRACKS.to_owned()));
+        if !record.takes(action) {
+            return Err(EngineError::Processor(NO_ACTION.to_owned()));
         }
         if !record.installed {
             return Err(EngineError::Processor(
@@ -405,18 +424,18 @@ impl Engine {
         carried: Option<ProcessorRecord>,
         force: bool,
     ) -> Result<(), EngineError> {
-        let type_id = spec.params.type_id();
-        let descriptor = processor_descriptor(type_id)
-            .ok_or_else(|| ChannelError::UnknownType(type_id.to_owned()))?;
-        if let Some(problem) = spec.params.problem() {
+        let params = parse_params(&spec.params)?;
+        let descriptor = descriptor(params.type_id())
+            .ok_or_else(|| ChannelError::UnknownType(params.type_id().to_owned()))?;
+        if let Some(problem) = params.problem() {
             return Err(ChannelError::Refused(problem).into());
         }
-        let ports = wired_ports(descriptor, &spec.lane_ports)?;
+        let ports = wired_ports(descriptor.as_ref(), &spec.lane_ports)?;
         let view = self.view(spec, carried)?;
-        if !force && self.apply_in_place(spec, &view, descriptor, &ports)? {
+        if !force && self.apply_in_place(spec, &params, &view, descriptor.as_ref(), &ports)? {
             return Ok(());
         }
-        self.build_processor(spec, view, descriptor, &ports)
+        self.build_processor(spec, params, view, &descriptor, &ports)
     }
 
     fn view(
@@ -459,8 +478,9 @@ impl Engine {
     fn apply_in_place(
         &self,
         spec: &ProcessorSpec,
+        params: &Params,
         view: &View,
-        descriptor: &ProcessorDescriptor,
+        descriptor: &dyn ProcessorDescriptor,
         ports: &[(usize, String)],
     ) -> Result<bool, EngineError> {
         let Some(previous) = view.previous.as_ref().filter(|record| record.installed) else {
@@ -472,29 +492,32 @@ impl Engine {
                 Some(lane.device_set) == view.anchor
                     && ports.iter().any(|(port, _)| {
                         *port == lane.port
-                            && (descriptor.lane_format)(&spec.params, &ctx, *port) == lane.format
+                            && descriptor.lane_format(params, &ctx, *port) == lane.format
                     })
             });
-        if previous.kind != descriptor.type_id
+        if previous.kind != spec.params.type_id()
             || previous.spec.steer_from != spec.steer_from
             || !same_lanes
         {
             return Ok(false);
         }
-        let (command, radar) = if previous.spec.params == spec.params {
+        let Some(previous_params) = previous.params.as_ref() else {
+            return Ok(false);
+        };
+        let (command, dedicated) = if previous_params == params {
             (None, None)
-        } else if let Some(radar) = &previous.radar {
-            let (prepared, plan) =
-                prepare_dedicated(radar, &ctx, &spec.params, gpu_of(&spec.params))?;
+        } else if let Some(dedicated) = &previous.dedicated {
+            let gpu = descriptor.gpu(params);
+            let (prepared, plan) = dedicated.prepare(&ctx, params, gpu, engine_host())?;
             let commit = Command::CommitDedicated {
                 node: spec.node.clone(),
                 prepared,
             };
             (Some(commit), Some(plan))
-        } else if (descriptor.in_place)(&previous.spec.params, &spec.params) {
+        } else if descriptor.in_place(previous_params, params) {
             let apply = Command::ApplyParams {
                 node: spec.node.clone(),
-                params: Box::new(spec.params.clone()),
+                params: Box::new(params.clone()),
             };
             (Some(apply), None)
         } else {
@@ -507,10 +530,11 @@ impl Engine {
         }
         if let Some(record) = state.processors.get_mut(&spec.node) {
             record.spec = spec.clone();
-            record.needs = (descriptor.needs)(&spec.params);
+            record.params = Some(params.clone());
+            record.needs = descriptor.needs(params);
             record.error = None;
-            if radar.is_some() {
-                record.radar = radar;
+            if dedicated.is_some() {
+                record.dedicated = dedicated;
             }
         }
         update_needs(state);
@@ -521,8 +545,9 @@ impl Engine {
     fn build_processor(
         &self,
         spec: &ProcessorSpec,
+        params: Params,
         view: View,
-        descriptor: &'static ProcessorDescriptor,
+        descriptor: &Descriptor,
         ports: &[(usize, String)],
     ) -> Result<(), EngineError> {
         let stats = view.previous.as_ref().map_or_else(
@@ -531,14 +556,13 @@ impl Engine {
         );
         let plan = HostPlan {
             node: spec.node.clone(),
-            params: spec.params.clone(),
+            params: params.clone(),
             shape: view.shape.clone(),
             sinks: Vec::new(),
             outputs: view.sinks.clone(),
             steer_in: view.steer_in,
             steer_out: view.steer_out.clone(),
             stats: stats.clone(),
-            gpu: gpu_of(&spec.params),
         };
         let built = ProcessorHost::build(plan, &view.frame)?;
         let ctx = view.shape.ctx(&spec.node, &view.frame);
@@ -548,18 +572,20 @@ impl Engine {
                 (
                     *port,
                     name.clone(),
-                    (descriptor.lane_format)(&spec.params, &ctx, *port),
+                    descriptor.lane_format(&params, &ctx, *port),
                 )
             })
             .collect();
         let opened = self.open_lanes(spec, view.anchor, view.previous.as_ref(), &formats)?;
+        let needs = descriptor.needs(&params);
         let record = ProcessorRecord {
             spec: spec.clone(),
-            kind: descriptor.type_id,
+            params: Some(params),
+            kind: spec.params.type_id().to_owned(),
             lanes: opened.iter().map(|lane| lane.out.clone()).collect(),
             stats,
-            radar: built.radar,
-            needs: (descriptor.needs)(&spec.params),
+            dedicated: built.dedicated,
+            needs,
             installed: true,
             error: None,
         };
@@ -745,6 +771,9 @@ impl Engine {
                 Err(error.into())
             }
         };
+        if opened.is_ok() {
+            inner.refeed_lane(ds, stream);
+        }
         inner.revision += 1;
         (opened, retired)
     }
@@ -776,6 +805,7 @@ impl Engine {
                 return;
             }
             let retired = lock_runtime(&state.runtime).remove_virtual_lane(stream);
+            inner.forfeit_lane_feed(ds, stream);
             inner.revision += 1;
             retired
         };
@@ -807,7 +837,7 @@ impl Engine {
                 });
         let mut dead = Vec::new();
         for rebuild in rebuilds {
-            self.rebuild_channel(ds, rebuild, &mut dead);
+            self.rebuild_channel(ds, rebuild, &mut dead, None);
         }
         for media in dead {
             media.shutdown();
@@ -825,12 +855,15 @@ impl Engine {
             let mut stale: Vec<String> = Vec::new();
             let mut moved: Vec<(u32, u32, LaneFormat)> = Vec::new();
             for record in state.processors.values_mut() {
-                let Some(descriptor) = processor_descriptor(record.kind) else {
+                let (Some(descriptor), Some(params)) = (
+                    descriptor(record.spec.params.type_id()),
+                    record.params.as_ref(),
+                ) else {
                     continue;
                 };
                 let ctx = shape.ctx(&record.spec.node, &frame);
                 for lane in &mut record.lanes {
-                    let format = (descriptor.lane_format)(&record.spec.params, &ctx, lane.port);
+                    let format = descriptor.lane_format(params, &ctx, lane.port);
                     if format.sample_rate != lane.format.sample_rate {
                         stale.push(record.spec.node.clone());
                         break;
@@ -863,6 +896,7 @@ impl Engine {
         lane.sample_rate = format.sample_rate;
         lock_runtime(&state.runtime).set_virtual_meta(stream, format.center_hz, format.sample_rate);
         inner.revision += 1;
+        inner.transmitters_follow(ds);
     }
 
     pub(super) fn reattach_lanes(&self, array: &str, ds: u32) {

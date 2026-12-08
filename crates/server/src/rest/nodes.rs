@@ -1,6 +1,11 @@
 use sdrmm_wire::{ChannelInfo, NetworkRadioRequest};
 
-use super::*;
+use super::{
+    ApiError, AppError, AppState, Author, ChannelSettings, DeviceInfo, DeviceSettings, Json,
+    NodeBody, PatchChannelRequest, Path, State, StateScope, StateSnapshot, StatusCode, Tuner,
+    active_workspace, check_channel_node, lock_gate, patch_channel_locked, patch_device_live,
+    rejection, workspace,
+};
 
 #[utoipa::path(
     patch, path = "/api/workspaces/active/nodes/{node}/channel",
@@ -23,6 +28,13 @@ pub(super) async fn patch_node_channel(
     author: Author,
     Json(req): Json<PatchChannelRequest>,
 ) -> Result<StatusCode, AppError> {
+    sdrmm_decoder::check(&req.settings).map_err(|error| {
+        rejection(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid request body",
+            error.to_string(),
+        )
+    })?;
     tokio::task::spawn_blocking(move || {
         set_channel(
             &state,
@@ -149,10 +161,22 @@ fn hold_channel(
     settings: ChannelSettings,
 ) -> Result<(), AppError> {
     let mut saved = state.store.workspace_state(id)?;
+    let kept = saved.channel(node).map(|kept| &kept.settings);
+    let settings = held(kept, settings);
     saved.put_channel(node, settings);
     state.store.put_workspace_state(id, &saved)?;
     state.engine.emit_scope(StateScope::Workspace(id));
     Ok(())
+}
+
+/// `settings` as their decoder shapes them on a node that keeps `kept`, so a channel held for
+/// a radio shows what will run and gets back what was asked once the decoder takes it. What
+/// no installed decoder takes stays as written, to be refused where it opens.
+pub(super) fn held(kept: Option<&ChannelSettings>, settings: ChannelSettings) -> ChannelSettings {
+    match sdrmm_decoder::shaped(kept.map(|kept| &kept.params), &settings.params) {
+        Ok(params) => ChannelSettings { params, ..settings },
+        Err(_) => settings,
+    }
 }
 
 #[utoipa::path(
@@ -224,4 +248,24 @@ pub(super) async fn add_network_radio(
         .await?
         .ok_or_else(|| AppError::not_found(format!("No radio answers at {}", req.address)))?;
     Ok(Json(device))
+}
+
+#[utoipa::path(
+    delete, path = "/api/devices/network",
+    request_body = NetworkRadioRequest,
+    responses(
+        (status = 204, description = "The network radio is removed from the device list"),
+        (status = 404, description = "No radio was added at that device id", body = ApiError),
+        (status = 409, description = "The radio is open", body = ApiError),
+        (status = 422, description = "Malformed request body", body = ApiError),
+    ),
+)]
+pub(super) async fn forget_network_radio(
+    State(state): State<AppState>,
+    Json(req): Json<NetworkRadioRequest>,
+) -> Result<StatusCode, AppError> {
+    let engine = state.engine.clone();
+    let device = req.address.trim().to_owned();
+    tokio::task::spawn_blocking(move || engine.forget_device(&device)).await??;
+    Ok(StatusCode::NO_CONTENT)
 }

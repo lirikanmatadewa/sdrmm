@@ -1,10 +1,11 @@
-use sdrmm_wire::{AdsbMessage, DecodedRecord, DecoderEvent, VoiceCall};
+use sdrmm_channels::AdsbMessage;
+use sdrmm_wire::{DecodedRecord, DecoderEvent, VoiceCall};
 
 use super::*;
 use crate::events::Routed;
 
 fn call(freq_hz: f64, duration_ms: u64) -> DecoderEvent {
-    DecoderEvent::Call(VoiceCall {
+    DecoderEvent::of(&VoiceCall {
         id: 1,
         node: "nfm".to_owned(),
         started_at: "2026-10-05T10:00:00Z".to_owned(),
@@ -23,13 +24,17 @@ fn call(freq_hz: f64, duration_ms: u64) -> DecoderEvent {
         emergency: false,
         audio: None,
         audio_error: None,
+        talker_alias: None,
+        talkgroup_name: None,
+        key_id: None,
+        transcript: None,
     })
 }
 
 fn adsb(icao: &str) -> DecoderEvent {
-    DecoderEvent::Adsb(AdsbMessage {
+    DecoderEvent::of(&AdsbMessage {
         icao: icao.to_owned(),
-        df: 17,
+        df: Some(17),
         raw: "8D3C6444".to_owned(),
         ..AdsbMessage::default()
     })
@@ -113,6 +118,33 @@ fn planes_group_by_their_address() {
         .map(|group| (group.latest.station.as_deref(), group.count))
         .collect();
     assert_eq!(rows, vec![(Some("3C6444"), 2), (Some("4CA2D4"), 1)]);
+}
+
+#[test]
+fn calls_naming_no_station_group_by_the_node_that_heard_them() {
+    let store = Store::open(None).expect("open");
+    let on = |node: &str, at: &str| Routed {
+        source: Some(node.to_owned()),
+        workspace: None,
+        history: true,
+        ..heard(at, 446_006_250.0, call(446_006_250.0, 1_000))
+    };
+    store
+        .insert_decoder_events(&[
+            on("pmr1", "2026-10-05T10:00:00Z"),
+            on("pmr2", "2026-10-05T10:00:01Z"),
+            on("pmr1", "2026-10-05T10:00:02Z"),
+        ])
+        .expect("insert");
+    let (groups, total) = store
+        .group_decoder_log(&DecoderLogQuery::default(), LogGroupKey::Station)
+        .expect("group");
+    assert_eq!(total, 2);
+    let rows: Vec<(Option<&str>, u64)> = groups
+        .iter()
+        .map(|group| (group.latest.node.as_deref(), group.count))
+        .collect();
+    assert_eq!(rows, vec![(Some("pmr1"), 2), (Some("pmr2"), 1)]);
 }
 
 #[test]

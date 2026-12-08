@@ -1,7 +1,7 @@
 use std::{
     ops::Deref,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -10,32 +10,19 @@ use std::{
 use crate::{
     DeviceError, GapScope, Recovery, RestartPolicy, RxSink, SILENT_STREAM_TIMEOUT, SampleConverter,
     UNKNOWN_ERROR, Uncertainty, Worker, lock,
+    worker::{Claim, Faults},
 };
 
+mod loss;
 #[cfg(feature = "usb")]
 mod usb;
+
+pub use loss::{BlockGap, Counter, Loss, SequenceGap, Sequenced, Stamped, TimestampGap};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StreamFailure {
     pub reason: String,
     pub gone: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct BlockGap {
-    pub exact: u64,
-    pub estimated: u64,
-}
-
-impl BlockGap {
-    #[must_use]
-    pub fn from_bytes(exact: u64, estimated: u64, bytes_per_sample: u64) -> Self {
-        let width = bytes_per_sample.max(1);
-        Self {
-            exact: exact.div_ceil(width),
-            estimated: estimated.div_ceil(width),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -55,9 +42,9 @@ pub trait CaptureStream: Send + 'static {
 
     fn stop_handle(&self) -> Self::Stop;
     fn next_block(&self, timeout: Duration) -> Next<Self::Block>;
-    fn dropped(&self) -> u64;
-    fn block_gap(&self, _block: &Self::Block, _bytes_per_sample: u64) -> Option<BlockGap> {
-        None
+    /// What the transport lost just before `block`, asked once per block before it is converted.
+    fn loss(&self, _block: &Self::Block, _bytes_per_sample: u64) -> Loss {
+        Loss::None
     }
     fn failure(&self) -> StreamFailure;
 }
@@ -68,6 +55,11 @@ pub trait CaptureRadio: Send + Sync + 'static {
     fn arm(&self) -> Result<Self::Stream, DeviceError>;
 
     fn disarm(&self) {}
+
+    /// The rate the radio streams at now, for a radio whose rate can change while it streams.
+    fn streaming_rate(&self) -> Option<f64> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,10 +96,92 @@ impl CaptureConfig {
     }
 }
 
+const HOLD_POLL: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Default)]
+struct HoldState {
+    wanted: AtomicBool,
+    capturing: AtomicBool,
+    parked: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl HoldState {
+    fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Acquire)
+    }
+
+    fn set_parked(&self, parked: bool) {
+        *lock(&self.parked) = parked;
+        self.changed.notify_all();
+    }
+
+    /// Waits with the stream disarmed until the transmitter lets go or the capture stops.
+    fn park(&self, running: &AtomicBool) {
+        self.set_parked(true);
+        let mut parked = lock(&self.parked);
+        while self.wanted() && running.load(Ordering::Acquire) {
+            parked = self
+                .changed
+                .wait_timeout(parked, HOLD_POLL)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+        }
+        *parked = false;
+    }
+}
+
+/// Lets a half-duplex radio's transmitter take the front end from a running capture: the
+/// capture disarms, waits, and re-arms into the same sink with the gap booked.
+#[derive(Clone)]
+pub struct RxHold {
+    state: Arc<HoldState>,
+    interrupt: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for RxHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RxHold")
+            .field("wanted", &self.state.wanted())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RxHold {
+    /// Returns once the receiver is off the front end, at once when none is running.
+    pub fn hold(&self, timeout: Duration) -> Result<(), DeviceError> {
+        self.state.wanted.store(true, Ordering::Release);
+        (self.interrupt)();
+        let deadline = Instant::now() + timeout;
+        let mut parked = lock(&self.state.parked);
+        while !*parked && self.state.capturing.load(Ordering::Acquire) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(parked);
+                self.release();
+                return Err(DeviceError::Io(
+                    "the receiver did not yield to the transmitter".to_string(),
+                ));
+            }
+            parked = self
+                .state
+                .changed
+                .wait_timeout(parked, left.min(HOLD_POLL))
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+        }
+        Ok(())
+    }
+
+    pub fn release(&self) {
+        self.state.wanted.store(false, Ordering::Release);
+        self.state.changed.notify_all();
+    }
+}
+
 pub struct Capture<R: CaptureRadio> {
     worker: Worker,
     stop: Arc<Mutex<Option<<R::Stream as CaptureStream>::Stop>>>,
     radio: Option<Arc<R>>,
+    hold: Arc<HoldState>,
 }
 
 impl<R: CaptureRadio> std::fmt::Debug for Capture<R> {
@@ -124,6 +198,7 @@ impl<R: CaptureRadio> Default for Capture<R> {
             worker: Worker::new(),
             stop: Arc::new(Mutex::new(None)),
             radio: None,
+            hold: Arc::default(),
         }
     }
 }
@@ -139,6 +214,20 @@ impl<R: CaptureRadio> Capture<R> {
         self.worker.is_running()
     }
 
+    #[must_use]
+    pub fn hold_handle(&self) -> RxHold {
+        let stop = self.stop.clone();
+        RxHold {
+            state: self.hold.clone(),
+            interrupt: Arc::new(move || {
+                let stop = lock(&stop).clone();
+                if let Some(stop) = stop {
+                    stop.stop();
+                }
+            }),
+        }
+    }
+
     pub fn start<C: SampleConverter>(
         &mut self,
         radio: Arc<R>,
@@ -149,19 +238,41 @@ impl<R: CaptureRadio> Capture<R> {
         if self.is_running() {
             return Err(DeviceError::AlreadyStreaming);
         }
-        let stream = radio.arm()?;
+        let stream = match radio.arm() {
+            Ok(stream) => stream,
+            Err(error) => {
+                radio.disarm();
+                return Err(error);
+            }
+        };
         *lock(&self.stop) = Some(stream.stop_handle());
+        self.hold.capturing.store(true, Ordering::Release);
         let stop = self.stop.clone();
         let armed = radio.clone();
-        let started = self.worker.start(config.thread_name, move |running| {
-            supervise(stream, &*armed, &stop, running, sink, converter, &config);
-        });
+        let hold = self.hold.clone();
+        let faults = Faults::of([&sink]);
+        let started = self
+            .worker
+            .start(config.thread_name, faults, move |running| {
+                let _released = Claim::new(|| {
+                    armed.disarm();
+                    hold.capturing.store(false, Ordering::Release);
+                    hold.set_parked(false);
+                });
+                let shared = Shared {
+                    published: &stop,
+                    running,
+                    hold: &hold,
+                };
+                supervise(stream, &*armed, &shared, sink, converter, &config);
+            });
         match started {
             Ok(()) => {
                 self.radio = Some(radio);
                 Ok(())
             }
             Err(e) => {
+                self.hold.capturing.store(false, Ordering::Release);
                 *lock(&self.stop) = None;
                 radio.disarm();
                 Err(e)
@@ -192,31 +303,66 @@ impl<R: CaptureRadio> Drop for Capture<R> {
     }
 }
 
+/// What a running capture shares with the device that owns it.
+struct Shared<'a, S: StopHandle> {
+    published: &'a Mutex<Option<S>>,
+    running: &'a AtomicBool,
+    hold: &'a HoldState,
+}
+
+/// Runs the capture to its end, then takes the radio back once the last stream is dropped, so a
+/// radio that lends its buffers to a stream is never torn down under one.
 fn supervise<R: CaptureRadio, C: SampleConverter>(
-    mut stream: R::Stream,
+    stream: R::Stream,
     radio: &R,
-    published: &Mutex<Option<<R::Stream as CaptureStream>::Stop>>,
-    running: &AtomicBool,
+    shared: &Shared<'_, <R::Stream as CaptureStream>::Stop>,
     mut sink: RxSink,
     mut converter: C,
     config: &CaptureConfig,
 ) {
+    restart_in_place(stream, radio, shared, &mut sink, &mut converter, config);
+    radio.disarm();
+}
+
+fn restart_in_place<R: CaptureRadio, C: SampleConverter>(
+    mut stream: R::Stream,
+    radio: &R,
+    shared: &Shared<'_, <R::Stream as CaptureStream>::Stop>,
+    sink: &mut RxSink,
+    converter: &mut C,
+    config: &CaptureConfig,
+) {
+    let Shared {
+        published,
+        running,
+        hold,
+    } = *shared;
     let mut policy = config.restart;
-    let mut dropped = 0u64;
     loop {
         let started = Instant::now();
-        let Some((failure, quiet)) = drain(
-            &stream,
-            running,
-            &mut sink,
-            &mut converter,
-            &mut dropped,
-            config,
-        ) else {
+        let Some((failure, quiet)) = drain(&stream, running, sink, converter, config, &hold.wanted)
+        else {
             break;
         };
         if !running.load(Ordering::Acquire) {
             break;
+        }
+        if hold.wanted() {
+            let held = Instant::now();
+            drop(stream);
+            radio.disarm();
+            converter.reset();
+            hold.park(running);
+            let Some(fresh) = rearm(radio, running, &mut policy, sink, config, Duration::ZERO)
+            else {
+                break;
+            };
+            *lock(published) = Some(fresh.stop_handle());
+            let deaf = (held.elapsed().as_secs_f64() * live_rate(radio, config)).ceil() as u64;
+            sink.deaf(deaf);
+            sink.realigned(Uncertainty::Rearmed, UNKNOWN_ERROR, GapScope::Lane);
+            stream = fresh;
+            continue;
         }
         if failure.gone {
             sink.fail(DeviceError::Disconnected(failure.reason));
@@ -239,36 +385,68 @@ fn supervise<R: CaptureRadio, C: SampleConverter>(
         );
         let recovering = Instant::now();
         drop(stream);
-        std::thread::sleep(delay);
         converter.reset();
+        let Some(fresh) = rearm(radio, running, &mut policy, sink, config, delay) else {
+            break;
+        };
+        *lock(published) = Some(fresh.stop_handle());
         if !running.load(Ordering::Acquire) {
             break;
         }
-        match radio.arm() {
-            Ok(fresh) => {
-                *lock(published) = Some(fresh.stop_handle());
-                if !running.load(Ordering::Acquire) {
-                    break;
-                }
-                tracing::info!(radio = config.radio, attempt, "stream restarted");
-                let lost = ((quiet + recovering.elapsed()).as_secs_f64() * config.sample_rate)
-                    .ceil() as u64;
-                sink.dropped_estimate(lost, lost, GapScope::Lane);
-                sink.realigned(Uncertainty::Rearmed, UNKNOWN_ERROR, GapScope::Lane);
-                dropped = 0;
-                stream = fresh;
-            }
+        tracing::info!(radio = config.radio, attempt, "stream restarted");
+        let lost =
+            ((quiet + recovering.elapsed()).as_secs_f64() * live_rate(radio, config)).ceil() as u64;
+        sink.dropped_estimate(lost, lost, GapScope::Lane);
+        sink.realigned(Uncertainty::Rearmed, UNKNOWN_ERROR, GapScope::Lane);
+        stream = fresh;
+    }
+}
+
+fn live_rate<R: CaptureRadio>(radio: &R, config: &CaptureConfig) -> f64 {
+    radio
+        .streaming_rate()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .unwrap_or(config.sample_rate)
+}
+
+fn rearm<R: CaptureRadio>(
+    radio: &R,
+    running: &AtomicBool,
+    policy: &mut RestartPolicy,
+    sink: &mut RxSink,
+    config: &CaptureConfig,
+    mut delay: Duration,
+) -> Option<R::Stream> {
+    loop {
+        std::thread::sleep(delay);
+        if !running.load(Ordering::Acquire) {
+            return None;
+        }
+        let refused = match radio.arm() {
+            Ok(fresh) => return Some(fresh),
             Err(DeviceError::Disconnected(reason)) => {
                 sink.fail(DeviceError::Disconnected(reason));
-                break;
+                return None;
             }
-            Err(e) => {
-                sink.fail(DeviceError::Io(format!("stream restart failed: {e}")));
-                break;
-            }
-        }
+            Err(e) => e,
+        };
+        let Recovery::RetryAfter {
+            attempt,
+            delay: again,
+        } = policy.on_failure(Duration::ZERO)
+        else {
+            sink.fail(DeviceError::Io(format!("stream restart failed: {refused}")));
+            return None;
+        };
+        tracing::warn!(
+            radio = config.radio,
+            attempt,
+            ?again,
+            reason = %refused,
+            "could not re-arm the radio; dialling again"
+        );
+        delay = again;
     }
-    radio.disarm();
 }
 
 pub fn drain_stream<S: CaptureStream, C: SampleConverter>(
@@ -278,8 +456,8 @@ pub fn drain_stream<S: CaptureStream, C: SampleConverter>(
     converter: &mut C,
     config: &CaptureConfig,
 ) -> Option<StreamFailure> {
-    let mut dropped = 0;
-    drain(stream, running, sink, converter, &mut dropped, config).map(|(failure, _)| failure)
+    let unheld = AtomicBool::new(false);
+    drain(stream, running, sink, converter, config, &unheld).map(|(failure, _)| failure)
 }
 
 fn drain<S: CaptureStream, C: SampleConverter>(
@@ -287,20 +465,30 @@ fn drain<S: CaptureStream, C: SampleConverter>(
     running: &AtomicBool,
     sink: &mut RxSink,
     converter: &mut C,
-    dropped: &mut u64,
     config: &CaptureConfig,
+    held: &AtomicBool,
 ) -> Option<(StreamFailure, Duration)> {
     let chunk_size = config.block_samples.max(1);
     let mut last_block = Instant::now();
     while running.load(Ordering::Acquire) {
+        if held.load(Ordering::Acquire) {
+            return Some((
+                StreamFailure {
+                    reason: "held for the transmitter".to_string(),
+                    gone: false,
+                },
+                last_block.elapsed(),
+            ));
+        }
         match stream.next_block(config.poll) {
             Next::Block(block) => {
                 last_block = Instant::now();
-                let lost_transfers = book_gap(stream, &block, sink, converter, dropped);
-                let samples = converter.convert(&block);
-                if lost_transfers > 0 {
-                    book_lost_transfers(lost_transfers, samples.len() as u64, sink, config);
+                let loss = stream.loss(&block, converter.bytes_per_sample());
+                if loss.is_loss() {
+                    converter.reset();
                 }
+                let samples = converter.convert(&block);
+                book(loss, samples.len() as u64, sink, config);
                 for chunk in samples.chunks(chunk_size) {
                     sink.push(chunk);
                 }
@@ -322,55 +510,32 @@ fn drain<S: CaptureStream, C: SampleConverter>(
     None
 }
 
-fn book_gap<S: CaptureStream, C: SampleConverter>(
-    stream: &S,
-    block: &S::Block,
-    sink: &mut RxSink,
-    converter: &mut C,
-    dropped: &mut u64,
-) -> u64 {
-    if let Some(gap) = stream.block_gap(block, converter.bytes_per_sample()) {
-        book_block_gap(gap, sink, converter);
-        return 0;
+/// Books what the transport lost before a block of `delivered` samples, ahead of the block.
+fn book(loss: Loss, delivered: u64, sink: &mut RxSink, config: &CaptureConfig) {
+    match loss {
+        Loss::None => {}
+        Loss::Samples(gap) => {
+            if gap.exact > 0 {
+                sink.dropped(gap.exact);
+            }
+            if gap.estimated > 0 {
+                sink.dropped_estimate(gap.estimated, gap.estimated, GapScope::Lane);
+            }
+        }
+        Loss::Transfers(0) => {}
+        Loss::Transfers(transfers) => {
+            let lost = transfers.saturating_mul(delivered);
+            tracing::warn!(
+                radio = config.radio,
+                transfers,
+                lost,
+                "transport dropped transfers"
+            );
+            let error = if lost == 0 { UNKNOWN_ERROR } else { lost };
+            sink.dropped_estimate(lost, error, GapScope::Lane);
+        }
+        Loss::Unsized => sink.realigned(Uncertainty::Overflow, UNKNOWN_ERROR, GapScope::Lane),
     }
-    let total = stream.dropped();
-    if total <= *dropped {
-        return 0;
-    }
-    let lost = total - *dropped;
-    *dropped = total;
-    converter.reset();
-    lost
-}
-
-fn book_block_gap<C: SampleConverter>(gap: BlockGap, sink: &mut RxSink, converter: &mut C) {
-    if gap == BlockGap::default() {
-        return;
-    }
-    converter.reset();
-    if gap.exact > 0 {
-        sink.dropped(gap.exact);
-    }
-    if gap.estimated > 0 {
-        sink.dropped_estimate(gap.estimated, gap.estimated, GapScope::Lane);
-    }
-}
-
-fn book_lost_transfers(
-    transfers: u64,
-    per_transfer: u64,
-    sink: &mut RxSink,
-    config: &CaptureConfig,
-) {
-    let lost = transfers.saturating_mul(per_transfer);
-    tracing::warn!(
-        radio = config.radio,
-        transfers,
-        lost,
-        "transport dropped transfers"
-    );
-    let error = if lost == 0 { UNKNOWN_ERROR } else { lost };
-    sink.dropped_estimate(lost, error, GapScope::Lane);
 }
 
 #[cfg(test)]
@@ -378,7 +543,7 @@ mod tests {
     use std::{
         collections::VecDeque,
         sync::{
-            atomic::{AtomicU64, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
             mpsc,
         },
     };
@@ -389,8 +554,8 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Step {
         Block(Vec<u8>),
-        AfterGap(BlockGap, Vec<u8>),
-        AfterLostTransfers(u64, Vec<u8>),
+        After(Loss, Vec<u8>),
+        AfterBytes(BlockGap, Vec<u8>),
         Quiet,
         Fail { reason: &'static str, gone: bool },
     }
@@ -412,8 +577,8 @@ mod tests {
         failure: Mutex<Option<StreamFailure>>,
         stop: FakeStop,
         stop_on_failure: Option<Arc<AtomicBool>>,
-        gap: Mutex<Option<BlockGap>>,
-        lost_transfers: AtomicU64,
+        loss: Mutex<Loss>,
+        bytes: Mutex<Option<BlockGap>>,
     }
 
     impl CaptureStream for FakeStream {
@@ -425,14 +590,15 @@ mod tests {
         }
 
         fn next_block(&self, _timeout: Duration) -> Next<Vec<u8>> {
-            match lock(&self.steps).pop_front() {
+            let step = lock(&self.steps).pop_front();
+            match step {
                 Some(Step::Block(bytes)) => Next::Block(bytes),
-                Some(Step::AfterGap(gap, bytes)) => {
-                    *lock(&self.gap) = Some(gap);
+                Some(Step::After(loss, bytes)) => {
+                    *lock(&self.loss) = loss;
                     Next::Block(bytes)
                 }
-                Some(Step::AfterLostTransfers(transfers, bytes)) => {
-                    self.lost_transfers.fetch_add(transfers, Ordering::SeqCst);
+                Some(Step::AfterBytes(gap, bytes)) => {
+                    *lock(&self.bytes) = Some(gap);
                     Next::Block(bytes)
                 }
                 Some(Step::Quiet) | None => Next::Idle,
@@ -449,14 +615,18 @@ mod tests {
             }
         }
 
-        fn dropped(&self) -> u64 {
-            self.lost_transfers.load(Ordering::SeqCst)
-        }
-
-        fn block_gap(&self, _block: &Vec<u8>, bytes_per_sample: u64) -> Option<BlockGap> {
-            lock(&self.gap)
-                .take()
-                .map(|bytes| BlockGap::from_bytes(bytes.exact, bytes.estimated, bytes_per_sample))
+        fn loss(&self, _block: &Vec<u8>, bytes_per_sample: u64) -> Loss {
+            let bytes = lock(&self.bytes).take();
+            bytes.map_or_else(
+                || std::mem::take(&mut *lock(&self.loss)),
+                |bytes| {
+                    Loss::samples(BlockGap::from_bytes(
+                        bytes.exact,
+                        bytes.estimated,
+                        bytes_per_sample,
+                    ))
+                },
+            )
         }
 
         fn failure(&self) -> StreamFailure {
@@ -474,9 +644,11 @@ mod tests {
         disarms: AtomicUsize,
         armed: AtomicBool,
         refuse_arm_from: AtomicUsize,
+        refuse_arm_once: AtomicUsize,
         unplugged: AtomicBool,
         stop_on_failure: AtomicBool,
         running: Mutex<Option<Arc<AtomicBool>>>,
+        rate: Mutex<Option<f64>>,
     }
 
     impl FakeRadio {
@@ -487,9 +659,11 @@ mod tests {
                 disarms: AtomicUsize::new(0),
                 armed: AtomicBool::new(false),
                 refuse_arm_from: AtomicUsize::new(usize::MAX),
+                refuse_arm_once: AtomicUsize::new(usize::MAX),
                 unplugged: AtomicBool::new(false),
                 stop_on_failure: AtomicBool::new(false),
                 running: Mutex::new(None),
+                rate: Mutex::new(None),
             })
         }
 
@@ -513,6 +687,10 @@ mod tests {
             self.refuse_arm_from.store(n, Ordering::SeqCst);
         }
 
+        fn refuse_arm(&self, n: usize) {
+            self.refuse_arm_once.store(n, Ordering::SeqCst);
+        }
+
         fn unplugged_from(&self, n: usize) {
             self.unplugged.store(true, Ordering::SeqCst);
             self.refuse_arm_from(n);
@@ -524,6 +702,9 @@ mod tests {
 
         fn arm(&self) -> Result<FakeStream, DeviceError> {
             let nth = self.arms.fetch_add(1, Ordering::SeqCst);
+            if nth == self.refuse_arm_once.load(Ordering::SeqCst) {
+                return Err(DeviceError::Io("radio busy".to_string()));
+            }
             if nth >= self.refuse_arm_from.load(Ordering::SeqCst) {
                 return Err(if self.unplugged.load(Ordering::SeqCst) {
                     DeviceError::Disconnected("control transfer failed".to_string())
@@ -541,14 +722,18 @@ mod tests {
                     .load(Ordering::SeqCst)
                     .then(|| lock(&self.running).clone())
                     .flatten(),
-                gap: Mutex::new(None),
-                lost_transfers: AtomicU64::new(0),
+                loss: Mutex::new(Loss::None),
+                bytes: Mutex::new(None),
             })
         }
 
         fn disarm(&self) {
             self.disarms.fetch_add(1, Ordering::SeqCst);
             self.armed.store(false, Ordering::SeqCst);
+        }
+
+        fn streaming_rate(&self) -> Option<f64> {
+            *lock(&self.rate)
         }
     }
 
@@ -593,6 +778,17 @@ mod tests {
         fn bytes_per_sample(&self) -> u64 {
             self.width as u64
         }
+    }
+
+    #[derive(Debug)]
+    struct BrokenConverter;
+
+    impl SampleConverter for BrokenConverter {
+        fn convert(&mut self, _bytes: &[u8]) -> &[Sample] {
+            panic!("the converter broke");
+        }
+
+        fn reset(&mut self) {}
     }
 
     fn config() -> CaptureConfig {
@@ -646,9 +842,12 @@ mod tests {
         );
         let stream = radio.arm().expect("first arm");
         let published = Mutex::new(Some(stream.stop_handle()));
-        supervise(
-            stream, &**radio, &published, &running, sink, converter, &config,
-        );
+        let shared = Shared {
+            published: &published,
+            running: &running,
+            hold: &HoldState::default(),
+        };
+        supervise(stream, &**radio, &shared, sink, converter, &config);
         let (starts, blocks) = block_rx.try_iter().unzip();
         Run {
             blocks,
@@ -664,6 +863,71 @@ mod tests {
             reason: "stalled",
             gone: false,
         }]
+    }
+
+    #[test]
+    fn a_held_capture_leaves_the_front_end_and_resumes_into_the_same_sink() {
+        let radio = FakeRadio::with([vec![Step::Block(vec![1, 2])], vec![Step::Block(vec![3])]]);
+        let (block_tx, block_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let sink = RxSink::with_items(
+            move |item: SinkItem<'_>| match item {
+                SinkItem::Samples { samples, index } => {
+                    let _ = block_tx.send((index, samples.len()));
+                }
+                SinkItem::Event(event) => {
+                    let _ = event_tx.send(event);
+                }
+            },
+            |_| {},
+        );
+        let mut capture = Capture::<FakeRadio>::new();
+        let hold = capture.hold_handle();
+        hold.hold(Duration::from_millis(50))
+            .expect("nothing to hold before the capture starts");
+        hold.release();
+        let rate = Some(1_000_000.0);
+        capture
+            .start(
+                radio.clone(),
+                FakeConverter::default(),
+                sink,
+                config().with_sample_rate(rate),
+            )
+            .expect("started");
+        assert_eq!(
+            block_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first block"),
+            (0, 2)
+        );
+
+        hold.hold(Duration::from_secs(5))
+            .expect("the receiver yields");
+        assert!(!radio.is_armed(), "a held capture left the radio armed");
+        assert_eq!(radio.arms(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        hold.release();
+
+        let (index, len) = block_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a block after the hold");
+        assert_eq!(len, 1);
+        assert!(index >= 2 + 20_000, "the hold booked {index} samples");
+        assert_eq!(radio.arms(), 2);
+        let rearmed = event_rx.try_iter().any(|event| {
+            matches!(
+                event,
+                LaneEvent::Uncertain {
+                    cause: Uncertainty::Rearmed,
+                    ..
+                }
+            )
+        });
+        assert!(rearmed, "the lane was not told it re-armed");
+        capture.stop();
+        hold.hold(Duration::from_millis(50))
+            .expect("nothing to hold once the capture stopped");
     }
 
     #[test]
@@ -737,12 +1001,41 @@ mod tests {
     }
 
     #[test]
-    fn a_radio_that_cannot_re_arm_reports_instead_of_spinning() {
+    fn a_radio_that_cannot_re_arm_is_tried_again_until_the_budget_is_out() {
         let radio = FakeRadio::with([stalled()]);
         radio.refuse_arm_from(1);
         let run = supervised(&radio, config());
         let fault = run.fault.expect("a fault");
         assert!(fault.contains("stream restart failed"), "{fault}");
+        assert_eq!(
+            radio.arms(),
+            4,
+            "a radio that refuses once is dialled again, within the restart budget"
+        );
+    }
+
+    #[test]
+    fn a_radio_that_refuses_once_streams_again_on_the_next_attempt() {
+        let radio = FakeRadio::with([
+            stalled(),
+            vec![
+                Step::Block(vec![9]),
+                Step::Fail {
+                    reason: "unplugged",
+                    gone: true,
+                },
+            ],
+        ]);
+        radio.refuse_arm(1);
+        let run = supervised(&radio, config());
+        assert_eq!(run.blocks, vec![vec![9.0]]);
+        assert_eq!(
+            radio.arms(),
+            3,
+            "the refused attempt did not end the stream"
+        );
+        let fault = run.fault.expect("the unplug ends it");
+        assert!(!fault.contains("restart failed"), "{fault}");
     }
 
     #[test]
@@ -812,102 +1105,122 @@ mod tests {
         BlockGap { exact, estimated }
     }
 
+    type LossCase = (&'static str, Loss, [u64; 3], Vec<LaneEvent>, usize);
+
+    fn estimated_gap(at: u64, error: u64) -> LaneEvent {
+        LaneEvent::Uncertain {
+            at,
+            error,
+            scope: GapScope::Lane,
+            cause: Uncertainty::EstimatedGap,
+        }
+    }
+
     #[test]
-    fn drain_books_a_failed_transfer_as_an_estimated_gap() {
-        let radio = FakeRadio::with([vec![
-            Step::Block(vec![1, 2]),
-            Step::AfterGap(gap(3, 5), vec![3]),
-            Step::AfterGap(gap(0, 0), vec![4]),
-            Step::AfterGap(gap(4, 0), vec![5]),
-            gone(),
-        ]]);
-        let run = supervised(&radio, config());
-        assert_eq!(
-            run.blocks,
-            vec![vec![1.0, 2.0], vec![3.0], vec![4.0], vec![5.0]]
-        );
-        assert_eq!(run.starts, vec![0, 10, 11, 16]);
-        assert_eq!(
-            run.events,
-            vec![LaneEvent::Uncertain {
-                at: 10,
-                error: 5,
-                scope: GapScope::Lane,
-                cause: Uncertainty::EstimatedGap,
-            }],
-            "only the estimated part is uncertain"
-        );
-        assert_eq!(
-            run.resets, 2,
-            "only a real gap breaks the converter's carry"
-        );
+    fn every_loss_a_stream_reports_is_booked_before_its_block() {
+        let overflow = LaneEvent::Uncertain {
+            at: 2,
+            error: UNKNOWN_ERROR,
+            scope: GapScope::Lane,
+            cause: Uncertainty::Overflow,
+        };
+        let cases: [LossCase; 8] = [
+            ("none", Loss::None, [0, 2, 4], vec![], 0),
+            (
+                "empty samples",
+                Loss::Samples(gap(0, 0)),
+                [0, 2, 4],
+                vec![],
+                0,
+            ),
+            ("no transfers", Loss::Transfers(0), [0, 2, 4], vec![], 0),
+            ("exact", Loss::exact(3), [0, 5, 7], vec![], 1),
+            (
+                "estimated",
+                Loss::estimated(5),
+                [0, 7, 9],
+                vec![estimated_gap(7, 5)],
+                1,
+            ),
+            (
+                "exact and estimated",
+                Loss::samples(gap(3, 5)),
+                [0, 10, 12],
+                vec![estimated_gap(10, 5)],
+                1,
+            ),
+            (
+                "transfers",
+                Loss::transfers(2),
+                [0, 6, 8],
+                vec![estimated_gap(6, 4)],
+                1,
+            ),
+            ("unsized", Loss::Unsized, [0, 2, 4], vec![overflow], 1),
+        ];
+        for (name, loss, starts, events, resets) in cases {
+            let radio = FakeRadio::with([vec![
+                Step::Block(vec![1, 2]),
+                Step::After(loss, vec![3, 4]),
+                Step::Block(vec![5, 6]),
+                gone(),
+            ]]);
+            let run = supervised(&radio, config());
+            assert_eq!(
+                run.blocks,
+                vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]],
+                "{name}"
+            );
+            assert_eq!(run.starts, starts, "{name}");
+            assert_eq!(run.events, events, "{name}");
+            assert_eq!(
+                run.resets, resets,
+                "{name}: only a loss breaks the converter's carry"
+            );
+        }
     }
 
     #[test]
     fn a_byte_gap_is_counted_in_samples_of_the_converter_width() {
         let radio = FakeRadio::with([vec![
             Step::Block(vec![1, 0, 0, 0]),
-            Step::AfterGap(gap(16, 8), vec![2, 0, 0, 0]),
+            Step::AfterBytes(gap(16, 8), vec![2, 0, 0, 0]),
             gone(),
         ]]);
         let run = supervised_with(&radio, config(), FakeConverter::bytes(4));
         assert_eq!(run.blocks, vec![vec![1.0], vec![2.0]]);
         assert_eq!(run.starts, vec![0, 7]);
-        assert_eq!(
-            run.events,
-            vec![LaneEvent::Uncertain {
-                at: 7,
-                error: 2,
-                scope: GapScope::Lane,
-                cause: Uncertainty::EstimatedGap,
-            }]
-        );
-    }
-
-    #[test]
-    fn a_part_sample_of_missing_bytes_rounds_up() {
-        assert_eq!(BlockGap::from_bytes(5, 8, 4), gap(2, 2));
-        assert_eq!(BlockGap::from_bytes(3, 0, 0), gap(3, 0));
-    }
-
-    #[test]
-    fn transfers_lost_without_a_block_gap_are_booked_as_estimated() {
-        let radio = FakeRadio::with([vec![
-            Step::Block(vec![1, 2]),
-            Step::AfterLostTransfers(2, vec![3, 4]),
-            Step::Block(vec![5]),
-            gone(),
-        ]]);
-        let run = supervised(&radio, config());
-        assert_eq!(run.starts, vec![0, 6, 8]);
-        assert_eq!(
-            run.events,
-            vec![LaneEvent::Uncertain {
-                at: 6,
-                error: 4,
-                scope: GapScope::Lane,
-                cause: Uncertainty::EstimatedGap,
-            }]
-        );
-        assert_eq!(run.resets, 1);
+        assert_eq!(run.events, vec![estimated_gap(7, 2)]);
     }
 
     #[test]
     fn transfers_lost_before_an_empty_block_have_an_unknown_error() {
         let radio = FakeRadio::with([vec![
             Step::Block(vec![1]),
-            Step::AfterLostTransfers(1, Vec::new()),
+            Step::After(Loss::transfers(1), Vec::new()),
             gone(),
         ]]);
         let run = supervised(&radio, config());
-        assert_eq!(
-            run.events,
-            vec![LaneEvent::Uncertain {
-                at: 1,
-                error: UNKNOWN_ERROR,
-                scope: GapScope::Lane,
+        assert_eq!(run.events, vec![estimated_gap(1, UNKNOWN_ERROR)]);
+    }
+
+    #[test]
+    fn a_restart_books_its_gap_at_the_rate_the_radio_streams_now() {
+        let radio = FakeRadio::with([stalled(), vec![Step::Block(vec![2]), gone()]]);
+        *lock(&radio.rate) = Some(1_000_000.0);
+        let run = supervised(&radio, config());
+        let lost = run.events.iter().find_map(|event| match event {
+            LaneEvent::Uncertain {
+                error,
                 cause: Uncertainty::EstimatedGap,
-            }]
+                ..
+            } => Some(*error),
+            _ => None,
+        });
+        assert!(
+            lost.is_some_and(|lost| lost > 0),
+            "the restart took time at the radio's rate: {:?}",
+            run.events
         );
     }
 
@@ -984,6 +1297,55 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_right_after_start_waits_for_the_receiver_to_let_go() {
+        for _ in 0..32 {
+            let quiet = || vec![Step::Quiet];
+            let radio = FakeRadio::with([quiet(), quiet()]);
+            let mut capture = Capture::new();
+            let hold = capture.hold_handle();
+            capture
+                .start(
+                    radio.clone(),
+                    FakeConverter::default(),
+                    RxSink::new(|_, _| {}),
+                    config(),
+                )
+                .expect("start");
+            hold.hold(Duration::from_secs(5))
+                .expect("the receiver yields");
+            assert!(
+                !radio.is_armed(),
+                "the hold returned with the receiver still on the front end"
+            );
+            hold.release();
+            capture.stop();
+        }
+    }
+
+    #[test]
+    fn a_panicking_capture_faults_the_sink_and_lets_go_of_the_radio() {
+        let radio = FakeRadio::with([vec![Step::Block(vec![1])]]);
+        let (fault_tx, fault_rx) = mpsc::channel();
+        let sink = RxSink::with_fatal_handler(
+            |_, _| {},
+            move |err| {
+                let _ = fault_tx.send(err.to_string());
+            },
+        );
+        let mut capture = Capture::new();
+        capture
+            .start(radio.clone(), BrokenConverter, sink, config())
+            .expect("start");
+        let fault = fault_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the panic reaches the engine");
+        assert!(fault.contains("panicked"), "{fault}");
+        assert!(fault.contains("the converter broke"), "{fault}");
+        assert!(!radio.is_armed(), "a panicked capture left the radio armed");
+        capture.stop();
+    }
+
+    #[test]
     fn a_second_start_is_refused_and_a_second_stop_is_a_no_op() {
         let quiet = || vec![Step::Quiet];
         let radio = FakeRadio::with([quiet(), quiet()]);
@@ -1011,7 +1373,7 @@ mod tests {
         assert_eq!(radio.disarms(), after, "a stopped capture holds no radio");
         capture
             .start(
-                radio.clone(),
+                radio,
                 FakeConverter::default(),
                 RxSink::new(|_, _| {}),
                 config(),
@@ -1035,5 +1397,10 @@ mod tests {
         assert!(matches!(error, DeviceError::Io(_)));
         assert!(!capture.is_running());
         assert!(!radio.is_armed());
+        assert_eq!(
+            radio.disarms(),
+            1,
+            "an arm that failed half way is still taken back"
+        );
     }
 }

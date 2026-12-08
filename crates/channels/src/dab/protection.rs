@@ -3,6 +3,10 @@ use sdrmm_dsp::{ERASURE, Soft};
 const BLOCK: usize = 128;
 const CYCLE: usize = 32;
 const TAIL: usize = 24;
+/// Mother-code bits for each bit of a frame.
+pub const MOTHER_RATE: usize = 4;
+/// Mother-code bits the tail of a frame adds.
+pub const MOTHER_TAIL: usize = TAIL;
 
 const PI: [[u8; CYCLE]; 24] = [
     [
@@ -131,7 +135,7 @@ const UEP_PROFILES: [(u16, u8, [u16; 4], [u8; 4]); 64] = [
     (80, 4, [6, 10, 41, 3], [11, 6, 5, 6]),
     (80, 3, [6, 11, 40, 3], [16, 8, 6, 7]),
     (80, 2, [6, 10, 41, 3], [23, 13, 8, 13]),
-    (80, 1, [6, 10, 41, 3], [24, 7, 12, 18]),
+    (80, 1, [6, 10, 41, 3], [24, 17, 12, 18]),
     (96, 5, [7, 9, 53, 3], [5, 4, 2, 4]),
     (96, 4, [7, 10, 52, 3], [9, 6, 4, 6]),
     (96, 3, [6, 12, 51, 3], [16, 9, 6, 10]),
@@ -174,8 +178,8 @@ const UEP_PROFILES: [(u16, u8, [u16; 4], [u8; 4]); 64] = [
     (384, 1, [12, 28, 245, 3], [24, 20, 14, 23]),
 ];
 
+/// Rows of (subchannel size in capacity units, protection level, bit rate in kbit/s).
 const UEP_TABLE: [(u16, u8, u16); 64] = [
-    // (subchannel size in capacity units, protection level, bit rate in kbit/s)
     (16, 5, 32),
     (21, 4, 32),
     (24, 3, 32),
@@ -248,9 +252,13 @@ pub enum Eep {
     B,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Segments a profile strings together at most: the four of an unequal-error profile.
+const SEGMENTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protection {
-    segments: Vec<(usize, usize)>,
+    segments: [(usize, usize); SEGMENTS],
+    used: usize,
     frame_bits: usize,
     coded_bits: usize,
 }
@@ -280,17 +288,25 @@ fn eep_b(bitrate: u16, level: u8) -> Option<(usize, usize, usize, usize)> {
 }
 
 impl Protection {
-    fn build(frame_bits: usize, segments: Vec<(usize, usize)>) -> Option<Self> {
-        if segments.iter().map(|&(count, _)| count).sum::<usize>() * CYCLE != frame_bits {
+    fn build(frame_bits: usize, listed: impl IntoIterator<Item = (usize, usize)>) -> Option<Self> {
+        let mut segments = [(0, 0); SEGMENTS];
+        let mut used = 0;
+        for segment in listed {
+            *segments.get_mut(used)? = segment;
+            used += 1;
+        }
+        let listed = &segments[..used];
+        if listed.iter().map(|&(count, _)| count).sum::<usize>() * CYCLE != frame_bits {
             return None;
         }
-        let coded_bits = segments
+        let coded_bits = listed
             .iter()
             .map(|&(count, index)| count * BLOCK / CYCLE * kept(index))
             .sum::<usize>()
-            + PI_TAIL.iter().filter(|&&keep| keep == 1).count();
+            + ones(&PI_TAIL);
         Some(Self {
             segments,
+            used,
             frame_bits,
             coded_bits,
         })
@@ -302,7 +318,7 @@ impl Protection {
             Eep::A => eep_a(bitrate_kbps, level)?,
             Eep::B => eep_b(bitrate_kbps, level)?,
         };
-        Self::build(24 * usize::from(bitrate_kbps), vec![(l1, pi1), (l2, pi2)])
+        Self::build(24 * usize::from(bitrate_kbps), [(l1, pi1), (l2, pi2)])
     }
 
     #[must_use]
@@ -315,22 +331,22 @@ impl Protection {
             .iter()
             .zip(indices)
             .filter(|&(&count, index)| count > 0 && index > 0)
-            .map(|(&count, index)| (usize::from(count), usize::from(index)))
-            .collect();
+            .map(|(&count, index)| (usize::from(count), usize::from(index)));
         Self::build(24 * usize::from(bitrate), segments)
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn fic() -> Self {
-        Self::fic_for_mode(sdrmm_wire::DabTransmissionMode::I)
+        Self::fic_for_mode(crate::dab::DabTransmissionMode::I)
     }
 
     #[must_use]
-    pub fn fic_for_mode(mode: sdrmm_wire::DabTransmissionMode) -> Self {
-        let third = mode == sdrmm_wire::DabTransmissionMode::Iii;
+    pub fn fic_for_mode(mode: crate::dab::DabTransmissionMode) -> Self {
+        let third = mode == crate::dab::DabTransmissionMode::Iii;
         Self {
-            segments: vec![(if third { 29 } else { 21 }, 16), (3, 15)],
+            segments: [(if third { 29 } else { 21 }, 16), (3, 15), (0, 0), (0, 0)],
+            used: 2,
             frame_bits: if third { 1024 } else { 768 },
             coded_bits: if third { 3072 } else { 2304 },
         }
@@ -346,8 +362,14 @@ impl Protection {
         self.coded_bits
     }
 
+    /// Mother-code bits of one frame, tail included.
+    #[must_use]
+    pub const fn mother_bits(&self) -> usize {
+        MOTHER_RATE * self.frame_bits + TAIL
+    }
+
     fn mask(&self) -> impl Iterator<Item = bool> + '_ {
-        self.segments
+        self.segments[..self.used]
             .iter()
             .flat_map(|&(count, index)| {
                 (0..count * BLOCK).map(move |position| PI[index - 1][position % CYCLE] == 1)
@@ -376,7 +398,15 @@ impl Protection {
 }
 
 fn kept(index: usize) -> usize {
-    PI[index - 1].iter().filter(|&&keep| keep == 1).count()
+    ones(&PI[index - 1])
+}
+
+#[expect(
+    clippy::naive_bytecount,
+    reason = "short const table, no bytecount crate"
+)]
+fn ones(pattern: &[u8]) -> usize {
+    pattern.iter().filter(|&&keep| keep == 1).count()
 }
 
 #[must_use]
@@ -413,6 +443,7 @@ pub fn eep_bitrate_kbps(size_cu: u16, profile: Eep, level: u8) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dab::msc::{CU_BITS, PADDING_BITS};
 
     #[test]
     fn the_puncturing_vectors_grow_monotonically() {
@@ -500,6 +531,36 @@ mod tests {
                 protection.mask().filter(|&keep| keep).count(),
                 protection.coded_bits()
             );
+            let capacity = CU_BITS * usize::from(uep_size_cu(index).unwrap_or(0));
+            let padding = capacity.checked_sub(protection.coded_bits());
+            assert!(
+                padding.is_some_and(|padding| padding <= PADDING_BITS),
+                "UEP index {index} codes {} bits into {capacity}",
+                protection.coded_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn every_equal_error_profile_fills_the_capacity_units_of_its_size() {
+        for profile in [Eep::A, Eep::B] {
+            for level in 1..=4u8 {
+                for size_cu in 1..=864u16 {
+                    let Some(bitrate) = eep_bitrate_kbps(size_cu, profile, level) else {
+                        continue;
+                    };
+                    if eep_bitrate_kbps(size_cu - 1, profile, level) == Some(bitrate) {
+                        continue;
+                    }
+                    let protection = Protection::eep(bitrate, profile, level)
+                        .unwrap_or_else(|| panic!("{profile:?} {level} at {bitrate} kbit/s"));
+                    assert_eq!(
+                        protection.coded_bits(),
+                        CU_BITS * usize::from(size_cu),
+                        "{profile:?} {level}: {bitrate} kbit/s in {size_cu} CU"
+                    );
+                }
+            }
         }
     }
 

@@ -1,0 +1,154 @@
+import { useCallback, useEffect, useReducer, useState } from "react";
+import { encodeMicrophonePcm } from "../../lib/microphone";
+import { type Capture, startCapture } from "../../lib/microphoneCapture";
+import { messageOf } from "../../lib/refusals";
+import type { SendMode } from "../../lib/types";
+import type { SdrSocket } from "../../lib/ws";
+
+export interface MicrophoneOptions {
+  send: SendMode;
+  /** The microphone's audio reaches a listener: an armed transmitter, a speaker, a chat. */
+  heard: boolean;
+  /** The talk key is held for this microphone. */
+  held: boolean;
+}
+
+export interface Microphone {
+  /** Keyed by hand: the button or the talk key. */
+  keyed: boolean;
+  /** The browser microphone is open and every frame goes up the socket. */
+  live: boolean;
+  level: number;
+  error: string | null;
+  key: () => void;
+  unkey: () => void;
+}
+
+/** Push to talk opens on the key; the other modes stay open and leave the gate to the server. */
+export function captures(options: MicrophoneOptions, keyed: boolean): boolean {
+  return options.heard && (keyed || options.send !== "push_to_talk");
+}
+
+export interface MicrophoneState {
+  pressed: boolean;
+  error: string | null;
+  send: SendMode;
+  /** Bumped to open the microphone again after it failed to open. */
+  attempt: number;
+}
+
+export type MicrophoneEvent =
+  | { type: "key" }
+  | { type: "unkey" }
+  | { type: "send"; send: SendMode }
+  | { type: "opened" }
+  | { type: "failed"; error: string };
+
+export function microphoneIdle(send: SendMode): MicrophoneState {
+  return { pressed: false, error: null, send, attempt: 0 };
+}
+
+/** A failed open waits for the next key press or send mode, which tries it again. */
+export function microphoneState(state: MicrophoneState, event: MicrophoneEvent): MicrophoneState {
+  switch (event.type) {
+    case "key":
+      return { ...state, pressed: true, error: null, attempt: retried(state) };
+    case "unkey":
+      return { ...state, pressed: false };
+    case "send":
+      return { ...state, send: event.send, error: null, attempt: retried(state) };
+    case "opened":
+      return state.error === null ? state : { ...state, error: null };
+    case "failed":
+      return { ...state, pressed: false, error: event.error };
+  }
+}
+
+function retried(state: MicrophoneState): number {
+  return state.error === null ? state.attempt : state.attempt + 1;
+}
+
+const LEVEL_TICK_MS = 100;
+
+export interface PeakTicker {
+  hold: (peak: number) => void;
+  stop: () => void;
+}
+
+/** Holds the loudest frame peak and publishes it once a tick, so the face redraws per tick. */
+export function peakTicker(publish: (peak: number) => void): PeakTicker {
+  let held = 0;
+  const timer = setInterval(() => {
+    publish(held);
+    held = 0;
+  }, LEVEL_TICK_MS);
+  return {
+    hold: (peak) => {
+      held = Math.max(held, peak);
+    },
+    stop: () => clearInterval(timer),
+  };
+}
+
+/** Opens the microphone only while something hears it, and sends each frame up the socket. */
+export function useMicrophone(
+  node: string,
+  socket: SdrSocket,
+  options: MicrophoneOptions,
+): Microphone {
+  const [state, dispatch] = useReducer(microphoneState, options.send, microphoneIdle);
+  const [level, setLevel] = useState(0);
+  if (state.send !== options.send) {
+    dispatch({ type: "send", send: options.send });
+  }
+  const keyed = state.pressed || options.held;
+  const capturing = captures(options, keyed);
+  const { attempt } = state;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new attempt is what opens it again
+  useEffect(() => {
+    if (!capturing) {
+      return;
+    }
+    let stopped = false;
+    let capture: Capture | null = null;
+    const meter = peakTicker(setLevel);
+    startCapture((frame, peak) => {
+      socket.send({ type: "Speak", data: { node, pcm: encodeMicrophonePcm(frame) } });
+      meter.hold(peak);
+    }).then(
+      (started) => {
+        if (stopped) {
+          started.stop();
+        } else {
+          capture = started;
+          dispatch({ type: "opened" });
+        }
+      },
+      (failure: unknown) => {
+        if (!stopped) {
+          dispatch({ type: "failed", error: messageOf(failure) });
+        }
+      },
+    );
+    return () => {
+      stopped = true;
+      capture?.stop();
+      meter.stop();
+      setLevel(0);
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- a new attempt is what opens it again
+  }, [capturing, node, socket, attempt]);
+
+  const key = useCallback(() => dispatch({ type: "key" }), []);
+  const unkey = useCallback(() => dispatch({ type: "unkey" }), []);
+
+  return {
+    keyed,
+    live: capturing && state.error === null,
+    level,
+    error: state.error,
+    key,
+    unkey,
+  };
+}

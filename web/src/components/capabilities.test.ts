@@ -19,6 +19,7 @@ import {
   snapToStage,
   spanOf,
   stageSettings,
+  switchReadout,
 } from "./capabilities";
 
 const stage = (
@@ -85,6 +86,8 @@ describe("gain labels", () => {
     expect(gainLabel({ kind: "lna", name: "LNA" })).toBe("LNA");
     expect(gainLabel({ kind: "mixer", name: "MIX" })).toBe("Mixer");
     expect(gainLabel({ kind: "other", name: "rxvga1" })).toBe("rxvga1");
+    expect(gainLabel({ kind: "amp", name: "AMP1" })).toBe("Amp 1");
+    expect(gainLabel({ kind: "if", name: "IF2" })).toBe("IF 2");
   });
 
   it("reads a firmware step without a unit", () => {
@@ -283,5 +286,19 @@ describe("fitsSlider", () => {
     expect(fitsSlider({ min: 0, max: 10 })).toBe(false);
     expect(fitsSlider({ min: 0, max: 10, step: 0 })).toBe(false);
     expect(fitsSlider({ min: 5, max: 5, step: 1 })).toBe(false);
+  });
+});
+
+describe("switchReadout", () => {
+  it("reads an amp switch out in dB when the radio reports dB", () => {
+    const amp = { unit: "db", range: { min: 0, max: 14 } } as const;
+    expect(switchReadout(amp, true)).toBe("+14");
+    expect(switchReadout(amp, false)).toBe("0");
+  });
+
+  it("drops the dB sign for a stage the radio counts in steps", () => {
+    const stepped = { unit: "index", range: { min: 0, max: 3 } } as const;
+    expect(switchReadout(stepped, true)).toBe("3");
+    expect(gainUnit(stepped)).toBe("");
   });
 });

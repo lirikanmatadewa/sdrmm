@@ -1,22 +1,73 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Capability, Hue, KindSpec, SettingField, Symbol};
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+mod model;
+pub use model::*;
 use std::{ops::RangeInclusive, sync::LazyLock};
 
 use num_complex::Complex;
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DataLinkMessage, DecoderEvent,
-    DecoderFamily, EventKind, InmarsatStdcParams,
-};
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{
-    ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate,
-    datalink::{self, Quality},
+use sdrmm_decoder::link::{self, DataLinkMessage, Fields, Quality};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
 };
 
 mod demod;
 mod fields;
 mod frame;
 mod packet;
+
+const INMARSAT_BAND: &[HzRange] = &[HzRange::mhz(1_525.0, 1_559.0)];
+
+fn inmarsat_stdc_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "Inmarsat STD-C",
+            &[Modulation::Psk2, Modulation::Unknown],
+            HzRange::new(2_000.0, 6_000.0),
+            "1200 baud BPSK from a geostationary satellite",
+        )
+        .symbol_rate(HzRange::about(1_200.0, 0.06))
+        .on(INMARSAT_BAND),
+    ]
+}
+
+fn inmarsat_stdc_trial() -> sdrmm_wire::SignalTrial {
+    sdrmm_wire::SignalTrial::proven_by(EventKind::named("inmarsat_stdc"))
+}
+
+pub(crate) fn inmarsat_stdc_decoder() -> Native<InmarsatStdcParams> {
+    Native::new::<InmarsatStdcChannel>(|_| occupied_band())
+        .filter(|_| Ok(channel_filter()))
+        .home(1_541_450_000.0)
+        .signatures(inmarsat_stdc_signatures)
+        .trial(inmarsat_stdc_trial)
+        .form(inmarsat_stdc_form)
+        .kinds(inmarsat_stdc_kinds)
+}
+
+pub(crate) fn inmarsat_stdc_form() -> Vec<SettingField> {
+    Vec::new()
+}
+
+fn inmarsat_stdc_kinds() -> Vec<KindSpec> {
+    vec![
+        KindSpec::tagged::<StdcMessage>(
+            EventKind::named("inmarsat_stdc"),
+            "Inmarsat STD-C",
+            "Vessels",
+            Hue::Amber,
+        )
+        .caps(&[Capability::Log, Capability::Station, Capability::Geo])
+        .symbol(Symbol::SHIP)
+        .sighting()
+        .build(),
+    ]
+}
 
 #[cfg(test)]
 mod equivalence;
@@ -25,12 +76,13 @@ mod modulate;
 #[cfg(test)]
 mod sensitivity;
 
-use demod::{BpskDemod, RATE};
+use demod::{BpskDemod, RATE, SYMBOL_RATE};
 use frame::{
     CODED_SYMBOLS, FRAME_SYMBOLS, FrameDecoder, UW_ACQUIRE_MATCH, UW_TRACK_MATCH, uw_ber_ppt,
     uw_score,
 };
 use packet::{PacketParser, StdcPacket, details_with_uw_ber};
+use sdrmm_modem::constellation::{Constellation, tables};
 
 const HALF_BANDWIDTH: f64 = 2_000.0;
 const MID_FRAME_FLIP_MIN_GAIN: u32 = 24;
@@ -42,13 +94,20 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "inmarsat_stdc".to_owned(),
     name: "Inmarsat STD-C / EGC".to_owned(),
     summary: "Maritime text and safety messages over Inmarsat".to_owned(),
-    family: DecoderFamily::Marine,
+    family: DecoderFamily::MARINE,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: HALF_BANDWIDTH * 2.0,
     input_rate_hz: RATE,
     has_audio: false,
-    emits: vec![EventKind::InmarsatStdc],
+    emits: vec![EventKind::named("inmarsat_stdc")],
     ..ChannelDescriptor::default()
 });
+
+/// Where an STD-C packet keeps its envelope: the mobile earth station that sent it.
+const LINK: Fields = Fields::station(&["mes_id"]);
+
+/// An STD-C message, addressed to the sea area an EGC call names.
+pub type StdcMessage = DataLinkMessage<SeaArea>;
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -102,6 +161,13 @@ pub struct StdcDecoder {
 }
 
 impl StdcDecoder {
+    /// Holds room for blocks of up to `block` samples, so the first one grows nothing.
+    #[must_use]
+    pub fn holding(mut self, block: usize) -> Self {
+        self.demod = self.demod.holding(block);
+        self
+    }
+
     pub fn new() -> Self {
         Self {
             demod: BpskDemod::new(RATE),
@@ -146,6 +212,7 @@ impl StdcDecoder {
             if tracked.matches >= UW_TRACK_MATCH {
                 return Some(tracked);
             }
+            self.parser.lost.reject(1);
             self.expected = None;
         }
         if alignment_at(&self.symbols, start).matches < UW_ACQUIRE_MATCH {
@@ -190,6 +257,7 @@ impl StdcDecoder {
     ) {
         let first = out.len();
         let rejected = if fec_corrected > MAX_FEC_CORRECTED {
+            self.parser.skip_frame(out);
             None
         } else {
             Some(self.parser.parse_frame(bytes, out))
@@ -205,13 +273,14 @@ impl StdcDecoder {
     }
 }
 
-pub fn to_datalink(packet: &StdcPacket) -> DataLinkMessage {
-    datalink::message(
+pub fn to_datalink(packet: &StdcPacket) -> StdcMessage {
+    link::message(
         &Body::StdC {
             name: packet.name,
             text: packet.text.as_deref(),
             details: &packet.details,
         },
+        &LINK,
         Quality {
             crc_ok: packet.checksum_ok,
             fec_corrected: packet.fec_corrected,
@@ -219,68 +288,83 @@ pub fn to_datalink(packet: &StdcPacket) -> DataLinkMessage {
         },
         Some(&packet.raw),
     )
+    .in_area(packet.area.clone())
 }
 
 pub struct InmarsatStdcChannel {
     decoder: StdcDecoder,
     packets: Vec<StdcPacket>,
+    bpsk: Constellation,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&InmarsatStdcParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::InmarsatStdc(params) => Ok(params),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "inmarsat STD-C channel got {} params",
-            other.type_id()
-        ))),
-    }
+/// The most packets a block of up to `block` samples hands out.
+fn most_packets(block: usize) -> usize {
+    let frame = (FRAME_SYMBOLS as f64 * RATE / SYMBOL_RATE) as usize;
+    (1 + block / frame) * packet::MOST_PACKETS
+}
+
+fn params(settings: &ChannelSettings) -> Result<InmarsatStdcParams, ChannelError> {
+    sdrmm_decoder::settings_of::<InmarsatStdcParams>(settings)
 }
 
 pub(crate) fn occupied_band() -> (f64, f64) {
     (-HALF_BANDWIDTH, HALF_BANDWIDTH)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    datalink::channel_filter(RATE, HALF_BANDWIDTH)
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::channel(HALF_BANDWIDTH)
 }
 
-impl ChannelRx for InmarsatStdcChannel {
+impl NativeChannel for InmarsatStdcChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         params(&settings)?;
         Ok(Self {
-            decoder: StdcDecoder::new(),
-            packets: Vec::new(),
+            decoder: StdcDecoder::new().holding(ctx.largest_block),
+            packets: Vec::with_capacity(most_packets(ctx.largest_block)),
+            bpsk: tables::bpsk(),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for InmarsatStdcChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         params(&settings).map(|_| ())
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
         self.decoder.process(iq, &mut self.packets);
-        out.events.extend(
-            self.packets
-                .drain(..)
-                .map(|packet| DecoderEvent::InmarsatStdc(to_datalink(&packet))),
-        );
+        out.book(&mut self.decoder.parser.lost);
+        if out.symbols.wanted() {
+            out.symbols.linear(
+                self.decoder.demod.points(),
+                &self.bpsk,
+                SYMBOL_RATE,
+                self.decoder.demod.frequency_error_hz(),
+            );
+        }
+        out.events.extend(self.packets.drain(..).map(|packet| {
+            DecoderEvent::tagged(EventKind::named("inmarsat_stdc"), &to_datalink(&packet))
+        }));
     }
 }
 
 #[cfg(test)]
-pub(crate) use tests::fixture;
-
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
     use sdrmm_dsp::Ddc;
+    use sdrmm_wire::ChannelParams;
 
     use super::*;
-    use crate::testutil::{run_events, settings};
+    use sdrmm_decoder_test_support::{run_events, settings};
 
     pub(super) fn bulletin_board_frame() -> Vec<u8> {
         let mut payload = packet::build_packet(&[0x7D, 1, 0x03, 0xE8, 0, 0, 1, 0x10, 0, 0, 0, 0]);
@@ -307,13 +391,14 @@ mod tests {
         iq
     }
 
-    pub(crate) fn fixture() -> crate::fixtures::Fixture {
+    pub(crate) fn fixture() -> crate::builtin::fixtures::Fixture {
         let symbols = bulletin_board_frame();
         let mut bits: Vec<u8> = (0..4_000).map(|index| (index % 2) as u8).collect();
         bits.extend(&symbols);
         bits.extend(&symbols);
-        crate::fixtures::Fixture::new(
-            ChannelParams::InmarsatStdc(InmarsatStdcParams::default()),
+        crate::builtin::fixtures::Fixture::new(
+            ChannelParams::new("inmarsat_stdc", &InmarsatStdcParams::default())
+                .expect("inmarsat_stdc settings"),
             modulate::modulate(&bits, 1_200.0, RATE, 0.0, 0.5),
         )
     }
@@ -326,23 +411,59 @@ mod tests {
         bits.extend(&symbols);
         let iq = modulate::modulate(&bits, 1_200.0, RATE, 0.0, 0.5);
         let mut channel = InmarsatStdcChannel::new(
-            ChannelCtx { input_rate: RATE },
-            settings(ChannelParams::InmarsatStdc(InmarsatStdcParams::default())),
+            ChannelCtx::at(RATE),
+            settings(
+                ChannelParams::new("inmarsat_stdc", &InmarsatStdcParams::default())
+                    .expect("inmarsat_stdc settings"),
+            ),
         )
         .expect("channel");
         let events = run_events(&mut channel, &iq);
         let message = events
             .iter()
-            .find_map(|event| match event {
-                DecoderEvent::InmarsatStdc(message) if message.crc_ok => Some(message),
-                _ => None,
+            .filter_map(|event| {
+                (event.kind == EventKind::named("inmarsat_stdc"))
+                    .then(|| event.payload::<StdcMessage>())
+                    .flatten()
             })
+            .find(|message| message.crc_ok)
             .expect("bulletin board");
         assert_eq!(message.message_type, "bulletin-board");
         assert_eq!(message.details["type"], "std_c");
         assert_eq!(message.details["details"]["frame_number"], 1000);
         assert!(message.details["details"]["uw_ber_ppt"].is_number());
         assert_eq!(message.fec_corrected, Some(0));
+    }
+
+    #[test]
+    fn the_scope_sees_two_tight_bpsk_clusters() {
+        let symbols = bulletin_board_frame();
+        let mut bits: Vec<u8> = (0..4_000).map(|index| (index % 2) as u8).collect();
+        bits.extend(&symbols);
+        let iq = modulate::modulate(&bits, 1_200.0, RATE, 0.0, 0.5);
+        let mut channel = InmarsatStdcChannel::new(
+            ChannelCtx::at(RATE),
+            settings(
+                ChannelParams::new("inmarsat_stdc", &InmarsatStdcParams::default())
+                    .expect("inmarsat_stdc settings"),
+            ),
+        )
+        .expect("channel");
+        let mut out = ChannelOutputs::default();
+        out.symbols.set_wanted(true);
+        for block in iq.chunks(4_096) {
+            channel.process(block, &mut out);
+        }
+        let tap = &out.symbols;
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+        assert_eq!(tap.reference.len(), 4);
+        assert!(
+            tap.symbols.len() >= 2 * 4_000,
+            "{} values",
+            tap.symbols.len()
+        );
+        assert_eq!(tap.symbol_rate, SYMBOL_RATE);
+        assert!(tap.evm < 0.05, "EVM {}", tap.evm);
     }
 
     #[test]
@@ -364,6 +485,35 @@ mod tests {
         assert!(!damaged.checksum_ok);
         assert_eq!(damaged.details["rejected_packets"], 1);
         assert!(packets.iter().all(|packet| !packet.checksum_ok));
+        assert!(
+            decoder.parser.lost.rejected() >= 1,
+            "the damaged packet was dropped in silence"
+        );
+    }
+
+    #[test]
+    fn a_retune_drops_the_old_carrier_lock() {
+        let symbols = bulletin_board_frame();
+        let mut bits: Vec<u8> = (0..4_000).map(|index| (index % 2) as u8).collect();
+        bits.extend(&symbols);
+        bits.extend(&symbols);
+        let iq = modulate::modulate(&bits, 1_200.0, RATE, 0.0, 0.5);
+        let open = || {
+            InmarsatStdcChannel::new(
+                ChannelCtx::at(RATE),
+                settings(
+                    ChannelParams::new("inmarsat_stdc", &InmarsatStdcParams::default())
+                        .expect("inmarsat_stdc settings"),
+                ),
+            )
+            .expect("channel")
+        };
+        let mut channel = open();
+        let mut out = ChannelOutputs::default();
+        channel.process(&iq, &mut out);
+        assert!(channel.decoder.demod.locked);
+        sdrmm_decoder_test_support::retune(&mut channel, &mut ChannelOutputs::default(), open);
+        assert!(!channel.decoder.demod.locked);
     }
 
     #[test]
@@ -401,5 +551,24 @@ mod tests {
             signalling.details["tdm_slots"].as_array().map(Vec::len),
             Some(28)
         );
+    }
+
+    #[test]
+    fn the_scope_sees_two_tight_bpsk_clusters_off_air() {
+        let mut channel = InmarsatStdcChannel::new(
+            ChannelCtx::at(RATE),
+            settings(
+                ChannelParams::new("inmarsat_stdc", &InmarsatStdcParams::default())
+                    .expect("inmarsat_stdc settings"),
+            ),
+        )
+        .expect("channel");
+        let mut out = ChannelOutputs::default();
+        out.symbols.set_wanted(true);
+        for block in offair_channel_iq().chunks(4_096) {
+            out.symbols.clear();
+            channel.process(block, &mut out);
+        }
+        assert!(out.symbols.evm < 0.15, "EVM {}", out.symbols.evm);
     }
 }

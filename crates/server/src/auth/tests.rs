@@ -16,14 +16,33 @@ fn phones() -> Arc<Phones> {
     )))
 }
 
+fn sessions() -> Arc<Sessions> {
+    Arc::new(Sessions::new(Arc::new(
+        Store::open(None).expect("in-memory store"),
+    )))
+}
+
+fn auth(token: Option<&str>) -> Auth {
+    Auth::open(sessions()).configured(token, None)
+}
+
 fn gate(role: ListenerRole, tls: bool, token: Option<&str>, phones: &Arc<Phones>) -> AuthGate {
     AuthGate {
         role,
         tls,
-        shared: Auth::new(token).token,
+        shared: auth(token).token,
+        sign_in: false,
+        sessions: sessions(),
         phones: phones.clone(),
         dev_cors: false,
-        local_hosts_only: false,
+        allowed_hosts: None,
+    }
+}
+
+fn host_checked(role: ListenerRole, names: &[&str], phones: &Arc<Phones>) -> AuthGate {
+    AuthGate {
+        allowed_hosts: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+        ..gate(role, false, None, phones)
     }
 }
 
@@ -41,6 +60,7 @@ fn app(gate: AuthGate) -> Router {
         .route("/api/status", get(echo))
         .route("/api/phones/pair", post(echo))
         .route("/api/workspaces/1/activate", post(echo))
+        .route("/api/phones", get(echo))
         .route("/api/docs/index.html", get(|| async { "docs" }))
         .route_layer(axum::middleware::from_fn_with_state(gate, authenticate))
         .fallback(|| async { "spa" })
@@ -89,9 +109,8 @@ async fn call(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)]) -
 }
 
 async fn status(app: &Router, uri: &str, authorization: Option<&str>) -> StatusCode {
-    let headers: Vec<(&str, &str)> = authorization
-        .map(|value| vec![("authorization", value)])
-        .unwrap_or_default();
+    let headers: Vec<(&str, &str)> =
+        authorization.map_or_default(|value| vec![("authorization", value)]);
     call(app, "GET", uri, &headers).await.status
 }
 
@@ -123,7 +142,7 @@ async fn a_configured_token_gates_the_api_but_never_the_ui_shell() {
     .await;
     assert_eq!(
         (operator.status, operator.body.as_str()),
-        (StatusCode::OK, "Operator")
+        (StatusCode::OK, "Token")
     );
     assert_eq!(
         status(&app, "/api/state?token=s3cret", None).await,
@@ -178,50 +197,6 @@ async fn unauthorized_answers_in_the_api_error_shape() {
     let error = answer.error();
     assert_eq!(error.error, "Token required");
     assert_eq!(error.code, Some(ErrorCode::Auth));
-}
-
-async fn relayed(app: &Router, uri: &str, user: &str) -> Answer {
-    let response = app
-        .clone()
-        .oneshot(
-            HttpRequest::builder()
-                .uri(uri)
-                .extension(sdrmm_tunnel::Relayed {
-                    user: user.to_owned(),
-                })
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
-        .await
-        .expect("body");
-    Answer {
-        status,
-        body: String::from_utf8_lossy(&bytes).into_owned(),
-        challenge: None,
-    }
-}
-
-#[tokio::test]
-async fn a_relayed_user_passes_the_token_check() {
-    let answer = relayed(&main_app(Some("s3cret")), "/api/state", "user-1").await;
-    assert_eq!(
-        (answer.status, answer.body.as_str()),
-        (StatusCode::OK, "Operator")
-    );
-}
-
-#[tokio::test]
-async fn an_anonymous_relayed_request_still_needs_the_token() {
-    let app = main_app(Some("s3cret"));
-    assert_eq!(
-        relayed(&app, "/api/state", "").await.status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(relayed(&app, "/api/auth", "").await.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -315,9 +290,8 @@ async fn the_phone_listener_takes_phone_keys_only() {
     let paired = pair_one(&phones);
     let app = app(gate(ListenerRole::Phones, true, Some("s3cret"), &phones));
     for authorization in [None, Some("Bearer s3cret")] {
-        let headers: Vec<(&str, &str)> = authorization
-            .map(|value| vec![("authorization", value)])
-            .unwrap_or_default();
+        let headers: Vec<(&str, &str)> =
+            authorization.map_or_default(|value| vec![("authorization", value)]);
         let answer = call(&app, "GET", "/api/missions", &headers).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
         assert_eq!(answer.error().error, "Phone key required");
@@ -430,7 +404,7 @@ async fn the_socket_subprotocol_carries_the_shared_token() {
     .await;
     assert_eq!(
         (operator.status, operator.body.as_str()),
-        (StatusCode::OK, "Operator")
+        (StatusCode::OK, "Token")
     );
     let phone = format!(
         "sdrmm,{WS_BEARER_PROTOCOL_PREFIX}{}",
@@ -547,22 +521,24 @@ fn token_comparison_is_length_safe() {
 
 #[test]
 fn empty_token_disables_auth() {
-    assert!(!Auth::new(Some("")).required());
-    assert!(!Auth::new(None).required());
-    assert!(Auth::new(Some("x")).required());
+    assert!(!auth(Some("")).required());
+    assert!(!auth(None).required());
+    assert!(auth(Some("x")).required());
 }
 
 #[test]
-fn only_operators_administer() {
+fn only_admins_administer() {
     assert!(Identity::Open.administers());
-    assert!(Identity::Operator.administers());
+    assert!(Identity::Token.administers());
+    assert!(!Identity::User(Arc::new(user(UserRole::Operator))).administers());
+    assert!(Identity::User(Arc::new(user(UserRole::Admin))).administers());
     assert!(!Identity::Anonymous.administers());
     assert!(!Identity::Phone("p0123456789abcdef".to_owned()).administers());
     assert_eq!(
         Identity::Phone("p0123456789abcdef".to_owned()).phone(),
         Some("p0123456789abcdef")
     );
-    assert_eq!(Identity::Operator.phone(), None);
+    assert_eq!(Identity::Token.phone(), None);
 }
 
 #[tokio::test]
@@ -607,54 +583,11 @@ async fn dev_cors_lets_a_foreign_page_in() {
     assert_eq!(answer.status, StatusCode::OK);
 }
 
-async fn relayed_with(app: &Router, user: &str, headers: &[(&str, &str)]) -> StatusCode {
-    call_relayed(app, "/api/state", user, headers).await
-}
-
-async fn call_relayed(app: &Router, uri: &str, user: &str, headers: &[(&str, &str)]) -> StatusCode {
-    let mut request = HttpRequest::builder()
-        .uri(uri)
-        .extension(sdrmm_tunnel::Relayed {
-            user: user.to_owned(),
-        });
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    app.clone()
-        .oneshot(request.body(Body::empty()).expect("request"))
-        .await
-        .expect("response")
-        .status()
-}
-
 #[tokio::test]
-async fn a_signed_in_relay_reaches_an_open_loopback_server() {
-    let mut local = gate(ListenerRole::Main, false, None, &phones());
-    local.local_hosts_only = true;
-    let app = app(local);
-    let relay = [
-        ("host", "abc.sdrmm.link"),
-        ("origin", "https://abc.sdrmm.link"),
-    ];
-    assert_eq!(relayed_with(&app, "user-1", &relay).await, StatusCode::OK);
+async fn a_foreign_host_cannot_reach_a_host_checked_server() {
+    let app = app(host_checked(ListenerRole::Main, &[], &phones()));
     assert_eq!(
-        relayed_with(&app, "", &relay).await,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        relayed_with(
-            &app,
-            "user-1",
-            &[
-                ("host", "abc.sdrmm.link"),
-                ("origin", "https://evil.example")
-            ]
-        )
-        .await,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        call(&app, "GET", "/api/state", &[("host", "abc.sdrmm.link")])
+        call(&app, "GET", "/api/state", &[("host", "abc.example")])
             .await
             .status,
         StatusCode::FORBIDDEN
@@ -662,28 +595,25 @@ async fn a_signed_in_relay_reaches_an_open_loopback_server() {
 }
 
 #[tokio::test]
-async fn an_anonymous_relay_reads_auth_on_an_open_loopback_server() {
-    let mut local = gate(ListenerRole::Main, false, None, &phones());
-    local.local_hosts_only = true;
-    let app = app(local);
-    let answer = call_relayed(&app, "/api/auth", "", &[("host", "abc.sdrmm.link")]).await;
-    assert_eq!(answer, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn an_anonymous_relay_cannot_reach_an_open_server() {
-    let app = main_app(None);
-    assert_eq!(
-        relayed(&app, "/api/state", "").await.status,
-        StatusCode::UNAUTHORIZED
-    );
+async fn an_operator_named_host_reaches_a_tokenless_server() {
+    let app = app(host_checked(
+        ListenerRole::Main,
+        &["Radio.example"],
+        &phones(),
+    ));
+    for host in ["radio.example", "radio.example:8080", "192.168.1.20:8080"] {
+        let answer = call(&app, "GET", "/api/state", &[("host", host)]).await;
+        assert_eq!(answer.status, StatusCode::OK, "{host}");
+    }
+    for host in ["nas.example", "nas.local:8080"] {
+        let other = call(&app, "GET", "/api/state", &[("host", host)]).await;
+        assert_eq!(other.status, StatusCode::FORBIDDEN, "{host}");
+    }
 }
 
 #[tokio::test]
 async fn a_rebound_name_cannot_reach_an_open_loopback_server() {
-    let mut local = gate(ListenerRole::Main, false, None, &phones());
-    local.local_hosts_only = true;
-    let app = app(local);
+    let app = app(host_checked(ListenerRole::Main, &[], &phones()));
     for host in [
         "127.0.0.1:41234",
         "localhost:41234",
@@ -713,6 +643,8 @@ async fn a_rebound_name_cannot_reach_an_open_loopback_server() {
     )
     .await;
     assert_eq!(lookalike.status, StatusCode::FORBIDDEN);
+    let mdns = call(&app, "GET", "/api/state", &[("host", "evil.local:41234")]).await;
+    assert_eq!(mdns.status, StatusCode::FORBIDDEN);
     let without_host = call(&app, "GET", "https://evil.example:41234/api/state", &[]).await;
     assert_eq!(without_host.status, StatusCode::FORBIDDEN);
     let loopback_authority = call(&app, "GET", "https://127.0.0.1:41234/api/state", &[]).await;
@@ -720,6 +652,10 @@ async fn a_rebound_name_cannot_reach_an_open_loopback_server() {
 }
 
 fn bound_on(ip: std::net::IpAddr) -> AppState {
+    named_on(ip, Vec::new())
+}
+
+fn named_on(ip: std::net::IpAddr, names: Vec<String>) -> AppState {
     let state = crate::tests::state_over(Arc::new(Store::open(None).expect("store")));
     state.gate.set_main(crate::phones::gate::MainListener {
         record: crate::phones::gate::ListenerRecord {
@@ -728,7 +664,7 @@ fn bound_on(ip: std::net::IpAddr) -> AppState {
             bound: ip,
             pin: None,
             stable_key: false,
-            names: Vec::new(),
+            names,
         },
         own_key: None,
     });
@@ -736,8 +672,8 @@ fn bound_on(ip: std::net::IpAddr) -> AppState {
 }
 
 #[test]
-fn only_a_tokenless_loopback_main_listener_checks_the_host() {
-    let checks = |state: &AppState, role| AuthGate::new(state, role, false).local_hosts_only;
+fn a_tokenless_main_listener_checks_the_host_wherever_it_is_bound() {
+    let checks = |state: &AppState, role| AuthGate::new(state, role, false).allowed_hosts.is_some();
     let loopback = bound_on(std::net::Ipv4Addr::LOCALHOST.into());
     assert!(checks(&loopback, ListenerRole::Main));
     assert!(checks(
@@ -745,9 +681,200 @@ fn only_a_tokenless_loopback_main_listener_checks_the_host() {
         ListenerRole::Main
     ));
     assert!(!checks(&loopback, ListenerRole::Phones));
-    let mut guarded = loopback.clone();
-    guarded.auth = Auth::new(Some("secret"));
+    let named = named_on(
+        std::net::Ipv4Addr::UNSPECIFIED.into(),
+        vec!["radio.example".to_owned()],
+    );
+    assert!(
+        AuthGate::new(&named, ListenerRole::Main, false)
+            .allowed_hosts
+            .is_some_and(|names| names.contains(&"radio.example".to_owned()))
+    );
+    let mut guarded = loopback;
+    guarded.auth = guarded.auth.configured(Some("secret"), None);
     assert!(!checks(&guarded, ListenerRole::Main));
     let lan = bound_on(std::net::Ipv4Addr::UNSPECIFIED.into());
-    assert!(!checks(&lan, ListenerRole::Main));
+    assert!(checks(&lan, ListenerRole::Main));
+}
+
+#[test]
+fn only_a_lan_bind_trusts_its_own_mdns_name() {
+    let own = crate::net::mdns_host();
+    let trusts = |ip: std::net::IpAddr| {
+        AuthGate::new(&bound_on(ip), ListenerRole::Main, false)
+            .allowed_hosts
+            .is_some_and(|names| names.contains(&own))
+    };
+    assert!(!trusts(std::net::Ipv4Addr::LOCALHOST.into()));
+    assert!(!trusts(std::net::Ipv6Addr::LOCALHOST.into()));
+    assert!(trusts(std::net::Ipv4Addr::UNSPECIFIED.into()));
+}
+
+fn user(role: UserRole) -> User {
+    User {
+        subject: "ada".to_owned(),
+        name: "Ada".to_owned(),
+        email: None,
+        role,
+    }
+}
+
+fn sign_in_gate(role: ListenerRole, sessions: Arc<Sessions>) -> AuthGate {
+    AuthGate {
+        sign_in: true,
+        sessions,
+        ..gate(role, true, None, &phones())
+    }
+}
+
+fn signed_in(role: UserRole) -> (Router, String) {
+    let sessions = sessions();
+    let cookie = sessions.open(user(role), None).expect("session");
+    (
+        app(sign_in_gate(ListenerRole::Main, sessions)),
+        format!("{SESSION_COOKIE}={cookie}"),
+    )
+}
+
+#[tokio::test]
+async fn sign_in_without_a_token_admits_no_one_unsigned() {
+    let (app, _) = signed_in(UserRole::Viewer);
+    assert_eq!(
+        status(&app, "/api/state", None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&app, "/api/state", Some("Bearer anything")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(status(&app, "/api/auth", None).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_viewer_reads_but_changes_nothing() {
+    let (app, cookie) = signed_in(UserRole::Viewer);
+    let read = call(&app, "GET", "/api/state", &[("cookie", &cookie)]).await;
+    assert_eq!(read.status, StatusCode::OK);
+    let change = call(
+        &app,
+        "POST",
+        "/api/workspaces/1/activate",
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(change.status, StatusCode::FORBIDDEN);
+    assert_eq!(change.error().error, "Needs the operator role");
+}
+
+#[tokio::test]
+async fn an_operator_changes_things_but_only_an_admin_holds_access() {
+    let (app, cookie) = signed_in(UserRole::Operator);
+    let change = call(
+        &app,
+        "POST",
+        "/api/workspaces/1/activate",
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(change.status, StatusCode::OK);
+    let phones = call(&app, "GET", "/api/phones", &[("cookie", &cookie)]).await;
+    assert_eq!(phones.status, StatusCode::FORBIDDEN);
+    assert_eq!(phones.error().error, "Needs the admin role");
+    let (app, cookie) = signed_in(UserRole::Admin);
+    let phones = call(&app, "GET", "/api/phones", &[("cookie", &cookie)]).await;
+    assert_eq!(phones.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_shared_token_still_holds_every_right_beside_sign_in() {
+    let gate = AuthGate {
+        shared: Some("s3cret".into()),
+        ..sign_in_gate(ListenerRole::Main, sessions())
+    };
+    let app = app(gate);
+    let phones = call(
+        &app,
+        "GET",
+        "/api/phones",
+        &[("authorization", "Bearer s3cret")],
+    )
+    .await;
+    assert_eq!(
+        (phones.status, phones.body.as_str()),
+        (StatusCode::OK, "Token")
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_session_is_refused() {
+    let (app, _) = signed_in(UserRole::Admin);
+    let stale = call(
+        &app,
+        "GET",
+        "/api/state",
+        &[("cookie", "sdrmm_session=nope")],
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(stale.error().error, "Session expired");
+}
+
+#[tokio::test]
+async fn a_ticket_admits_once() {
+    let sessions = sessions();
+    let ticket = sessions
+        .ticket(Arc::new(user(UserRole::Viewer)))
+        .expect("ticket");
+    let app = app(sign_in_gate(ListenerRole::Main, sessions));
+    let uri = format!("/api/state?token={ticket}");
+    assert_eq!(status(&app, &uri, None).await, StatusCode::OK);
+    assert_eq!(status(&app, &uri, None).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_phone_listener_takes_no_session_cookie() {
+    let sessions = sessions();
+    let cookie = sessions.open(user(UserRole::Admin), None).expect("session");
+    let app = app(sign_in_gate(ListenerRole::Phones, sessions));
+    let header = format!("{SESSION_COOKIE}={cookie}");
+    let refused = call(&app, "GET", "/api/state", &[("cookie", &header)]).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn every_account_and_phone_admin_route_needs_an_admin() {
+    use axum::http::Method;
+
+    let spec = serde_json::to_value(crate::openapi()).expect("OpenAPI");
+    let paths = spec["paths"].as_object().expect("paths");
+    let guarded = paths.iter().filter(|(path, _)| {
+        (path.starts_with("/api/accounts") || path.starts_with("/api/phones"))
+            && !matches!(path.as_str(), "/api/phones/pair" | "/api/phones/self")
+    });
+    for (path, item) in guarded {
+        for method in [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ] {
+            if item[method.as_str().to_lowercase()].is_object() {
+                assert_eq!(
+                    super::roles::route_needs(&method, Some(path.as_str())),
+                    UserRole::Admin,
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn speaking_needs_an_operator() {
+    let speak = sdrmm_wire::ClientCommand::Speak {
+        node: "mic".to_owned(),
+        pcm: String::new(),
+    };
+    assert_eq!(command_needs(&speak), UserRole::Operator);
 }

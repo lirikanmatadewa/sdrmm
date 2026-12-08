@@ -1,15 +1,13 @@
-use sdrmm_wire::{
-    AirtimeSpan, ChannelParams, ChannelSettings, DecoderEvent, WifiOccupancyParams,
-    WifiOccupancyReport,
-};
+use crate::wifi::{WifiOccupancyParams, WifiOccupancyReport};
+use sdrmm_decoder::NativeChannel;
+use sdrmm_wire::AirtimeSpan;
+use sdrmm_wire::{ChannelParams, ChannelSettings};
 
 use super::WifiOccupancyChannel;
-use crate::{
-    ChannelCtx, ChannelRx,
-    airtime::scene::Scene,
-    synth::{self, ism::wifi_frame},
-    testutil::settings,
-};
+use sdrmm_decoder::ChannelCtx;
+use sdrmm_decoder_test_support::scene::Scene;
+use sdrmm_decoder_test_support::settings;
+use sdrmm_modem::wifi::transmit::filler_frame as wifi_frame;
 
 const CHANNEL_6_HZ: f64 = 2_437e6;
 
@@ -20,15 +18,9 @@ fn channel(span: AirtimeSpan, frequency_hz: f64) -> WifiOccupancyChannel {
     };
     let tuned = ChannelSettings {
         frequency_hz,
-        ..settings(ChannelParams::WifiOccupancy(params))
+        ..settings(ChannelParams::of(&params).expect("wifi_occupancy settings"))
     };
-    WifiOccupancyChannel::new(
-        ChannelCtx {
-            input_rate: span.sample_rate_hz(),
-        },
-        tuned,
-    )
-    .expect("builds")
+    WifiOccupancyChannel::new(ChannelCtx::at(span.sample_rate_hz()), tuned).expect("builds")
 }
 
 fn reports(scene: &Scene, channel: &mut WifiOccupancyChannel) -> Vec<WifiOccupancyReport> {
@@ -36,10 +28,7 @@ fn reports(scene: &Scene, channel: &mut WifiOccupancyChannel) -> Vec<WifiOccupan
         .run(1.01, channel)
         .events
         .into_iter()
-        .filter_map(|event| match event {
-            DecoderEvent::WifiOccupancy(report) => Some(report),
-            _ => None,
-        })
+        .filter_map(|event| event.read::<WifiOccupancyReport>())
         .collect()
 }
 
@@ -77,7 +66,7 @@ fn silence_from_a_squelch_is_not_measured() {
 #[test]
 fn a_forty_megahertz_window_splits_load_by_channel() {
     let rate = AirtimeSpan::Mhz40.sample_rate_hz();
-    let frame = synth::resample(&wifi_frame(300), 20e6, rate);
+    let frame = sdrmm_modem::synth::resample(&wifi_frame(300), 20e6, rate);
     let on_s = frame.len() as f64 / rate;
     let mut scene = Scene::new(rate, 0.01);
     scene.every(on_s / 0.5, 1.01, -10e6, 0.1, &frame);

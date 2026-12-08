@@ -14,6 +14,7 @@ import {
   anyLocked,
   autoTuning,
   bondSaid,
+  capturesOn,
   clippingLanes,
   faultSaid,
   hearing,
@@ -27,6 +28,7 @@ import {
   radioAgc,
   refLabel,
   refusalSaid,
+  stopSaid,
   tuneAllDelta,
   tuneDelta,
   tunerDials,
@@ -365,7 +367,7 @@ function carrying(out: boolean[], stream = 0): DeviceSet["channels"] {
     out_of_band: missed ? { reason: "tuned_away" } : null,
     settings: {
       frequency_hz: 100_000_000,
-      params: { type: "nfm", settings: {} },
+      params: { type: "voice", settings: {} },
     } as DeviceSet["channels"][number]["settings"],
   }));
 }
@@ -539,6 +541,99 @@ describe("agcTip", () => {
   });
 });
 
+describe("stopping a radio", () => {
+  const node: PatchNode = {
+    id: "dev",
+    position: { x: 0, y: 0 },
+    kind: "device",
+    data: { device: { backend: "virtual", key: "band" } },
+  };
+  const graph: PatchGraph = { nodes: [node], edges: [] };
+  const open = deviceSet({ settings: { center_hz: 145_500_000, sample_rate: 2_048_000 } });
+
+  it("offers Stop on an open radio and says what it keeps", () => {
+    const html = renderFace(DeviceFace, node, { graph, devices: new Map([["dev", open]]) });
+    expect(html).toContain("Stop");
+    expect(html).toContain("keep it on the node, wires and settings included");
+  });
+
+  it("leaves the radio's settings to the inspector", () => {
+    const devices = new Map([["dev", open]]);
+    expect(renderFace(DeviceFace, node, { graph, devices })).not.toContain(">Rate<");
+    expect(renderFace(DeviceFace, node, { graph, devices, inspected: true })).toContain(">Rate<");
+  });
+
+  it("asks twice when a capture is running on the radio", () => {
+    const capturing = {
+      ...open,
+      recording: {
+        bytes: 1,
+        file: "take.iq",
+        overruns: 0,
+        samples: 1,
+        started_at: "2026-01-01T00:00:00Z",
+      },
+    };
+    const html = renderFace(DeviceFace, node, { graph, devices: new Map([["dev", capturing]]) });
+    expect(html).toContain("also stops a baseband recording");
+  });
+
+  it("offers Start on a stopped node and keeps the radio named", () => {
+    const stopped = { ...node, data: { ...node.data, stopped: true } };
+    const html = renderFace(DeviceFace, stopped, {
+      graph: { nodes: [stopped], edges: [] },
+      devices: new Map(),
+    });
+    expect(html).toContain("stopped");
+    expect(html).toContain("Start");
+    expect(html).toContain("virtual · band");
+    expect(html).not.toContain("Open radio");
+  });
+
+  it("keeps Start where Stop was and Forget radio last", () => {
+    const running = renderFace(DeviceFace, node, { graph, devices: new Map([["dev", open]]) });
+    const stopped = { ...node, data: { ...node.data, stopped: true } };
+    const closed = renderFace(DeviceFace, stopped, {
+      graph: { nodes: [stopped], edges: [] },
+      devices: new Map(),
+    });
+    expect(running.indexOf(">Stop<")).toBeLessThan(running.indexOf(">Forget radio<"));
+    expect(closed.indexOf(">Start<")).toBeLessThan(closed.indexOf(">Forget radio<"));
+    expect(closed.indexOf(">Start<")).toBeGreaterThan(-1);
+  });
+});
+
+describe("capturesOn", () => {
+  it("names every capture a close would stop", () => {
+    expect(capturesOn(deviceSet())).toEqual([]);
+    const busy = deviceSet({
+      network_export: {
+        node: "net",
+        bytes: 0,
+        center_hz: 145_500_000,
+        overruns: 0,
+        packets: 0,
+        sample_rate: 2_048_000,
+        samples: 0,
+        settings: { address: "127.0.0.1:7355", format: "cf32_le", transport: "udp" },
+        stream: 0,
+      },
+      pre_roll: {
+        node: "rec",
+        capacity_samples: 1,
+        center_hz: 145_500_000,
+        held_samples: 1,
+        pre_roll_s: 30,
+        overruns: 0,
+        sample_rate: 2_048_000,
+        stream: 0,
+      },
+    });
+    expect(capturesOn(busy)).toEqual(["a network export", "its pre-roll"]);
+    expect(stopSaid(busy)).toBe("Closing this radio also stops a network export and its pre-roll");
+  });
+});
+
 function heldWires(count: number): PatchEdge[] {
   return Array.from({ length: count }, (_, lane) => ({
     from: { node: "kraken", port: lane === 0 ? "iq" : `iq${lane + 1}` },
@@ -618,7 +713,13 @@ describe("arrays on a radio", () => {
     const html = renderFace(DeviceFace, radio, { graph, devices: new Map([["kraken", held]]) });
     expect(html).toContain('aria-disabled="true"');
     expect(html).toContain('title="Tuned by North"');
-    expect(html).toContain('title="Set on North"');
+    expect(html).not.toContain('title="Set on North"');
+    const inspected = renderFace(DeviceFace, radio, {
+      graph,
+      devices: new Map([["kraken", held]]),
+      inspected: true,
+    });
+    expect(inspected).toContain('title="Set on North"');
     expect(html).not.toContain("Make array");
   });
 });

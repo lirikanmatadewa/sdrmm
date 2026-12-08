@@ -3,7 +3,7 @@ pub(crate) const PORT: u16 = 8073;
 const MSG: &[u8] = b"MSG ";
 const SND: &[u8] = b"SND";
 const IQ_HEADER: usize = 20;
-const IDENT: &str = "SDR--";
+const IDENT: &str = "SDRmm";
 
 pub(crate) const ADC_OVERLOAD: u8 = 0x02;
 const IQ: u8 = 0x08;
@@ -112,15 +112,12 @@ fn unescape(text: &str) -> String {
             .then(|| bytes.get(at + 1..at + 3))
             .flatten()
             .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
-        match escaped {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
+        if let Some(byte) = escaped {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
         }
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -340,6 +337,6 @@ mod tests {
             .encode(),
             "SET agc=0 hang=0 thresh=-100 slope=6 decay=1000 manGain=60"
         );
-        assert_eq!(Command::Ident.encode(), "SET ident_user=SDR--");
+        assert_eq!(Command::Ident.encode(), "SET ident_user=SDRmm");
     }
 }

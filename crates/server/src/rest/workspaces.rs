@@ -1,6 +1,14 @@
-use super::*;
+use super::{
+    ApiError, AppError, AppState, ApplyTemplateRequest, Author, ChannelSettings,
+    CreateTestWorkspacesRequest, CreateWorkspaceRequest, CreatedRowId, DeviceInfo, DeviceSettings,
+    ExamplesResponse, IntoResponse, Json, NodeBody, PatchApplyReport, PatchCatalog, PatchGraph,
+    Path, Response, ServerEvent, State, StateScope, StateSnapshot, StatusCode, SteppedWorkspace,
+    Store, StoreError, TemplateInfo, TemplatesResponse, UpdateWorkspaceRequest, WorkspaceDetail,
+    WorkspaceExport, WorkspaceSnapshot, WorkspacesResponse, header, lock_gate, radio_of, rejection,
+    workspace,
+};
 use crate::apply::{bring_up, bring_up_active};
-use sdrmm_wire::ResolvedState;
+use sdrmm_wire::{ResolvedState, WorkspaceState};
 
 #[utoipa::path(
     get, path = "/api/templates",
@@ -129,6 +137,7 @@ fn template_merge(template: &TemplateInfo, device_set: u32) -> Result<Merge, App
         patch: patch.clone(),
         prefix: format!("template:{}:", template.id),
         radios,
+        notices: Vec::new(),
     })
 }
 
@@ -173,6 +182,8 @@ pub(super) struct Merge {
     pub prefix: String,
     pub radios: Vec<(String, u32)>,
     pub settings: Vec<(String, ChannelSettings)>,
+    /// What the merge changed on its way in, for the workspace to tell once it is placed.
+    pub notices: Vec<sdrmm_wire::WorkspaceNoticeKind>,
 }
 
 pub(super) fn place_merged(app: &AppState, merge: &Merge) -> Result<(), AppError> {
@@ -191,6 +202,7 @@ pub(super) fn place_merged(app: &AppState, merge: &Merge) -> Result<(), AppError
         .map(|(node, settings)| (format!("{}{node}", merge.prefix), settings.clone()))
         .collect();
     hold_settings(app, id, &placed)?;
+    app.store.add_notices(id, &merge.notices)?;
     app.engine.emit_scope(StateScope::Workspaces);
     let report = bring_up_active(app, id)?;
     refused_among(&report, &placed)
@@ -258,16 +270,15 @@ fn hold_settings(
 ) -> Result<(), AppError> {
     let live = app.engine.snapshot();
     let resolved = app.resolved.current();
+    let mut saved = app.store.workspace_state(id)?;
     let placed: Vec<(String, ChannelSettings)> = placed
         .iter()
         .map(|(node, settings)| {
-            (
-                node.clone(),
-                kept_on(&resolved.patch, &live, node, settings),
-            )
+            let kept = saved.channel(node).map(|kept| &kept.settings);
+            let settings = kept_on(&resolved.patch, &live, node, settings);
+            (node.clone(), super::nodes::held(kept, settings))
         })
         .collect();
-    let mut saved = app.store.workspace_state(id)?;
     for (node, settings) in &placed {
         saved.put_channel(node, settings.clone());
     }
@@ -364,6 +375,63 @@ pub(super) async fn create_workspace(
         let id = store.create_workspace(&req.name, &snapshot)?;
         engine.emit_scope(StateScope::Workspaces);
         Ok(id)
+    })
+    .await??;
+    Ok(Json(CreatedRowId { id }))
+}
+
+#[utoipa::path(
+    post, path = "/api/workspaces/test",
+    request_body = CreateTestWorkspacesRequest,
+    responses(
+        (
+            status = 200,
+            description = "Development-only: generates workspaces holding every node kind, \
+                           decoder, encoder and processor in unwired, stopped and running states \
+                           and returns the first workspace id",
+            body = CreatedRowId,
+        ),
+        (status = 404, description = "Disabled outside development builds", body = ApiError),
+        (status = 500, description = "Failed to build or store the test workspaces", body = ApiError),
+    ),
+)]
+pub(super) async fn create_test_workspaces(
+    State(state): State<AppState>,
+    Json(req): Json<CreateTestWorkspacesRequest>,
+) -> Result<Json<CreatedRowId>, AppError> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::not_found(
+            "test workspaces are only available in development".to_owned(),
+        ));
+    }
+    let engine = state.engine.clone();
+    let store = state.store.clone();
+    let id = tokio::task::spawn_blocking(move || -> Result<i64, AppError> {
+        let channels = engine.channel_types();
+        let encoders = engine.encoder_types();
+        let catalog = PatchCatalog::build().with_families_of(&channels);
+        let built = crate::test_workspace::build(&catalog, &channels, &encoders, req.scale)
+            .map_err(|reason| AppError::internal(reason.to_owned()))?;
+        let mut created_ids = Vec::with_capacity(built.len());
+        for item in built {
+            let export = WorkspaceExport::new(item.name, item.snapshot, WorkspaceState::new());
+            match store.import_workspace(&export, &[]) {
+                Ok(created) => created_ids.push(created),
+                Err(error) => {
+                    for id in created_ids {
+                        if let Err(undo) = store.delete_workspace(id) {
+                            tracing::warn!(%undo, id, "a partial test workspace stays");
+                        }
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        engine.emit_scope(StateScope::Workspaces);
+        created_ids
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::internal("no test workspace was built".to_owned()))
     })
     .await??;
     Ok(Json(CreatedRowId { id }))
@@ -482,12 +550,71 @@ pub(super) async fn import_workspace(
     Json(mut document): Json<serde_json::Value>,
 ) -> Result<Json<CreatedRowId>, AppError> {
     let notices = crate::store::upgrade_import(&mut document);
+    let logins = crate::store::LegacyLogins::take(&mut document);
     let export: WorkspaceExport = crate::json::from_value(&document).map_err(|err| {
         rejection(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid request body",
             err.to_string(),
         )
+    })?;
+    let engine = state.engine.clone();
+    let store = state.store.clone();
+    let id = tokio::task::spawn_blocking(move || -> Result<i64, AppError> {
+        let id = store.import_workspace_with(&export, &notices, &logins)?;
+        engine.emit_scope(StateScope::Workspaces);
+        Ok(id)
+    })
+    .await??;
+    Ok(Json(CreatedRowId { id }))
+}
+
+impl From<crate::examples::ExampleError> for AppError {
+    fn from(err: crate::examples::ExampleError) -> Self {
+        match &err {
+            crate::examples::ExampleError::Unknown(id) => {
+                Self::not_found(format!("example {id} not found"))
+            }
+            crate::examples::ExampleError::Malformed { .. } => Self::internal(err.to_string()),
+        }
+    }
+}
+
+#[utoipa::path(
+    get, path = "/api/examples",
+    responses(
+        (
+            status = 200,
+            description = "Built-in example workspaces, importable as new workspaces",
+            body = ExamplesResponse,
+        ),
+        (status = 500, description = "A shipped example is malformed", body = ApiError),
+    ),
+)]
+pub(super) async fn list_examples() -> Result<Json<ExamplesResponse>, AppError> {
+    let examples = tokio::task::spawn_blocking(crate::examples::all).await??;
+    Ok(Json(ExamplesResponse { examples }))
+}
+
+#[utoipa::path(
+    post, path = "/api/examples/{id}/import",
+    params(("id" = String, Path, description = "Example id")),
+    responses(
+        (status = 200, description = "Example imported as a new workspace", body = CreatedRowId),
+        (status = 404, description = "No such example", body = ApiError),
+        (status = 500, description = "A shipped example is malformed", body = ApiError),
+    ),
+)]
+pub(super) async fn import_example(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CreatedRowId>, AppError> {
+    let mut document = crate::examples::export(&id)?;
+    let notices = crate::store::upgrade_import(&mut document);
+    let export: WorkspaceExport = crate::json::from_value(&document).map_err(|err| {
+        AppError::internal(format!(
+            "the {id} example did not read as a workspace: {err}"
+        ))
     })?;
     let engine = state.engine.clone();
     let store = state.store.clone();
@@ -562,6 +689,11 @@ pub(super) async fn update_workspace(
         let _serialized = lock_gate(&app.apply_gate);
         let active = store.active_workspace_id()? == Some(id);
         let before = active.then(|| store.workspace(id)).transpose()?;
+        if let (Some(before), Some(wanted)) = (&before, &req.snapshot)
+            && crate::apply::drops_radio(&app, &before.snapshot.graph, &wanted.graph)
+        {
+            workspace::save_active(&app)?;
+        }
         let detail = store.update_workspace(id, &req, author.as_deref())?;
         if let Some(before) = before {
             crate::apply::release(&app, &before.snapshot.graph, &detail.snapshot.graph);
@@ -589,26 +721,34 @@ pub(super) async fn delete_workspace(
     author: Author,
 ) -> Result<StatusCode, AppError> {
     let gps_state = state.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+    let switched = tokio::task::spawn_blocking(move || -> Result<Option<Switched>, AppError> {
         let _serialized = lock_gate(&state.apply_gate);
         let before = state.store.active_workspace_id()?;
         let after = state.store.delete_workspace(id)?;
-        if let Some(promoted) = after.filter(|promoted| Some(*promoted) != before) {
-            let detail = state.store.workspace(promoted)?;
-            let saved = state.store.workspace_state(promoted)?;
-            workspace::reconcile(&state, &detail.snapshot.graph, &saved);
-            let report = bring_up_active(&state, promoted)?;
-            state.engine.emit_event(ServerEvent::WorkspaceSwitched {
-                id: promoted,
-                by: author.name(&state),
-                report,
-            });
-        }
+        let switched = match after {
+            Some(promoted) if Some(promoted) != before => {
+                let detail = state.store.workspace(promoted)?;
+                let saved = state.store.workspace_state(promoted)?;
+                workspace::reconcile(&state, &detail.snapshot.graph, &saved);
+                let report = bring_up_active(&state, promoted)?;
+                Some(announce(&state, promoted, author.name(&state), report))
+            }
+            None if before == Some(id) => {
+                workspace::reconcile(&state, &PatchGraph::default(), &WorkspaceState::new());
+                None
+            }
+            _ => None,
+        };
         state.engine.emit_scope(StateScope::Workspaces);
-        Ok(())
+        Ok(switched)
     })
     .await??;
-    resolve_now(gps_state).await?;
+    match switched {
+        Some(switched) => {
+            switched.settle(gps_state).await?;
+        }
+        None => resolve_now(gps_state).await?,
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -634,29 +774,48 @@ pub(super) async fn activate_workspace(
     author: Author,
 ) -> Result<Json<PatchApplyReport>, AppError> {
     let gps_state = state.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let switched = tokio::task::spawn_blocking(move || {
         let _serialized = lock_gate(&state.apply_gate);
         let by = author.name(&state);
         switch(&state, id, by)
     })
     .await??;
-    resolve_now(gps_state).await?;
-    Ok(Json(report))
+    Ok(Json(switched.settle(gps_state).await?))
 }
 
-pub(crate) fn switch(
-    state: &AppState,
-    id: i64,
-    by: Option<String>,
-) -> Result<PatchApplyReport, AppError> {
+/// A workspace switch every client heard of, whose graph is not resolved yet. Settling it is the
+/// only way to its report, so no switch skips the greeting that follows it.
+#[must_use]
+pub(crate) struct Switched(PatchApplyReport);
+
+impl Switched {
+    /// Resolves the switched workspace and waits for the parts that follow it, then greets every
+    /// client again with its statuses.
+    pub(crate) async fn settle(self, state: AppState) -> Result<PatchApplyReport, AppError> {
+        resolve_now(state.clone()).await?;
+        state.resolved.caught_up().await;
+        crate::ws::regreet(&state);
+        Ok(self.0)
+    }
+
+    pub(crate) fn report(&self) -> &PatchApplyReport {
+        &self.0
+    }
+}
+
+pub(crate) fn switch(state: &AppState, id: i64, by: Option<String>) -> Result<Switched, AppError> {
     activate(state, id)?;
     let report = bring_up_active(state, id)?;
+    Ok(announce(state, id, by, report))
+}
+
+fn announce(state: &AppState, id: i64, by: Option<String>, report: PatchApplyReport) -> Switched {
     state.engine.emit_event(ServerEvent::WorkspaceSwitched {
         id,
         by,
         report: report.clone(),
     });
-    Ok(report)
+    Switched(report)
 }
 
 pub(crate) fn activate(state: &AppState, id: i64) -> Result<(), AppError> {
@@ -741,7 +900,7 @@ pub(crate) async fn step_history(
             if !before.snapshot.graph.same_topology(&detail.snapshot.graph) {
                 let saved = state.store.workspace_state(id)?;
                 workspace::reconcile(&state, &detail.snapshot.graph, &saved);
-                let report = bring_up(&state, id, &detail.snapshot, &saved)?;
+                let report = bring_up(&state, id, &detail.snapshot, &saved);
                 for refusal in &report.refused {
                     tracing::warn!(
                         workspace = id,
@@ -776,6 +935,7 @@ pub(crate) async fn step_history(
         ),
         (status = 400, description = "Invalid path parameter", body = ApiError),
         (status = 404, description = "Workspace not found", body = ApiError),
+        (status = 409, description = "Not the active workspace", body = ApiError),
     ),
 )]
 pub(super) async fn apply_workspace(
@@ -836,3 +996,6 @@ pub(crate) fn check_channel_node(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

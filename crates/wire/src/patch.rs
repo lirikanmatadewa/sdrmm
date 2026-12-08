@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -5,7 +7,7 @@ use crate::{
     EventOutputNode, GpsNode, MAX_NMEA_BAUD, MAX_NMEA_UPDATE_INTERVAL_MS,
     MAX_POSITION_ENDPOINT_LEN, MIN_NMEA_BAUD, MIN_NMEA_UPDATE_INTERVAL_MS, PositionSource,
     channel::{ChannelDescriptor, ChannelParams},
-    device::{DeviceInfo, RECORDING_DRIVER_ID, SIGGEN_DRIVER_ID, recording_stem_valid},
+    device::{DeviceBackend, DeviceInfo, GENERATOR_PREFIX, recording_stem_valid},
     fusion::TriangulationParams,
     hunt::HuntSweepParams,
     workspace::MAX_NAME_LEN,
@@ -25,14 +27,16 @@ pub use resolve::{
     UnboundReason,
 };
 
-pub const MAX_NODES: usize = 128;
-pub const MAX_EDGES: usize = 256;
+pub const MAX_NODES: usize = 1024;
+pub const MAX_EDGES: usize = 2048;
 pub const MAX_NODE_ID_LEN: usize = 64;
 pub const MAX_COORD: f32 = 100_000.0;
 pub const MAX_NODE_SIZE: f32 = 10_000.0;
 pub const RACK_COLS: u16 = 12;
 pub const RACK_ROWS: u16 = 8;
 pub const MAX_STREAMS: u32 = 16;
+pub const MAX_CHANNELS_PER_RADIO: usize = 64;
+pub const MAX_MONITORS_PER_RADIO: usize = 128;
 
 #[must_use]
 pub fn stream_port(base: &str, index: u32) -> String {
@@ -44,16 +48,26 @@ pub fn stream_port(base: &str, index: u32) -> String {
 }
 
 #[must_use]
-pub fn port_stream(base: &str, name: &str) -> Option<u32> {
+pub fn port_index(base: &str, name: &str, limit: u32) -> Option<u32> {
     if name == base {
         return Some(0);
     }
     let suffix = name.strip_prefix(base)?;
     let n: u32 = suffix.parse().ok()?;
-    if !(2..=MAX_STREAMS).contains(&n) || suffix != n.to_string() {
+    if !(2..=limit).contains(&n) || suffix != n.to_string() {
         return None;
     }
     Some(n - 1)
+}
+
+#[must_use]
+pub fn port_stream(base: &str, name: &str) -> Option<u32> {
+    port_index(base, name, MAX_STREAMS)
+}
+
+#[must_use]
+pub fn port_lane(base: &str, name: &str) -> Option<u32> {
+    port_index(base, name, crate::array::MAX_ARRAY_LANES)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -61,13 +75,14 @@ pub fn port_stream(base: &str, name: &str) -> Option<u32> {
 pub enum NodeCategory {
     Source,
     Channel,
+    Encoder,
     Tool,
     Output,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DeviceRef {
-    pub backend: String,
+    pub backend: DeviceBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,10 +98,49 @@ impl DeviceRef {
                 .is_some_and(|suffix| suffix.starts_with('@'))
         });
         Self {
-            backend: info.driver.clone(),
+            backend: info.driver,
             serial: info.serial.clone(),
             key: (info.serial.is_none() || variant).then(|| info.key.clone()),
         }
+    }
+
+    #[must_use]
+    pub fn is_generator(&self) -> bool {
+        self.backend == DeviceBackend::VIRTUAL
+            && self
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(GENERATOR_PREFIX))
+    }
+
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.backend == DeviceBackend::RECORDING
+    }
+
+    /// A generator belongs to the node that names it, so a copied node opens its own rather than
+    /// fighting the original for one device.
+    #[must_use]
+    pub fn owned_by(self, node_id: &str) -> Self {
+        if !self.is_generator() {
+            return self;
+        }
+        Self {
+            key: Some(generator_key(node_id)),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        !self.is_recording() || self.key.as_deref().is_none_or(recording_stem_valid)
+    }
+
+    /// Whether this names a device to open. A recording pinned without a file is a node waiting
+    /// for the operator to pick one from the library.
+    #[must_use]
+    pub fn opens(&self) -> bool {
+        !self.is_recording() || self.key.is_some()
     }
 
     #[must_use]
@@ -115,6 +169,13 @@ pub struct DeviceNode {
     pub locked_streams: Vec<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_tuning: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "crate::RadioUse::is_receive")]
+    pub radio_use: crate::RadioUse,
+    /// Set by the server, never saved: a wired controller lets this radio rest for now.
+    #[serde(skip)]
+    pub waiting: bool,
 }
 
 impl DeviceNode {
@@ -122,90 +183,58 @@ impl DeviceNode {
     pub fn tuning_locked(&self, stream: u32) -> bool {
         self.locked_streams.contains(&stream)
     }
-}
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct RecordingNode {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recording: Option<String>,
-}
-
-impl RecordingNode {
+    /// What this node uses its radio for: a recording or a generator only receives, and an
+    /// open radio's duplex narrows the setting.
     #[must_use]
-    pub fn valid(&self) -> bool {
-        self.recording.as_deref().is_none_or(recording_stem_valid)
-    }
-
-    #[must_use]
-    pub fn device_ref(&self) -> Option<DeviceRef> {
-        let stem = self
-            .recording
-            .as_deref()
-            .filter(|stem| recording_stem_valid(stem))?;
-        Some(DeviceRef {
-            backend: RECORDING_DRIVER_ID.to_owned(),
-            serial: None,
-            key: Some(stem.to_owned()),
-        })
+    pub fn use_on(&self, duplex: Option<crate::Duplex>) -> crate::RadioUse {
+        let plays = self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.is_recording() || device.is_generator());
+        match duplex {
+            _ if plays => crate::RadioUse::Receive,
+            Some(duplex) => self.radio_use.within(duplex),
+            None => self.radio_use,
+        }
     }
 }
 
 #[must_use]
-pub fn siggen_key(node_id: &str) -> String {
-    node_id.replace(':', "-")
+pub fn generator_key(node_id: &str) -> String {
+    format!("{GENERATOR_PREFIX}{}", node_id.replace(':', "-"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
-pub struct SignalGenNode {
-    pub running: bool,
-}
-
-impl Default for SignalGenNode {
-    fn default() -> Self {
-        Self { running: true }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ChannelNode {
     pub channel_type: String,
     #[serde(default)]
     pub tuning_locked: bool,
+    #[serde(default, skip_serializing_if = "crate::AudioProcessing::is_off")]
+    pub audio: crate::AudioProcessing,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DmrTrunkProtocol {
-    #[default]
-    Auto,
-    CapacityPlus,
-    HyteraXpt,
-    TierThree,
-}
-
-pub const MAX_DMR_SEARCH_RANGES: usize = 8;
-pub const MAX_DMR_SEARCH_CANDIDATES: usize = 512;
-pub const MIN_DMR_SEARCH_STEP_HZ: u64 = 1_250;
-pub const MAX_DMR_CHANNEL_MAP: usize = 512;
-pub const MAX_DMR_PROBES: u8 = 8;
-pub const DEFAULT_DMR_PROBES: u8 = 4;
-pub const MAX_DMR_LOGICAL_CHANNEL: u16 = 4095;
+pub const MAX_TRUNK_SEARCH_RANGES: usize = 8;
+pub const MAX_TRUNK_SEARCH_CANDIDATES: usize = 512;
+pub const MIN_TRUNK_SEARCH_STEP_HZ: u64 = 1_250;
+pub const MAX_TRUNK_CHANNEL_MAP: usize = 512;
+pub const MAX_TRUNK_PROBES: u8 = 8;
+pub const DEFAULT_TRUNK_PROBES: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct DmrSearchRange {
+pub struct TrunkSearchRange {
     pub start_hz: u64,
     pub end_hz: u64,
     pub step_hz: u64,
 }
 
-impl DmrSearchRange {
+impl TrunkSearchRange {
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.step_hz >= MIN_DMR_SEARCH_STEP_HZ
+        self.step_hz >= MIN_TRUNK_SEARCH_STEP_HZ
             && self.start_hz > 0
             && self.end_hz >= self.start_hz
-            && self.candidates() <= MAX_DMR_SEARCH_CANDIDATES
+            && self.candidates() <= MAX_TRUNK_SEARCH_CANDIDATES
     }
 
     #[must_use]
@@ -222,69 +251,125 @@ impl DmrSearchRange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct DmrChannelEntry {
+pub struct TrunkChannelEntry {
     pub lcn: u16,
     pub freq_hz: u64,
 }
 
+pub const MIN_TRUNK_BAND_SPACING_HZ: u64 = 1_250;
+pub const MAX_TRUNK_BAND_SPACING_HZ: u64 = 1_000_000;
+
+/// Channel numbers counted up from a base frequency, as a site's channel plan numbers them:
+/// channel N transmits on `base_hz + N * spacing_hz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TrunkBand {
+    pub base_hz: u64,
+    pub spacing_hz: u64,
+}
+
+impl TrunkBand {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.base_hz > 0
+            && (MIN_TRUNK_BAND_SPACING_HZ..=MAX_TRUNK_BAND_SPACING_HZ).contains(&self.spacing_hz)
+    }
+
+    #[must_use]
+    pub fn frequency(&self, channel: u16) -> u64 {
+        self.base_hz
+            .saturating_add(u64::from(channel).saturating_mul(self.spacing_hz))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct DmrDiscovery {
+pub struct TrunkDiscovery {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ranges: Vec<DmrSearchRange>,
+    pub ranges: Vec<TrunkSearchRange>,
     #[serde(default)]
     pub max_probes: u8,
 }
 
-impl DmrDiscovery {
+impl TrunkDiscovery {
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.ranges.len() <= MAX_DMR_SEARCH_RANGES
-            && self.ranges.iter().all(DmrSearchRange::valid)
-            && self.candidates() <= MAX_DMR_SEARCH_CANDIDATES
-            && self.max_probes <= MAX_DMR_PROBES
+        self.ranges.len() <= MAX_TRUNK_SEARCH_RANGES
+            && self.ranges.iter().all(TrunkSearchRange::valid)
+            && self.candidates() <= MAX_TRUNK_SEARCH_CANDIDATES
+            && self.max_probes <= MAX_TRUNK_PROBES
     }
 
     #[must_use]
     pub fn candidates(&self) -> usize {
-        self.ranges.iter().map(DmrSearchRange::candidates).sum()
+        self.ranges.iter().map(TrunkSearchRange::candidates).sum()
     }
 
     #[must_use]
     pub fn probes(&self) -> u8 {
         if self.max_probes == 0 {
-            DEFAULT_DMR_PROBES
+            DEFAULT_TRUNK_PROBES
         } else {
-            self.max_probes.min(MAX_DMR_PROBES)
+            self.max_probes.min(MAX_TRUNK_PROBES)
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct DmrTrunkNode {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct TrunkNode {
+    /// The decoder the system's control and traffic channels run; empty picks the first
+    /// registered decoder that can trunk.
     #[serde(default)]
-    pub protocol: DmrTrunkProtocol,
+    pub decoder: String,
+    /// A protocol id the decoder declares, or [`crate::AUTO_TRUNK_PROTOCOL`].
+    #[serde(default = "auto_protocol")]
+    pub protocol: String,
     #[serde(default)]
-    pub discovery: DmrDiscovery,
+    pub discovery: TrunkDiscovery,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub channel_map: Vec<DmrChannelEntry>,
+    pub channel_map: Vec<TrunkChannelEntry>,
+    /// Where numbered channels sit when the operator knows the plan; the map's own entries win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<TrunkBand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_hz: Option<u64>,
     #[serde(default)]
     pub ignore_crc: bool,
+    #[serde(default, skip_serializing_if = "crate::TrunkTalkgroups::is_empty")]
+    pub talkgroups: crate::TrunkTalkgroups,
+    /// Voice privacy keys the followed calls are deciphered with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<crate::VoiceKey>,
+    /// The serial port of a DVSI vocoder chip the followed calls play through; unset is blip25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocoder: Option<String>,
+    /// Seconds a followed call's channel stays open after the call ends.
+    #[serde(default = "default_hang_s")]
+    pub hang_s: u32,
+    #[serde(default, skip_serializing_if = "crate::AudioProcessing::is_off")]
+    pub audio: crate::AudioProcessing,
 }
 
-impl DmrTrunkNode {
+fn auto_protocol() -> String {
+    crate::AUTO_TRUNK_PROTOCOL.to_owned()
+}
+
+const fn default_hang_s() -> u32 {
+    crate::trunk::DEFAULT_TRUNK_HANG_S
+}
+
+impl TrunkNode {
     #[must_use]
     pub fn valid(&self) -> bool {
         self.discovery.valid()
-            && self.channel_map.len() <= MAX_DMR_CHANNEL_MAP
-            && self
-                .channel_map
-                .iter()
-                .all(|entry| entry.lcn <= MAX_DMR_LOGICAL_CHANNEL && entry.freq_hz > 0)
+            && self.talkgroups.valid()
+            && self.keys.len() <= crate::MAX_VOICE_KEYS
+            && self.keys.iter().all(crate::VoiceKey::valid)
+            && self.channel_map.len() <= MAX_TRUNK_CHANNEL_MAP
+            && self.channel_map.iter().all(|entry| entry.freq_hz > 0)
+            && self.band.as_ref().is_none_or(TrunkBand::valid)
             && self.control_hz.is_none_or(|hz| hz > 0)
+            && self.hang_s <= crate::trunk::MAX_TRUNK_HANG_S
     }
 }
 
@@ -297,6 +382,17 @@ pub const MAX_SIGNAL_MAP_BANDWIDTH_HZ: u64 = 100_000_000;
 #[serde(default)]
 pub struct RecorderNode {
     pub recording: bool,
+    /// Seconds of a radio's IQ kept in memory ahead of the record button, so a saved file starts
+    /// before the press. Zero records from the press on. Channels wired in record from the press.
+    #[serde(default)]
+    pub pre_roll_s: u32,
+}
+
+impl RecorderNode {
+    #[must_use]
+    pub const fn valid(&self) -> bool {
+        crate::preroll::pre_roll_valid(self.pre_roll_s)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -306,11 +402,90 @@ pub struct AudioRecorderNode {
     pub skip_silence: bool,
 }
 
+pub const MAX_SPEAKER_OUTPUT_LEN: usize = 256;
+
+/// Where a speaker plays and how loud each wire is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct SpeakerNode {
+    /// None for the listener's system default. Devices are kept by name, since a browser salts
+    /// device ids per origin and the app's port changes between runs.
+    pub output: Option<SpeakerOutput>,
+    /// Fader position per wired source node, 0 silent to 1 full. A source not listed plays full.
+    pub volumes: BTreeMap<String, f32>,
+}
+
+/// Decibels a speaker's fader spans from full down to just above silence.
+pub const SPEAKER_VOLUME_RANGE_DB: f32 = 60.0;
+
+/// A bare name is a device of the listener's own machine, as a speaker always stored it.
+/// Unknown fields are refused, so a stray object never falls back to the server's card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SpeakerOutput {
+    Listener(String),
+    /// The server's own sound card: a device by name, or None for the server's default.
+    Server {
+        server: Option<String>,
+    },
+}
+
+impl SpeakerNode {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.output_valid()
+            && self.volumes.len() <= MAX_EDGES
+            && self.volumes.iter().all(|(source, volume)| {
+                !source.is_empty()
+                    && source.len() <= MAX_NODE_ID_LEN
+                    && (0.0..=1.0).contains(volume)
+            })
+    }
+
+    fn output_valid(&self) -> bool {
+        let name = match &self.output {
+            None | Some(SpeakerOutput::Server { server: None }) => return true,
+            Some(SpeakerOutput::Listener(name) | SpeakerOutput::Server { server: Some(name) }) => {
+                name
+            }
+        };
+        !name.is_empty() && name.chars().count() <= MAX_SPEAKER_OUTPUT_LEN
+    }
+
+    /// The server device this speaker plays on, None for the default; absent when it plays on
+    /// the listener's machine.
+    #[must_use]
+    pub fn server_output(&self) -> Option<Option<&str>> {
+        match &self.output {
+            Some(SpeakerOutput::Server { server }) => Some(server.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// Where the fader of the wire from `source` sits.
+    #[must_use]
+    pub fn volume(&self, source: &str) -> f32 {
+        self.volumes.get(source).copied().unwrap_or(1.0)
+    }
+
+    /// The linear gain of the wire from `source`, on the same curve as the browser's fader.
+    #[must_use]
+    pub fn gain(&self, source: &str) -> f32 {
+        let position = self.volume(source).clamp(0.0, 1.0);
+        if position <= 0.0 {
+            return 0.0;
+        }
+        10f32.powf((position - 1.0) * SPEAKER_VOLUME_RANGE_DB / 20.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct SignalMapNode {
     pub offset_hz: i64,
     pub bandwidth_hz: u64,
+    /// The operator started the survey; the server records again after a restart or switch.
+    pub recording: bool,
 }
 
 impl Default for SignalMapNode {
@@ -318,18 +493,26 @@ impl Default for SignalMapNode {
         Self {
             offset_hz: DEFAULT_SIGNAL_MAP_OFFSET_HZ,
             bandwidth_hz: DEFAULT_SIGNAL_MAP_BANDWIDTH_HZ,
+            recording: false,
         }
     }
 }
 
-impl Default for DmrTrunkNode {
+impl Default for TrunkNode {
     fn default() -> Self {
         Self {
-            protocol: DmrTrunkProtocol::Auto,
-            discovery: DmrDiscovery::default(),
+            decoder: String::new(),
+            protocol: auto_protocol(),
+            discovery: TrunkDiscovery::default(),
             channel_map: Vec::new(),
+            band: None,
             control_hz: None,
             ignore_crc: false,
+            talkgroups: crate::TrunkTalkgroups::default(),
+            keys: Vec::new(),
+            vocoder: None,
+            hang_s: default_hang_s(),
+            audio: crate::AudioProcessing::default(),
         }
     }
 }
@@ -340,6 +523,9 @@ pub struct HuntNode {
     pub clicks: bool,
     #[serde(default)]
     pub sweep: HuntSweepParams,
+    /// The operator started the hunt; the server keeps it going across restarts and switches.
+    #[serde(default)]
+    pub running: bool,
 }
 
 const fn default_clicks() -> bool {
@@ -351,6 +537,7 @@ impl Default for HuntNode {
         Self {
             clicks: default_clicks(),
             sweep: HuntSweepParams::default(),
+            running: false,
         }
     }
 }
@@ -359,12 +546,17 @@ impl Default for HuntNode {
 pub struct DecoderLogNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<crate::LogGroupKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ScannerNode {
     #[serde(default)]
     pub settings: crate::ScanSettings,
+    /// The operator started the scan; the server keeps it going across restarts and switches.
+    #[serde(default)]
+    pub running: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -377,14 +569,39 @@ impl NodeBody {
     #[must_use]
     pub fn device_ref(&self, node_id: &str) -> Option<DeviceRef> {
         match self {
-            Self::Device(device) => device.device.clone(),
-            Self::Recording(recording) => recording.device_ref(),
-            Self::SignalGen(generator) => generator.running.then(|| DeviceRef {
-                backend: SIGGEN_DRIVER_ID.to_owned(),
-                serial: None,
-                key: Some(siggen_key(node_id)),
-            }),
+            Self::Device(device) => device
+                .device
+                .clone()
+                .filter(|pinned| {
+                    !device.stopped && !device.waiting && pinned.valid() && pinned.opens()
+                })
+                .map(|pinned| pinned.owned_by(node_id)),
             _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn stopped(&self) -> bool {
+        match self {
+            Self::Device(device) => device.stopped && device.device.is_some(),
+            _ => false,
+        }
+    }
+
+    const fn rest(&mut self) {
+        match self {
+            Self::Device(device) => device.waiting = true,
+            Self::Recorder(RecorderNode { recording, .. })
+            | Self::AudioRecorder(AudioRecorderNode { recording, .. }) => *recording = false,
+            _ => {}
+        }
+    }
+
+    #[must_use]
+    pub const fn waiting(&self) -> bool {
+        match self {
+            Self::Device(device) => device.waiting && !device.stopped && device.device.is_some(),
+            _ => false,
         }
     }
 }
@@ -461,7 +678,6 @@ pub enum PatchError {
     DuplicateNode(String),
     Label(String),
     Geometry(String),
-    Backend(String),
     Gps(String),
     ChannelType(String),
     NodeSettings(String),
@@ -491,9 +707,13 @@ impl std::fmt::Display for PatchError {
             Self::TooManyEdges => write!(f, "too many edges (max {MAX_EDGES})"),
             Self::NodeId(id) => write!(f, "invalid node id {id:?}"),
             Self::DuplicateNode(id) => write!(f, "duplicate node id {id}"),
-            Self::Label(id) => write!(f, "label of node {id} is longer than {MAX_NAME_LEN}"),
+            Self::Label(id) => {
+                write!(
+                    f,
+                    "label of node {id} must be 1..={MAX_NAME_LEN} characters"
+                )
+            }
             Self::Geometry(id) => write!(f, "node {id} sits outside the canvas bounds"),
-            Self::Backend(id) => write!(f, "node {id} names no backend"),
             Self::Gps(reason) => write!(f, "invalid GPS source: {reason}"),
             Self::ChannelType(ty) => write!(f, "unknown channel type {ty:?}"),
             Self::NodeSettings(id) => write!(f, "invalid settings for node {id}"),
@@ -536,6 +756,16 @@ impl PatchGraph {
         self.nodes.iter().find(|node| node.id == id)
     }
 
+    /// The node whose Audio FX chain the listeners of `source` hear through: the source itself
+    /// while its chain is on.
+    #[must_use]
+    pub fn audio_fx(&self, source: &str) -> Option<String> {
+        self.node(source)
+            .and_then(|node| node.body.audio_chain())
+            .is_some_and(crate::AudioProcessing::is_active)
+            .then(|| source.to_owned())
+    }
+
     pub fn device_nodes(&self) -> impl Iterator<Item = &PatchNode> {
         self.nodes.iter().filter(|node| node.body.opens_device())
     }
@@ -545,11 +775,30 @@ impl PatchGraph {
         self.edges
             .iter()
             .filter(|edge| edge.to.node == array)
-            .filter_map(|edge| port_stream(ARRAY_LANE_PORT, &edge.to.port))
+            .filter_map(|edge| port_lane(ARRAY_LANE_PORT, &edge.to.port))
             .filter_map(|lane| usize::try_from(lane).ok())
             .map(|lane| lane + 1)
             .max()
             .unwrap_or(0)
+    }
+
+    /// The patch as the server runs it: a radio or recorder with a wired run input rests unless
+    /// `held(node, controller)` says one of its controllers holds it on.
+    #[must_use]
+    pub fn rested(&self, held: impl Fn(&str, &str) -> bool) -> Self {
+        let mut out = self.clone();
+        for node in &mut out.nodes {
+            let mut controllers = self
+                .edges
+                .iter()
+                .filter(|edge| edge.to.node == node.id && edge.to.port == CONTROL_PORT)
+                .map(|edge| edge.from.node.as_str())
+                .peekable();
+            if controllers.peek().is_some() && !controllers.any(|from| held(&node.id, from)) {
+                node.body.rest();
+            }
+        }
+        out
     }
 
     pub fn settle_arrays(&mut self) -> bool {

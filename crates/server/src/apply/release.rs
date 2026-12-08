@@ -1,16 +1,17 @@
-use sdrmm_wire::{
-    NodeBody, PatchGraph, PatchRefusal, StateSnapshot, TimeMachineAction, TimeMachineNode,
-};
+use sdrmm_engine::EngineError;
+use sdrmm_wire::{NetworkExportStatus, NodeBody, PatchGraph, PatchRefusal, StateSnapshot};
 
-use crate::{AppState, resolved::Resolved, workspace};
+use crate::{AppState, recorders, resolved::Resolved, workspace};
 
 pub(crate) fn release(
     state: &AppState,
     before: &PatchGraph,
     after: &PatchGraph,
 ) -> Vec<PatchRefusal> {
+    let (before, after) = (&state.runs.gated(before), &state.runs.gated(after));
     let snapshot = state.engine.snapshot();
     let mut refused = close_dropped_radios(state, &snapshot, before, after);
+    refused.extend(super::settle_uses(state, after));
     refused.extend(stop_dropped_captures(state, &snapshot, before, after));
     refused.extend(close_dropped_channels(state, &snapshot, before, after));
     if !before.same_topology(after) {
@@ -55,6 +56,33 @@ fn close_dropped_channels(
     refused
 }
 
+pub(crate) fn drops_radio(state: &AppState, before: &PatchGraph, after: &PatchGraph) -> bool {
+    let (before, after) = (state.runs.gated(before), state.runs.gated(after));
+    !dropped_radios(&state.engine.snapshot(), &before, &after).is_empty()
+}
+
+fn dropped_radios(
+    snapshot: &StateSnapshot,
+    before: &PatchGraph,
+    after: &PatchGraph,
+) -> Vec<(String, u32)> {
+    workspace::bind_devices(before, snapshot)
+        .into_iter()
+        .filter(|(node, device_set)| {
+            snapshot
+                .device_sets
+                .iter()
+                .find(|set| set.id == *device_set)
+                .is_some_and(|set| {
+                    !after
+                        .node(node)
+                        .and_then(|kept| kept.body.device_ref(&kept.id))
+                        .is_some_and(|reference| reference.matches(&set.device))
+                })
+        })
+        .collect()
+}
+
 fn close_dropped_radios(
     state: &AppState,
     snapshot: &StateSnapshot,
@@ -62,17 +90,7 @@ fn close_dropped_radios(
     after: &PatchGraph,
 ) -> Vec<PatchRefusal> {
     let mut refused = Vec::new();
-    for (node, device_set) in workspace::bind_devices(before, snapshot) {
-        let Some(set) = snapshot.device_sets.iter().find(|set| set.id == device_set) else {
-            continue;
-        };
-        let held = after
-            .node(&node)
-            .and_then(|kept| kept.body.device_ref(&kept.id))
-            .is_some_and(|reference| reference.matches(&set.device));
-        if held {
-            continue;
-        }
+    for (node, device_set) in dropped_radios(snapshot, before, after) {
         if let Err(err) = state.engine.remove_device_set(device_set) {
             refused.push(PatchRefusal {
                 node,
@@ -92,35 +110,24 @@ fn stop_dropped_captures(
     let dropped = |node: &str| before.node(node).is_some() && after.node(node).is_none();
     let engine = &state.engine;
     let mut refused = Vec::new();
-    let mut note = |node: &str, result: Result<(), sdrmm_engine::EngineError>| {
-        if let Err(err) = result {
-            refused.push(PatchRefusal {
-                node: node.to_owned(),
-                reason: format!("could not stop: {err}"),
-            });
-        }
+    let mut note = |node: &str, stopped: Result<NetworkExportStatus, EngineError>| match stopped {
+        Ok(stopped) => recorders::export_stopped(engine, &stopped),
+        Err(err) => refused.push(PatchRefusal {
+            node: node.to_owned(),
+            reason: format!("could not stop: {err}"),
+        }),
     };
     for set in &snapshot.device_sets {
         if let Some(export) = set.network_export.as_ref().filter(|e| dropped(&e.node)) {
             note(
                 &export.node,
-                engine.stop_network_export(set.id, &export.node).map(drop),
+                engine.stop_network_export(set.id, &export.node),
             );
-        }
-        if let Some(history) = set.time_machine.as_ref().filter(|h| dropped(&h.node)) {
-            let stopped = engine.control_time_machine(
-                set.id,
-                history.node.clone(),
-                history.stream,
-                TimeMachineAction::Disarm,
-                TimeMachineNode::default(),
-            );
-            note(&history.node, stopped.map(drop));
         }
         for channel in &set.channels {
             if let Some(export) = channel.network_export.as_ref().filter(|e| dropped(&e.node)) {
                 let stopped = engine.stop_channel_network_export(set.id, channel.id, &export.node);
-                note(&export.node, stopped.map(drop));
+                note(&export.node, stopped);
             }
         }
     }

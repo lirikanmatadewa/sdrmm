@@ -3,18 +3,21 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    thread::JoinHandle,
     time::Duration,
 };
 
 use num_complex::Complex;
 use rtrb::{Consumer, Producer, RingBuffer};
-use sdrmm_channels::array_processor::MAX_LANES;
-use sdrmm_device::lock;
+use sdrmm_array::MAX_LANES;
+use sdrmm_device::{Latency, Stop, lock};
 use sdrmm_recorder::CollectionWriter;
 use sdrmm_wire::ArrayRecordingStatus;
 
-use crate::EngineError;
+use crate::{
+    EngineError,
+    armed::{Armed, Writer},
+    recording::{ArmedTake, Take},
+};
 
 pub(crate) const RECORD_SECONDS: f64 = 0.5;
 pub(crate) const RECORD_NOTES: usize = 256;
@@ -54,7 +57,7 @@ pub(crate) struct RecordTap {
 
 impl RecordTap {
     pub(crate) fn push(&mut self, raw: &[&[Complex<f32>]], index: u64, notes: &[RecordNote]) {
-        let count = raw.first().map_or(0, |lane| lane.len());
+        let count = raw.iter().map(|lane| lane.len()).min().unwrap_or(0);
         if count == 0 {
             return;
         }
@@ -71,19 +74,22 @@ impl RecordTap {
         }
         self.next = Some(index + count as u64);
         let room = self.lanes.iter().map(Producer::slots).min().unwrap_or(0);
-        if room < count || raw.len() != self.lanes.len() {
-            self.shared
-                .dropped
-                .fetch_add(count as u64, Ordering::Relaxed);
-            self.note(RecordNote::Gap {
-                at: index,
-                missing: count as u64,
-            });
-            return;
+        if room < count || raw.len() != self.lanes.len() || !self.push_all(raw, count) {
+            self.missed(index, count as u64);
         }
+    }
+
+    fn push_all(&mut self, raw: &[&[Complex<f32>]], count: usize) -> bool {
+        let mut taken = 0;
         for (lane, samples) in self.lanes.iter_mut().zip(raw) {
-            let _ = lane.push_entire_slice(samples);
+            taken += usize::from(lane.push_entire_slice(&samples[..count]).is_ok());
         }
+        taken == self.lanes.len()
+    }
+
+    fn missed(&mut self, at: u64, missing: u64) {
+        self.shared.dropped.fetch_add(missing, Ordering::Relaxed);
+        self.note(RecordNote::Gap { at, missing });
     }
 
     pub(crate) fn next(&self) -> Option<u64> {
@@ -130,43 +136,17 @@ pub(crate) fn record_tap(lanes: usize, sample_rate: f64) -> (Box<RecordTap>, Rec
     )
 }
 
-pub(crate) struct ArrayRecording {
-    stem: String,
-    started_at: String,
-    shared: Arc<RecordShared>,
-    writer: Option<JoinHandle<()>>,
-}
+/// An array take, whose writer drains the tap's lanes into one collection.
+pub(crate) type ArrayRecording = Take<RecordShared>;
 
-impl ArrayRecording {
-    pub(crate) fn start(
-        name: String,
-        stem: String,
-        started_at: String,
-        writer: CollectionWriter,
-        tap: &RecordTap,
-        reader: RecordReader,
-    ) -> Result<Self, EngineError> {
-        let shared = tap.shared.clone();
-        let worker_shared = shared.clone();
-        let handle = std::thread::Builder::new()
-            .name(name)
-            .spawn(move || write_loop(writer, reader, &worker_shared))
-            .map_err(|error| EngineError::Recording(format!("start array recorder: {error}")))?;
-        Ok(Self {
-            stem,
-            started_at,
-            shared,
-            writer: Some(handle),
-        })
-    }
-
+impl Take<RecordShared> {
     pub(crate) fn status(&self) -> ArrayRecordingStatus {
         let lost = self.shared.notes_lost.load(Ordering::Relaxed);
         let error = lock(&self.shared.error)
             .clone()
             .or_else(|| (lost > 0).then(|| format!("{lost} recording marks lost")));
         ArrayRecordingStatus {
-            stem: self.stem.clone(),
+            stem: self.file.clone(),
             started_at: self.started_at.clone(),
             samples: self.shared.samples.load(Ordering::Relaxed),
             dropped: self.shared.dropped.load(Ordering::Relaxed),
@@ -174,24 +154,40 @@ impl ArrayRecording {
         }
     }
 
-    pub(crate) fn finish(mut self) -> ArrayRecordingStatus {
-        if let Some(writer) = self.writer.take()
-            && writer.join().is_err()
-        {
-            *lock(&self.shared.error) = Some("array recorder panicked".to_owned());
-        }
+    /// Waits for the collection to close: call it once the tap is gone.
+    pub(crate) fn close(mut self) -> ArrayRecordingStatus {
+        self.finish();
         self.status()
     }
 }
 
-impl Drop for ArrayRecording {
-    fn drop(&mut self) {
-        if let Some(writer) = self.writer.take()
-            && writer.join().is_err()
-        {
-            tracing::error!("array recorder panicked");
-        }
-    }
+/// Starts the writer of an array take whose collection `writer` already claimed on disk.
+pub(crate) fn arm(
+    thread: String,
+    started_at: jiff::Timestamp,
+    writer: CollectionWriter,
+    sample_rate: f64,
+) -> Result<ArmedTake<Box<RecordTap>, RecordShared>, EngineError> {
+    let files = writer.files();
+    let path = writer.stem().to_path_buf();
+    let file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let (tap, reader) = record_tap(writer.lanes(), sample_rate);
+    let shared = tap.shared.clone();
+    let (writing, failed) = (shared.clone(), shared.clone());
+    let armed = Armed::writing(tap, files, || {
+        Writer::spawn(
+            thread,
+            Latency::Ordinary,
+            move |fault| *lock(&failed.error) = Some(fault),
+            move |stop| write_loop(writer, reader, &writing, &stop),
+        )
+        .map_err(|error| EngineError::Recording(format!("start array recorder: {error}")))
+    })?;
+    Ok(ArmedTake::new(armed, path, file, started_at, shared))
 }
 
 struct Cursor {
@@ -200,7 +196,12 @@ struct Cursor {
     chunk: Vec<Vec<Complex<f32>>>,
 }
 
-fn write_loop(mut writer: CollectionWriter, mut reader: RecordReader, shared: &RecordShared) {
+fn write_loop(
+    mut writer: CollectionWriter,
+    mut reader: RecordReader,
+    shared: &RecordShared,
+    stop: &Stop,
+) {
     let lanes = reader.lanes.len();
     let mut cursor = Cursor {
         position: None,
@@ -216,10 +217,9 @@ fn write_loop(mut writer: CollectionWriter, mut reader: RecordReader, shared: &R
                 let done = reader.notes.is_abandoned()
                     && reader.notes.is_empty()
                     && reader.lanes.iter().all(Consumer::is_empty);
-                if done {
+                if done || !stop.sleep(IDLE) {
                     break;
                 }
-                std::thread::sleep(IDLE);
             }
             Err(error) => {
                 *lock(&shared.error) = Some(error);

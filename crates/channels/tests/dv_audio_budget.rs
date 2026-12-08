@@ -7,8 +7,11 @@ use std::{
 };
 
 use num_complex::Complex;
-use sdrmm_channels::{ChannelCtx, ChannelOutputs, ChannelRx, DmrChannel};
-use sdrmm_wire::{ChannelParams, ChannelSettings, DmrParams};
+use sdrmm_channels::DmrChannel;
+use sdrmm_channels::DmrParams;
+use sdrmm_decoder::NativeChannel;
+use sdrmm_decoder::{Channel, ChannelCtx, ChannelOutputs};
+use sdrmm_wire::{ChannelParams, ChannelSettings};
 
 const AIR_RATE_HZ: f64 = 48_000.0;
 
@@ -22,8 +25,10 @@ static COUNTING: AtomicBool = AtomicBool::new(false);
 
 struct Counting;
 
-// SAFETY: every call forwards to the system allocator unchanged; the counters are a side effect
-// and the returned pointer is whatever the system produced.
+/// # Safety
+///
+/// Every call forwards to the system allocator unchanged; the counters are a side effect and
+/// the returned pointer is whatever the system produced.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING.load(Ordering::Relaxed) {
@@ -57,12 +62,10 @@ fn recorded_call() -> Vec<Complex<f32>> {
 
 fn channel() -> DmrChannel {
     DmrChannel::new(
-        ChannelCtx {
-            input_rate: AIR_RATE_HZ,
-        },
+        ChannelCtx::at(AIR_RATE_HZ),
         ChannelSettings {
-            params: ChannelParams::Dmr(DmrParams::default()),
-            ..ChannelSettings::default_for("dmr").unwrap()
+            params: ChannelParams::new("dmr", &DmrParams::default()).expect("dmr settings"),
+            ..sdrmm_decoder::default_settings("dmr").unwrap()
         },
     )
     .unwrap()
@@ -114,4 +117,10 @@ fn a_decoded_call_stays_inside_its_real_time_and_allocation_budget() {
         "{bytes:.0} allocated bytes per second of air, budget {MAX_ALLOC_BYTES_PER_SECOND:.0}; \
          a filter bank or table is being rebuilt instead of reset"
     );
+}
+
+/// Every test in this binary runs against the built-in decoders, installed once before main.
+#[ctor::ctor(unsafe)]
+fn install_for_tests() {
+    sdrmm_channels::builtin::install();
 }

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
@@ -57,7 +57,7 @@ const CHECKER: &str = "xtask/src/units.rs";
 pub(crate) fn check(root: &Path) -> Result<()> {
     let mut offences = Vec::new();
     for directory in DIRECTORIES {
-        for source in sources(&root.join(directory))? {
+        for source in crate::sources::files(&root.join(directory), EXTENSIONS)? {
             let relative = source.strip_prefix(root).unwrap_or(&source).to_owned();
             if relative.ends_with(CHECKER) {
                 continue;
@@ -134,24 +134,6 @@ fn literals(line: &str) -> Vec<&str> {
     out
 }
 
-fn sources(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let path = entry
-            .with_context(|| format!("read {}", dir.display()))?
-            .path();
-        if path.is_dir() {
-            out.extend(sources(&path)?);
-        } else if path
-            .extension()
-            .is_some_and(|e| EXTENSIONS.iter().any(|allowed| e == *allowed))
-        {
-            out.push(path);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,7 +148,7 @@ mod tests {
     #[test]
     fn a_rate_spelled_in_samples_per_second_the_si_way_passes() {
         assert!(offences(r#"format!("{rate} MS/s")"#).is_empty());
-        assert!(offences(r#"`${formatSampleRate(rate)}`"#).is_empty());
+        assert!(offences(r"`${formatSampleRate(rate)}`").is_empty());
         assert!(offences(r#"format!("{hz} kHz · {snr} dB · {rate} kbit/s")"#).is_empty());
     }
 
@@ -182,8 +164,8 @@ mod tests {
 
     #[test]
     fn a_unit_token_that_is_not_a_reading_is_left_alone() {
-        assert!(offences(r#"let msps = throughput();"#).is_empty());
-        assert!(offences(r#"const SPS: usize = 8;"#).is_empty());
+        assert!(offences(r"let msps = throughput();").is_empty());
+        assert!(offences(r"const SPS: usize = 8;").is_empty());
         assert!(offences(r#"match unit { "khz" => 1e3, "mhz" => 1e6 }"#).is_empty());
         assert!(offences(r#""samples per second""#).is_empty());
         assert!(offences(r#""bitrate_kbps""#).is_empty());

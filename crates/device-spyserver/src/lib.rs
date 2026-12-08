@@ -9,7 +9,7 @@ use sdrmm_device::{
     net::{Adopted, CONNECT_TIMEOUT, Connection, Endpoint, Read},
     single_rx_sink,
 };
-use sdrmm_wire::{Capabilities, DeviceInfo as WireDeviceInfo, DeviceSettings};
+use sdrmm_wire::{Capabilities, DeviceBackend, DeviceInfo as WireDeviceInfo, DeviceSettings};
 
 use crate::{
     caps::Remote,
@@ -21,12 +21,14 @@ use crate::{
 };
 
 mod caps;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod proto;
 mod stream;
 
-const DRIVER_ID: &str = "spyserver";
+const DRIVER_ID: DeviceBackend = DeviceBackend::SPYSERVER;
 
-const CLIENT_NAME: &str = "SDR--";
+const CLIENT_NAME: &str = "SDRmm";
 
 #[derive(Debug, Default)]
 pub struct SpyServerDriver {
@@ -42,7 +44,7 @@ impl SpyServerDriver {
 
 fn device_info(endpoint: &Endpoint) -> WireDeviceInfo {
     WireDeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key: endpoint.to_string(),
         label: format!("SpyServer {endpoint}"),
         serial: None,
@@ -51,8 +53,13 @@ fn device_info(endpoint: &Endpoint) -> WireDeviceInfo {
 }
 
 impl DeviceDriver for SpyServerDriver {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         DRIVER_ID
+    }
+
+    fn spec(&self) -> sdrmm_wire::BackendSpec {
+        sdrmm_wire::BackendSpec::new(DRIVER_ID, "SpyServer", sdrmm_wire::BackendReach::Network)
+            .address_hint("192.168.1.5:5555")
     }
 
     fn probe(&self) -> Vec<WireDeviceInfo> {
@@ -73,6 +80,14 @@ impl DeviceDriver for SpyServerDriver {
             return None;
         }
         Some(device_info(&endpoint))
+    }
+
+    fn adopted(&self) -> Vec<String> {
+        self.adopted.keys()
+    }
+
+    fn forget(&self, key: &str) -> bool {
+        self.adopted.forget(key)
     }
 }
 
@@ -139,6 +154,7 @@ fn connect(endpoint: &Endpoint) -> Result<(Connection, DeviceInfo, ClientSync), 
 struct SpyRadio {
     endpoint: Endpoint,
     info: DeviceInfo,
+    handshook: Mutex<Option<Arc<Connection>>>,
     connection: Mutex<Option<Arc<Connection>>>,
     remote: Mutex<Remote>,
     coding: Coding,
@@ -155,25 +171,33 @@ impl SpyRadio {
         }
         Ok(())
     }
+
+    fn link(&self) -> Result<Arc<Connection>, DeviceError> {
+        let handshook = lock(&self.handshook).take();
+        if let Some(connection) = handshook {
+            return Ok(connection);
+        }
+        Ok(Arc::new(connect(&self.endpoint)?.0))
+    }
+
+    fn replay(&self, connection: &Connection, remote: &Remote) -> Result<(), DeviceError> {
+        for (target, value) in remote.replay(self.info) {
+            connection.send(&setting(target, value))?;
+        }
+        Ok(())
+    }
 }
 
 impl CaptureRadio for SpyRadio {
     type Stream = SpyStream;
 
     fn arm(&self) -> Result<SpyStream, DeviceError> {
-        let (connection, _, sync) = connect(&self.endpoint)?;
-        let connection = Arc::new(connection);
+        let connection = self.link()?;
         let remote = lock(&self.remote);
-        for (target, value) in remote.replay(self.info) {
-            connection.send(&setting(target, value))?;
-        }
+        self.replay(&connection, &remote)?;
         *lock(&self.connection) = Some(connection.clone());
         drop(remote);
-        tracing::debug!(
-            endpoint = %self.endpoint,
-            can_control = sync.can_control,
-            "SpyServer stream armed"
-        );
+        tracing::debug!(endpoint = %self.endpoint, "SpyServer stream armed");
         Ok(SpyStream::new(
             connection,
             self.pool.clone(),
@@ -182,7 +206,12 @@ impl CaptureRadio for SpyRadio {
     }
 
     fn disarm(&self) {
-        if let Some(connection) = lock(&self.connection).take() {
+        let handshook = lock(&self.handshook).take();
+        if let Some(connection) = handshook {
+            connection.close();
+        }
+        let streaming = lock(&self.connection).take();
+        if let Some(connection) = streaming {
             let _ = connection.send(&setting(Setting::StreamingEnabled, 0));
             connection.close();
         }
@@ -199,7 +228,6 @@ pub struct SpyServerDevice {
 impl SpyServerDevice {
     fn open(endpoint: Endpoint) -> Result<Self, DeviceError> {
         let (connection, info, sync) = connect(&endpoint)?;
-        connection.close();
         let formats = match IqFormat::forced(info.forced_iq_format)? {
             Some(forced) => vec![forced],
             None => vec![IqFormat::Uint8, IqFormat::Int16, IqFormat::Float32],
@@ -229,6 +257,7 @@ impl SpyServerDevice {
             radio: Arc::new(SpyRadio {
                 endpoint,
                 info,
+                handshook: Mutex::new(Some(Arc::new(connection))),
                 connection: Mutex::new(None),
                 remote: Mutex::new(remote),
                 coding: Coding::default(),
@@ -262,7 +291,7 @@ impl SdrDevice for SpyServerDevice {
             self.radio.clone(),
             SpyConverter::new(self.radio.coding.clone()),
             single_rx_sink(sinks)?,
-            CaptureConfig::new("sdrmm-spyserver-rx", DRIVER_ID)
+            CaptureConfig::new("sdrmm-spyserver-rx", DRIVER_ID.as_str())
                 .with_sample_rate(self.settings.sample_rate),
         )
     }

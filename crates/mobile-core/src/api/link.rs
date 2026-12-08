@@ -11,6 +11,10 @@ use crate::{
 
 #[uniffi::export]
 impl MobileCore {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "uniffi exports take owned values"
+    )]
     pub fn update_hosts(&self, server_id: String, hosts: Vec<String>) -> Result<(), CoreError> {
         if let Some(bad) = hosts.iter().find(|host| !phone::valid_pair_host(host)) {
             return Err(CoreError::InvalidLink {
@@ -152,7 +156,7 @@ mod tests {
                 ("GET", "/api/about") => StubResponse::json(
                     200,
                     &AboutResponse {
-                        name: "SDR--".to_owned(),
+                        name: "SDRmm".to_owned(),
                         version: "0.9.0".to_owned(),
                         protocol: API_PROTOCOL,
                         server_id: testing::SERVER_ID.to_owned(),
@@ -294,7 +298,7 @@ mod tests {
                 message: "Not a control of this mission".to_owned()
             })
         );
-        let now = crate::pose::now_ms();
+        let now = crate::clock::PhoneClock::system().now_ms();
         core.push_location(LocationSample {
             t_unix_ms: now,
             lat: 52.52,
@@ -413,7 +417,7 @@ mod tests {
             &record.key(),
             Ok(serde_json::to_vec(&ServerRecord {
                 hosts: full.clone(),
-                ..record.clone()
+                ..record
             })
             .expect("json")),
         );

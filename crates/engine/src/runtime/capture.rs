@@ -1,22 +1,23 @@
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
-    },
-    thread::JoinHandle,
+    sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
     time::Duration,
 };
 
 use arc_swap::ArcSwap;
 use num_complex::Complex;
-use sdrmm_device::{DeviceError, MarkPoster, RxSink, SdrDevice, SinkItem, SweepPlan, SweepSink};
-use sdrmm_wire::{DeviceSettings, MAX_STREAMS, StreamScope, array::MAX_VIRTUAL_LANES};
+use sdrmm_device::{
+    DeviceError, LaneEvent, LaneMark, Latency, MarkPoster, RxSink, SdrDevice, SinkItem, Supervised,
+    SweepPlan, SweepSink,
+};
+use sdrmm_wire::{
+    DeviceSettings, MAX_STREAMS, SpectrumOverlap, StreamScope, array::MAX_VIRTUAL_LANES,
+};
 use tokio::sync::broadcast;
 
 use super::{
-    DspCommand, DspMeta, SpectrumSnapshot, Waker,
+    BackgroundSpectrum, DspCommand, DspMeta, OverlapClaim, ScanPaceClaim, SpectrumSnapshot,
+    SpectrumTap, Waker,
     clip::ClipMeter,
     retire::Reclaimer,
     spectrum_size,
@@ -29,11 +30,12 @@ use crate::{
     spectrum::{SpectrumFrame, SpectrumPlan, cpu_analyzer},
 };
 
-pub(crate) const RING_SECONDS: f64 = 0.1;
-const LIVE_MAX_AGE: Duration = Duration::from_millis(100);
+/// Long enough that a decoder working in bursts, as DVB-T2 does once a frame, never makes a
+/// live radio drop samples.
+pub(crate) const RING_SECONDS: f64 = 0.2;
+const LIVE_MAX_AGE: Duration = Duration::from_millis(200);
 const RING_MIN: usize = 1 << 17;
 const RING_MAX: usize = 1 << 25;
-const SPECTRUM_TAP_SLOTS: usize = 8;
 const SWEEP_FFT_SIZE: usize = 4_096;
 
 pub(crate) fn ring_capacity(sample_rate: f64) -> usize {
@@ -50,16 +52,28 @@ fn max_age_for(device: &dyn SdrDevice) -> Duration {
 
 type FatalReport = Box<dyn FnOnce(DeviceError) + Send>;
 
+/// Where the first fault of a running radio goes, from its stream or from a lane's DSP thread.
+type Fatal = Arc<Mutex<Option<FatalReport>>>;
+
+fn report_fatal(fatal: &Fatal, error: DeviceError) {
+    let report = fatal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(report) = report {
+        report(error);
+    }
+}
+
 struct Lane {
     meta: Arc<ArcSwap<DspMeta>>,
-    spectrum_tx: broadcast::Sender<SpectrumSnapshot>,
+    spectrum_tx: SpectrumTap,
     cmd_tx: mpsc::Sender<DspCommand>,
     overruns: Arc<AtomicU64>,
     stalled_us: Arc<AtomicU64>,
     clip: Arc<ClipMeter>,
     waker: Arc<Waker>,
-    stop: Arc<AtomicBool>,
-    dsp: Option<JoinHandle<()>>,
+    dsp: Option<Supervised>,
     capture_metrics: Arc<crate::metrics::QueueMetrics>,
     spectrum_metrics: Arc<crate::metrics::QueueMetrics>,
 }
@@ -67,7 +81,7 @@ struct Lane {
 impl Lane {
     fn new(
         meta: DspMeta,
-        spectrum_tx: broadcast::Sender<SpectrumSnapshot>,
+        spectrum_tx: SpectrumTap,
         cmd_tx: mpsc::Sender<DspCommand>,
         capture_metrics: Arc<crate::metrics::QueueMetrics>,
     ) -> Self {
@@ -79,7 +93,6 @@ impl Lane {
             stalled_us: Arc::new(AtomicU64::new(0)),
             clip: Arc::new(ClipMeter::default()),
             waker: Arc::new(Waker::default()),
-            stop: Arc::new(AtomicBool::new(false)),
             dsp: None,
             capture_metrics,
             spectrum_metrics: Arc::new(crate::metrics::QueueMetrics::default()),
@@ -101,6 +114,8 @@ impl Lane {
         }));
     }
 
+    /// Starts the lane's DSP thread. If it panics, the radio faults with what it said, and the
+    /// panic is filed too, so it stays shown once the radio is reattached.
     fn spawn(
         &mut self,
         name: String,
@@ -108,16 +123,15 @@ impl Lane {
         commands: mpsc::Receiver<DspCommand>,
         plan: &SpectrumPlan,
         max_age: Duration,
+        fatal: Fatal,
     ) -> Result<(), DeviceError> {
         let analyzer = plan.analyzer();
-        let shared = LaneShared {
-            meta: self.meta.clone(),
-            stop: self.stop.clone(),
-            stalled_us: self.stalled_us.clone(),
-            waker: self.waker.clone(),
-            max_age,
-            spectrum_size: plan.size(),
-        };
+        let (meta, stalled_us, waker) = (
+            self.meta.clone(),
+            self.stalled_us.clone(),
+            self.waker.clone(),
+        );
+        let spectrum_size = plan.size();
         let publisher = SpectrumPublisher::with_metrics(
             self.spectrum_tx.clone(),
             plan.size(),
@@ -126,10 +140,23 @@ impl Lane {
         .map_err(|error| DeviceError::Io(format!("start spectrum publisher: {error}")))?;
         let retirement = Reclaimer::new(super::worker::Retired::release)
             .map_err(|error| DeviceError::Io(format!("start retirement worker: {error}")))?;
-        let handle = std::thread::Builder::new()
-            .name(name)
-            .spawn(move || {
-                sdrmm_device::schedule::claim(sdrmm_device::Latency::Critical);
+        let filed = crate::supervise::reported(&name);
+        let thread = Supervised::spawn(
+            name,
+            Latency::Critical,
+            move |fault| {
+                filed(fault.clone());
+                report_fatal(&fatal, DeviceError::Io(fault));
+            },
+            move |stop| {
+                let shared = LaneShared {
+                    meta,
+                    stop,
+                    stalled_us,
+                    waker,
+                    max_age,
+                    spectrum_size,
+                };
                 shared.waker.adopt_current();
                 dsp_loop(
                     &mut consumer,
@@ -139,24 +166,22 @@ impl Lane {
                     publisher,
                     retirement,
                 );
-            })
-            .map_err(|error| DeviceError::Io(format!("spawn dsp thread: {error}")))?;
-        self.dsp = Some(handle);
+            },
+        )?;
+        self.dsp = Some(thread);
         Ok(())
     }
 
     fn halt(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.signal();
         self.waker.wake();
-        if let Some(handle) = self.dsp.take()
-            && handle.join().is_err()
-        {
-            tracing::error!("a dsp thread panicked");
-        }
+        drop(self.dsp.take());
     }
 
     fn signal(&self) {
-        self.stop.store(true, Ordering::Release);
+        if let Some(dsp) = &self.dsp {
+            dsp.signal_stop();
+        }
     }
 }
 
@@ -207,12 +232,15 @@ impl VirtualLaneSink {
 pub struct CaptureRuntime {
     device: Option<Box<dyn SdrDevice>>,
     lanes: Vec<Lane>,
+    /// The lane sinks of a radio set to send: held, so its lanes stay and nothing reaches them.
+    parked: Vec<RxSink>,
     virtual_lanes: BTreeMap<u32, Lane>,
     tap_ports: Vec<Arc<TapPort>>,
     mark_posters: Vec<MarkPoster>,
     per_stream: StreamScope,
     sweeping: bool,
     max_age: Duration,
+    fatal: Fatal,
     _awake: sdrmm_device::schedule::Awake,
 }
 
@@ -256,16 +284,20 @@ impl CaptureRuntime {
         device: Box<dyn SdrDevice>,
         settings: &DeviceSettings,
         dc_block: bool,
+        receive: bool,
         on_fatal: impl FnOnce(DeviceError) + Send + 'static,
     ) -> Result<Self, DeviceError> {
-        Self::start_with_taps(device, settings, dc_block, Vec::new(), on_fatal)
+        Self::start_with_taps(device, settings, dc_block, &[], receive, on_fatal)
     }
 
+    /// Builds the lanes and starts the receive stream, or with `receive` off parks the lanes so a
+    /// radio set to send runs no receiver at all.
     pub fn start_with_taps(
         mut device: Box<dyn SdrDevice>,
         settings: &DeviceSettings,
         dc_block: bool,
-        taps: Vec<broadcast::Sender<SpectrumSnapshot>>,
+        taps: &[SpectrumTap],
+        receive: bool,
         on_fatal: impl FnOnce(DeviceError) + Send + 'static,
     ) -> Result<Self, DeviceError> {
         let max_age = max_age_for(device.as_ref());
@@ -277,18 +309,20 @@ impl CaptureRuntime {
                     .to_string(),
             ));
         };
-        let fatal: Arc<Mutex<Option<FatalReport>>> = Arc::new(Mutex::new(Some(Box::new(on_fatal))));
+        let fatal: Fatal = Arc::new(Mutex::new(Some(Box::new(on_fatal))));
         let plan = SpectrumPlan::new(spectrum_size(sample_rate), lane_count);
         let mut sinks = Vec::with_capacity(lane_count);
         let mut runtime = Self {
             device: None,
             lanes: Vec::with_capacity(lane_count),
+            parked: Vec::new(),
             virtual_lanes: BTreeMap::new(),
             tap_ports: Vec::with_capacity(lane_count),
             mark_posters: Vec::with_capacity(lane_count),
             per_stream,
             sweeping: false,
             max_age,
+            fatal: fatal.clone(),
             _awake: sdrmm_device::schedule::stay_awake("a radio is streaming"),
         };
         let mut tails = Vec::with_capacity(lane_count);
@@ -299,7 +333,7 @@ impl CaptureRuntime {
             let spectrum_tx = taps
                 .get(stream)
                 .cloned()
-                .unwrap_or_else(|| broadcast::channel(SPECTRUM_TAP_SLOTS).0);
+                .unwrap_or_else(SpectrumTap::default);
             let center_hz = settings
                 .for_stream(stream as u32, &per_stream)
                 .center_hz
@@ -332,13 +366,18 @@ impl CaptureRuntime {
                 tail.commands,
                 &plan,
                 max_age,
+                fatal.clone(),
             );
             if let Err(error) = started {
                 runtime.stop();
                 return Err(error);
             }
         }
-        device.rx_start(sinks)?;
+        if receive {
+            device.rx_start(sinks)?;
+        } else {
+            runtime.parked = sinks;
+        }
         runtime.device = Some(device);
         Ok(runtime)
     }
@@ -352,6 +391,21 @@ impl CaptureRuntime {
 
     pub fn subscribe(&self, stream: u32) -> Option<broadcast::Receiver<SpectrumSnapshot>> {
         self.lane(stream).map(|lane| lane.spectrum_tx.subscribe())
+    }
+
+    pub fn subscribe_background(&self, stream: u32) -> Option<BackgroundSpectrum> {
+        self.lane(stream)
+            .map(|lane| lane.spectrum_tx.subscribe_background())
+    }
+
+    pub fn claim_overlap(&self, stream: u32, overlap: SpectrumOverlap) -> Option<OverlapClaim> {
+        self.lane(stream)
+            .map(|lane| lane.spectrum_tx.claim(overlap))
+    }
+
+    pub fn claim_scan_pace(&self, stream: u32) -> Option<ScanPaceClaim> {
+        self.lane(stream)
+            .map(|lane| lane.spectrum_tx.claim_scan_pace())
     }
 
     fn lane(&self, stream: u32) -> Option<&Lane> {
@@ -420,7 +474,7 @@ impl CaptureRuntime {
                 sample_rate,
                 dc_block,
             },
-            broadcast::channel(SPECTRUM_TAP_SLOTS).0,
+            SpectrumTap::default(),
             cmd_tx.clone(),
             consumer.metrics.clone(),
         );
@@ -430,6 +484,7 @@ impl CaptureRuntime {
             cmd_rx,
             &SpectrumPlan::new(spectrum_size(sample_rate), 1),
             self.max_age,
+            self.fatal.clone(),
         )?;
         let sink = VirtualLaneSink {
             producer,
@@ -497,10 +552,21 @@ impl CaptureRuntime {
             .apply(settings)
     }
 
+    pub(crate) fn tx_start(&mut self) -> Result<Box<dyn sdrmm_device::TxStream>, DeviceError> {
+        self.device
+            .as_mut()
+            .ok_or_else(|| DeviceError::Io("the device has been stopped".to_string()))?
+            .tx_start()
+    }
+
     pub fn agc_gains(&self) -> Result<Vec<sdrmm_wire::AgcGain>, DeviceError> {
         self.device
             .as_ref()
             .map_or_else(|| Ok(Vec::new()), |device| device.agc_gains())
+    }
+
+    pub fn moved(&self) -> bool {
+        self.device.as_ref().is_some_and(|device| device.moved())
     }
 
     pub fn readouts(&self) -> Result<Vec<sdrmm_wire::Readout>, DeviceError> {
@@ -524,11 +590,12 @@ impl CaptureRuntime {
         let device = self.device.take().map(|mut device| {
             if self.sweeping {
                 device.sweep_stop();
-            } else {
+            } else if self.receiving() {
                 device.rx_stop();
             }
             device
         });
+        self.parked.clear();
         for lane in self.lanes.iter_mut().chain(self.virtual_lanes.values_mut()) {
             lane.halt();
         }
@@ -536,7 +603,7 @@ impl CaptureRuntime {
     }
 
     #[must_use]
-    pub fn taps(&self) -> Vec<broadcast::Sender<SpectrumSnapshot>> {
+    pub fn taps(&self) -> Vec<SpectrumTap> {
         self.lanes
             .iter()
             .map(|lane| lane.spectrum_tx.clone())
@@ -548,11 +615,16 @@ impl CaptureRuntime {
         self.sweeping
     }
 
+    #[must_use]
+    pub const fn receiving(&self) -> bool {
+        self.parked.is_empty()
+    }
+
     pub fn start_sweep(
         mut device: Box<dyn SdrDevice>,
         plan: &SweepPlan,
         offset_hz: f64,
-        taps: Vec<broadcast::Sender<SpectrumSnapshot>>,
+        taps: Vec<SpectrumTap>,
         on_fatal: impl FnOnce(DeviceError) + Send + 'static,
     ) -> Result<Self, (Box<dyn SdrDevice>, DeviceError)> {
         if let Err(e) = plan.check() {
@@ -561,7 +633,7 @@ impl CaptureRuntime {
         let lane_count = device.capabilities().rx_streams.clamp(1, MAX_STREAMS) as usize;
         let per_stream = device.capabilities().per_stream;
         let mut taps = taps;
-        taps.resize_with(lane_count, || broadcast::channel(SPECTRUM_TAP_SLOTS).0);
+        taps.resize_with(lane_count, SpectrumTap::default);
         let lanes: Vec<Lane> = taps
             .iter()
             .map(|spectrum_tx| {
@@ -588,12 +660,14 @@ impl CaptureRuntime {
         Ok(Self {
             device: Some(device),
             lanes,
+            parked: Vec::new(),
             virtual_lanes: BTreeMap::new(),
             tap_ports: Vec::new(),
             mark_posters: Vec::new(),
             per_stream,
             sweeping: true,
             max_age: LIVE_MAX_AGE,
+            fatal: Fatal::default(),
             _awake: sdrmm_device::schedule::stay_awake("a radio is sweeping"),
         })
     }
@@ -603,7 +677,7 @@ fn lane_sink(
     mut writer: TapWriter,
     mut producer: CaptureProducer,
     lane: &Lane,
-    fatal: Arc<Mutex<Option<FatalReport>>>,
+    fatal: Fatal,
 ) -> RxSink {
     let meter = lane.clip.clone();
     let wake = lane.waker.clone();
@@ -616,23 +690,26 @@ fn lane_sink(
                 producer.push(samples, index);
                 wake.wake();
             }
-            SinkItem::Event(event) => writer.event(event),
-        },
-        move |error| {
-            if let Some(report) = fatal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                report(error);
+            SinkItem::Event(LaneEvent::Deaf { at, samples }) => producer.deaf(at, samples),
+            SinkItem::Event(event) => {
+                if let LaneEvent::Mark {
+                    at,
+                    mark: LaneMark::Ended,
+                } = event
+                {
+                    producer.ended(at);
+                    wake.wake();
+                }
+                writer.event(event);
             }
         },
+        move |error| report_fatal(&fatal, error),
     )
     .with_room(room)
 }
 
 fn sweep_sink(
-    tx: broadcast::Sender<SpectrumSnapshot>,
+    tx: SpectrumTap,
     sample_rate: f64,
     offset_hz: f64,
     on_fatal: impl FnOnce(DeviceError) + Send + 'static,

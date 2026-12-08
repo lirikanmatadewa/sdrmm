@@ -1,7 +1,13 @@
-use sdrmm_wire::{EotArming, EotBattery, EotStatus, HotCommand, HotRequest};
+use crate::eot::EotArming;
+use crate::eot::EotBattery;
+use crate::eot::EotStatus;
+use crate::eot::HotCommand;
+use crate::eot::HotRequest;
+use sdrmm_wire::ChannelParams;
 
 use super::*;
-use crate::{synth, testutil::settings};
+use crate::synth;
+use sdrmm_decoder_test_support::settings;
 
 pub(crate) fn status() -> EotStatus {
     EotStatus {
@@ -30,8 +36,8 @@ fn rear() -> synth::eot::Rear {
 
 fn channel() -> EotChannel {
     EotChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Eot(EotParams::default())),
+        ChannelCtx::at(RATE),
+        settings(ChannelParams::new("eot", &EotParams::default()).expect("eot settings")),
     )
     .unwrap()
 }
@@ -39,10 +45,7 @@ fn channel() -> EotChannel {
 fn eot(out: ChannelOutputs) -> Vec<EotMessage> {
     out.events
         .into_iter()
-        .filter_map(|event| match event {
-            DecoderEvent::Eot(message) => Some(message),
-            _ => None,
-        })
+        .filter_map(|event| event.read::<EotMessage>())
         .collect()
 }
 
@@ -52,7 +55,28 @@ fn run(iq: &[Complex<f32>]) -> (Vec<EotMessage>, u32) {
     for chunk in iq.chunks(991) {
         channel.process(chunk, &mut out);
     }
-    (eot(out), channel.rejected())
+    let rejected = out.losses().rejected();
+    (eot(out), rejected)
+}
+
+#[test]
+fn the_scope_reads_a_rear_report_as_two_tight_levels() {
+    let iq = synth::eot::rear_transmission(&rear(), RATE);
+    let mut channel = channel();
+    let mut out = ChannelOutputs::default();
+    out.symbols.set_wanted(true);
+    let mut cleanest = f32::INFINITY;
+    for chunk in iq.chunks(4_800) {
+        out.reset();
+        channel.process(chunk, &mut out);
+        let tap = &out.symbols;
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Level));
+        assert_eq!(tap.reference.len(), 2);
+        assert!(!tap.symbols.is_empty());
+        assert_eq!(tap.symbol_rate, TONES.baud);
+        cleanest = cleanest.min(tap.evm);
+    }
+    assert!(cleanest < 0.15, "EVM {cleanest}");
 }
 
 fn messages(iq: &[Complex<f32>]) -> Vec<EotMessage> {
@@ -65,7 +89,8 @@ fn bit_run(bits: impl IntoIterator<Item = bool>) -> (Vec<EotMessage>, u32) {
     for bit in bits {
         channel.symbol(if bit { 1.0 } else { -1.0 }, &mut out);
     }
-    (eot(out), channel.rejected())
+    let rejected = out.losses().rejected();
+    (eot(out), rejected)
 }
 
 fn bit_messages(bits: impl IntoIterator<Item = bool>) -> Vec<EotMessage> {
@@ -109,8 +134,8 @@ fn decodes_a_head_unit_emergency() {
 #[test]
 fn decodes_through_noise_at_an_offset() {
     let mut iq = synth::eot::rear_transmission(&rear(), RATE);
-    synth::shift(&mut iq, 400.0, RATE);
-    synth::add_noise(&mut iq, 0xE07, 0.6);
+    sdrmm_modem::synth::shift(&mut iq, 400.0, RATE);
+    sdrmm_modem::synth::add_noise(&mut iq, 0xE07, 0.6);
     let got = messages(&iq);
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].report, EotReport::Rear(status()));
@@ -151,8 +176,8 @@ fn corrected_bits_are_reported() {
 
 #[test]
 fn noise_alone_emits_and_rejects_nothing() {
-    let mut iq = synth::silence(RATE as usize * 20);
-    synth::add_noise(&mut iq, 0xBAD, 1.0);
+    let mut iq = sdrmm_modem::synth::silence(RATE as usize * 20);
+    sdrmm_modem::synth::add_noise(&mut iq, 0xBAD, 1.0);
     assert_eq!(run(&iq), (Vec::new(), 0));
 }
 
@@ -179,7 +204,8 @@ fn weak_copies(sync_lost: bool) -> (Vec<EotMessage>, u32) {
     for symbol in symbols {
         channel.symbol(symbol, &mut out);
     }
-    (eot(out), channel.rejected())
+    let rejected = out.losses().rejected();
+    (eot(out), rejected)
 }
 
 #[test]
@@ -216,7 +242,7 @@ struct Heard {
     battery_charge_pct: u8,
 }
 
-fn off_air(heard: Heard) -> EotStatus {
+fn off_air(heard: &Heard) -> EotStatus {
     EotStatus {
         message_type: 0,
         arming: EotArming::Normal,
@@ -243,7 +269,7 @@ fn decodes_three_rear_units_from_an_off_air_recording() {
         .iter()
         .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
     let audio = audio.iter().map(|sample| sample / peak).collect::<Vec<_>>();
-    let got = messages(&synth::fm_modulate(&audio, DEVIATION_HZ, RATE));
+    let got = messages(&sdrmm_modem::synth::fm_modulate(&audio, DEVIATION_HZ, RATE));
     let reports = got
         .iter()
         .map(|message| {
@@ -259,7 +285,7 @@ fn decodes_three_rear_units_from_an_off_air_recording() {
         [
             (
                 39_572,
-                EotReport::Rear(off_air(Heard {
+                EotReport::Rear(off_air(&Heard {
                     pressure_psig: 89,
                     motion: false,
                     marker_light: true,
@@ -270,7 +296,7 @@ fn decodes_three_rear_units_from_an_off_air_recording() {
             ),
             (
                 10_690,
-                EotReport::Rear(off_air(Heard {
+                EotReport::Rear(off_air(&Heard {
                     pressure_psig: 66,
                     motion: false,
                     marker_light: false,
@@ -281,7 +307,7 @@ fn decodes_three_rear_units_from_an_off_air_recording() {
             ),
             (
                 19_472,
-                EotReport::Rear(off_air(Heard {
+                EotReport::Rear(off_air(&Heard {
                     pressure_psig: 89,
                     motion: true,
                     marker_light: false,

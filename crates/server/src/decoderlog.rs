@@ -22,7 +22,7 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
-const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const RETENTION: Duration = Duration::from_hours(24);
 
 const RETRY_MAX: usize = 4 * BATCH_MAX;
 
@@ -37,14 +37,16 @@ pub(crate) async fn run(
     let mut announce_tick = ticker(ANNOUNCE_INTERVAL);
     let mut prune_tick = ticker(PRUNE_INTERVAL);
     let mut unannounced = false;
+    let mut retrying = 0;
     let mut records = records;
     loop {
         tokio::select! {
             received = records.recv() => match received {
                 Ok(Decoded::Record(routed)) if routed.history => {
                     batch.push(*routed);
-                    if batch.len() >= BATCH_MAX {
+                    if full(batch.len(), retrying) {
                         unannounced |= flush(&store, &mut batch, &dropped).await;
+                        retrying = batch.len();
                     }
                 }
                 Ok(Decoded::Record(_)) => {}
@@ -62,6 +64,7 @@ pub(crate) async fn run(
             },
             _ = flush_tick.tick() => {
                 unannounced |= flush(&store, &mut batch, &dropped).await;
+                retrying = batch.len();
             }
             _ = announce_tick.tick() => {
                 if std::mem::take(&mut unannounced) {
@@ -82,6 +85,12 @@ fn ticker(period: Duration) -> tokio::time::Interval {
     ticker
 }
 
+/// A batch flushes once full. Rows a refused insert kept for retry wait for the tick or a full
+/// batch on top of them, so a failing store is not retried on every record.
+const fn full(batch: usize, retrying: usize) -> bool {
+    batch >= retrying + BATCH_MAX
+}
+
 fn announce(engine: &Weak<Engine>) {
     if let Some(engine) = engine.upgrade() {
         engine.emit_scope(StateScope::DecoderLog);
@@ -93,6 +102,7 @@ async fn flush(store: &Arc<Store>, batch: &mut Vec<Routed>, dropped: &AtomicU64)
         return false;
     }
     let records = std::mem::take(batch);
+    let rows = records.len() as u64;
     let owned = store.clone();
     let written = tokio::task::spawn_blocking(move || {
         let result = owned.insert_decoder_events(&records);
@@ -113,7 +123,8 @@ async fn flush(store: &Arc<Store>, batch: &mut Vec<Routed>, dropped: &AtomicU64)
             false
         }
         Err(err) => {
-            tracing::error!(error = %err, "decoder log writer task failed");
+            dropped.fetch_add(rows, Ordering::Relaxed);
+            tracing::error!(error = %err, rows, "decoder log writer task failed");
             false
         }
     }
@@ -155,9 +166,10 @@ async fn prune(store: &Arc<Store>, engine: &Weak<Engine>, max_rows: u64) {
 
 #[cfg(test)]
 mod tests {
+    use sdrmm_channels::AdsbMessage;
     use sdrmm_wire::{
-        AdsbMessage, ChannelNode, ChannelParams, ChannelSettings, DecodedRecord, DecoderEvent,
-        DecoderLogQuery, DeviceRef, NodeBody, PatchEdge, PatchNode, PortRef, Position, ServerEvent,
+        ChannelNode, ChannelParams, ChannelSettings, DecodedRecord, DecoderEvent, DecoderLogQuery,
+        DeviceBackend, DeviceRef, NodeBody, PatchEdge, PatchNode, PortRef, Position, ServerEvent,
         WorkspaceSnapshot,
     };
     use tokio::sync::broadcast;
@@ -186,9 +198,9 @@ mod tests {
             channel: 0,
             at: jiff::Timestamp::now().to_string(),
             freq_hz: 1_090_000_000.0,
-            event: DecoderEvent::Adsb(AdsbMessage {
+            event: DecoderEvent::of(&AdsbMessage {
                 icao: icao.to_string(),
-                df: 17,
+                df: Some(17),
                 raw: "8D3C6444".to_string(),
                 ..AdsbMessage::default()
             }),
@@ -279,6 +291,7 @@ mod tests {
                     squelch: sdrmm_wire::Squelch::Off,
                     params: ChannelParams::default_for("adsb").expect("adsb is a channel type"),
                     blanker: Default::default(),
+                    if_filter: Default::default(),
                 },
                 Some("channel:adsb"),
             )
@@ -291,6 +304,7 @@ mod tests {
             body: NodeBody::Channel(ChannelNode {
                 channel_type: "adsb".to_owned(),
                 tuning_locked: false,
+                audio: Default::default(),
             }),
             position: Position { x: 0.0, y: 0.0 },
             size: None,
@@ -317,7 +331,7 @@ mod tests {
             panic!("the starter's radio is a device node");
         };
         device.device = Some(DeviceRef {
-            backend: "virtual".to_owned(),
+            backend: DeviceBackend::VIRTUAL,
             serial: None,
             key: Some("band".to_owned()),
         });
@@ -390,13 +404,21 @@ mod tests {
             .expect("insert");
         assert_eq!(total(&store), 2);
 
-        expire(&store, &weak, Duration::from_secs(24 * 60 * 60)).await;
+        expire(&store, &weak, Duration::from_hours(24)).await;
 
         assert_eq!(total(&store), 1, "only the stale row goes");
         let (entries, _) = store
             .query_decoder_log(&DecoderLogQuery::default())
             .expect("query");
         assert_eq!(entries[0].station.as_deref(), Some("4CA2D4"));
+    }
+
+    #[test]
+    fn a_refused_batch_waits_for_a_full_batch_more_before_retrying() {
+        assert!(!full(BATCH_MAX - 1, 0));
+        assert!(full(BATCH_MAX, 0));
+        assert!(!full(RETRY_MAX + 1, RETRY_MAX));
+        assert!(full(RETRY_MAX + BATCH_MAX, RETRY_MAX));
     }
 
     #[tokio::test]

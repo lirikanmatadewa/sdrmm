@@ -5,6 +5,7 @@ import {
   bookmarkDraft,
   channelTypeAt,
   dragTuneHz,
+  markerAt,
   pickAt,
   pickText,
   streamChannels,
@@ -33,7 +34,7 @@ const PLAN: BandPlan = {
       service: "maritime",
       start_hz: 156_000_000,
       stop_hz: 162_000_000,
-      suggested: { type: "nfm", settings: {} },
+      suggested: { type: "voice", settings: {} },
     },
   ],
   lanes: [
@@ -55,7 +56,7 @@ function channel(params: ChannelInfo["settings"]["params"]): ChannelInfo {
 }
 
 const onStream = (id: number, stream: number): ChannelInfo => ({
-  ...channel({ type: "nfm", settings: {} }),
+  ...channel({ type: "voice", settings: {} }),
   id,
   stream,
 });
@@ -141,7 +142,7 @@ describe("pickText", () => {
 
 describe("bookmarkDraft", () => {
   it("names the allocation the frequency falls in, with the mode it suggests", () => {
-    expect(bookmarkDraft(156_800_000, PLAN)).toEqual({ label: "Marine VHF", mode: "nfm" });
+    expect(bookmarkDraft(156_800_000, PLAN)).toEqual({ label: "Marine VHF", mode: "voice" });
   });
 
   it("falls back to the frequency itself where nothing is allocated", () => {
@@ -156,16 +157,20 @@ describe("bookmarkDraft", () => {
 describe("channelTypeAt", () => {
   it("prefers what the band plan allocates there", () => {
     expect(
-      channelTypeAt({ type: "am", settings: {} }, channel({ type: "ssb", settings: {} })),
-    ).toBe("am");
+      channelTypeAt(
+        { type: "planned", settings: {} },
+        channel({ type: "heard", settings: {} }),
+        "first",
+      ),
+    ).toBe("planned");
   });
 
   it("otherwise opens in the mode already being listened to", () => {
-    expect(channelTypeAt(null, channel({ type: "ssb", settings: {} }))).toBe("ssb");
+    expect(channelTypeAt(null, channel({ type: "heard", settings: {} }), "first")).toBe("heard");
   });
 
-  it("falls back to narrow FM", () => {
-    expect(channelTypeAt(null, undefined)).toBe("nfm");
+  it("falls back to the first registered decoder", () => {
+    expect(channelTypeAt(null, undefined, "first")).toBe("first");
   });
 });
 
@@ -178,5 +183,24 @@ describe("creation tunes", () => {
 
   it("knows nothing about a node that was not drawn at a frequency", () => {
     expect(takeCreationTune("channel:never")).toBeUndefined();
+  });
+});
+
+const tuned = (id: number, hz: number): ChannelInfo => ({
+  ...channel({ type: "voice", settings: {} }),
+  id,
+  settings: { frequency_hz: hz, params: { type: "voice", settings: {} } },
+});
+
+describe("markerAt", () => {
+  const listed = [tuned(1, 99_500_000), tuned(2, 100_500_000)];
+
+  it("grabs the nearest marker inside the grab width", () => {
+    expect(markerAt(listed, undefined, FULL_VIEW, 100e6, 2e6, 0.25, 0.05)?.id).toBe(1);
+    expect(markerAt(listed, undefined, FULL_VIEW, 100e6, 2e6, 0.75, 0.05)?.id).toBe(2);
+  });
+
+  it("grabs nothing from the empty space between markers", () => {
+    expect(markerAt(listed, undefined, FULL_VIEW, 100e6, 2e6, 0.5, 0.05)).toBeNull();
   });
 });

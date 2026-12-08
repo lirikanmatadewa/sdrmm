@@ -1,16 +1,17 @@
-use sdrmm_dsp::airtime::Burst;
-use sdrmm_wire::{
-    AirtimeSpan, ChannelParams, ChannelSettings, DecoderEvent, IsmKind, IsmSurveyParams,
-    IsmSurveyReport,
-};
+use super::IsmKind;
+use crate::ism_survey::IsmSurveyParams;
+use crate::ism_survey::IsmSurveyReport;
+use sdrmm_decoder::NativeChannel;
+use sdrmm_dsp::measure::airtime::Burst;
+use sdrmm_wire::AirtimeSpan;
+use sdrmm_wire::{ChannelParams, ChannelSettings};
 
 use super::{IsmSurveyChannel, tally::Tally};
-use crate::{
-    ChannelCtx, ChannelRx,
-    airtime::scene::Scene,
-    synth::ism::{ble_advert, oven_burst, wifi_frame, zigbee_frame},
-    testutil::settings,
-};
+use crate::synth::ism_survey::{ble_advert, oven_burst, zigbee_frame};
+use sdrmm_decoder::ChannelCtx;
+use sdrmm_decoder_test_support::scene::Scene;
+use sdrmm_decoder_test_support::settings;
+use sdrmm_modem::wifi::transmit::filler_frame as wifi_frame;
 
 const CENTRE_HZ: f64 = 2_437e6;
 const RATE: f64 = 20e6;
@@ -18,18 +19,17 @@ const RATE: f64 = 20e6;
 fn report(scene: &Scene) -> IsmSurveyReport {
     let tuned = ChannelSettings {
         frequency_hz: CENTRE_HZ,
-        ..settings(ChannelParams::IsmSurvey(IsmSurveyParams::default()))
+        ..settings(
+            ChannelParams::new("ism_survey", &IsmSurveyParams::default())
+                .expect("ism_survey settings"),
+        )
     };
-    let mut channel =
-        IsmSurveyChannel::new(ChannelCtx { input_rate: RATE }, tuned).expect("builds");
+    let mut channel = IsmSurveyChannel::new(ChannelCtx::at(RATE), tuned).expect("builds");
     let mut reports: Vec<IsmSurveyReport> = scene
         .run(1.01, &mut channel)
         .events
         .into_iter()
-        .filter_map(|event| match event {
-            DecoderEvent::IsmSurvey(report) => Some(report),
-            _ => None,
-        })
+        .filter_map(|event| event.read::<IsmSurveyReport>())
         .collect();
     assert_eq!(reports.len(), 1);
     reports.remove(0)

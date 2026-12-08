@@ -4,11 +4,10 @@ import { Unit } from "../../components/Unit";
 import { useDebouncedCommit } from "../../components/useDebouncedCommit";
 import { ARRAY_LIMITS } from "../../lib/limits";
 import type { ArrayStatus } from "../../lib/types";
+import { Inspect, InspectSection } from "../inspector";
 import { useArrayGain } from "./ArraySettings";
 import { type ArrayLaneRow, laneQualityPercent, laneTitle } from "./arrayNode";
 import { FaceEmpty } from "./NodeShell";
-
-export const NO_LANES_HINT = "Wire radio lanes in";
 
 const GAIN_DB = ARRAY_LIMITS.gain_db;
 
@@ -22,11 +21,15 @@ export function ArrayLanes({
   status: ArrayStatus | undefined;
 }) {
   if (rows.length === 0) {
-    return <FaceEmpty hint={NO_LANES_HINT} />;
+    return <FaceEmpty />;
   }
   return (
     <div className="flex flex-col gap-px border-t border-line p-2">
-      <GainRow node={node} status={status} />
+      <Inspect node={node}>
+        <InspectSection label="Gain">
+          <GainRow node={node} status={status} />
+        </InspectSection>
+      </Inspect>
       <div role="list" aria-label="Lanes" className="flex flex-col gap-px">
         {rows.map((row) => (
           <LaneRow key={row.port} row={row} />
@@ -99,7 +102,7 @@ function LaneRow({ row }: { row: ArrayLaneRow }) {
         }
         readout={
           lane === null ? (
-            "-"
+            <span className="text-ink-faint">–</span>
           ) : (
             <span className={lane.clipping ? "text-danger" : undefined}>
               {lane.gain_db.toFixed(1)} <Unit symbol="dB" className="text-ink-faint" />
@@ -108,7 +111,11 @@ function LaneRow({ row }: { row: ArrayLaneRow }) {
         }
         trailing={
           <span className="text-right font-mono text-xs tabular-nums text-ink-dim">
-            {lane === null ? "-" : `${lane.phase_deg.toFixed(0)}°`}
+            {lane === null ? (
+              <span className="text-ink-faint">–</span>
+            ) : (
+              `${lane.phase_deg.toFixed(0)}°`
+            )}
           </span>
         }
       />

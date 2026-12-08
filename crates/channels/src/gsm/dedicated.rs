@@ -1,4 +1,6 @@
-use sdrmm_wire::{GsmDedicated, GsmLapdmFrame, GsmProtocol};
+use crate::gsm::GsmDedicated;
+use crate::gsm::GsmLapdmFrame;
+use crate::gsm::GsmProtocol;
 
 use super::{
     coding::BLOCK_BYTES,
@@ -101,12 +103,12 @@ pub(crate) fn describe(link: &Link<'_>) -> Option<GsmDedicated> {
     Some(dedicated)
 }
 
-fn identity(protocol: GsmProtocol, code: u8, info: &[u8]) -> Option<sdrmm_wire::GsmIdentity> {
+fn identity(protocol: GsmProtocol, code: u8, info: &[u8]) -> Option<crate::gsm::GsmIdentity> {
     let after_classmark = |at: usize| {
         let length = usize::from(*info.get(at)?);
         sized_identity(info.get(at + 1 + length..)?)
     };
-    match (protocol, code) {
+    let read = match (protocol, code) {
         (GsmProtocol::Rr, 0x27) => after_classmark(3),
         (GsmProtocol::Mm, 0x08) => sized_identity(info.get(3 + LAI_OCTETS + 1..)?),
         (GsmProtocol::Mm, 0x24) => after_classmark(3),
@@ -116,7 +118,8 @@ fn identity(protocol: GsmProtocol, code: u8, info: &[u8]) -> Option<sdrmm_wire::
             tagged_identity(info.get(2 + LAI_OCTETS..)?, MOBILE_IDENTITY_TAG)
         }
         _ => None,
-    }
+    };
+    read.map(|identity| identity.wire())
 }
 
 fn cipher(protocol: GsmProtocol, code: u8, info: &[u8]) -> Option<u8> {
@@ -232,7 +235,7 @@ fn cc_name(code: u8) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use sdrmm_wire::GsmIdentityKind;
+    use crate::gsm::GsmIdentityKind;
 
     use super::*;
 

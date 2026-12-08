@@ -1,5 +1,5 @@
+use crate::ism::IsmModulation;
 use num_complex::Complex;
-use sdrmm_wire::IsmModulation;
 
 use super::{RATE, fsk::Fsk};
 
@@ -73,16 +73,6 @@ impl Detector {
         }
     }
 
-    pub(super) fn reset(&mut self) {
-        self.warm = 0;
-        self.level = false;
-        self.run = 0;
-        self.pending = 0;
-        self.active = false;
-        self.count = 0;
-        self.fsk.clear();
-    }
-
     pub(super) fn process(&mut self, iq: &[Complex<f32>], sink: &mut dyn FnMut(&Package<'_>)) {
         for &sample in iq {
             self.sample(sample, sink);
@@ -113,7 +103,7 @@ impl Detector {
         if !self.active {
             return self.env > self.noise * START_RATIO;
         }
-        let threshold = ((self.noise + self.high) * 0.5).max(self.noise * FLOOR_RATIO);
+        let threshold = f32::midpoint(self.noise, self.high).max(self.noise * FLOOR_RATIO);
         if self.level {
             self.env > threshold / HYSTERESIS
         } else {

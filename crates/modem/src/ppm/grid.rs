@@ -1,5 +1,7 @@
 use num_complex::Complex;
 
+use super::assert_slot_timing;
+
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     start: usize,
@@ -14,19 +16,13 @@ pub struct SlotGrid {
     span: usize,
     samples_per_slot: f64,
     phase: f64,
+    uniform_unit: bool,
 }
 
 impl SlotGrid {
     #[must_use]
     pub fn new(samples_per_slot: f64, slots: usize, phase: f64) -> Self {
-        assert!(
-            samples_per_slot.is_finite() && samples_per_slot > 0.0,
-            "samples per slot must be positive, got {samples_per_slot}"
-        );
-        assert!(
-            phase.is_finite() && (0.0..1.0).contains(&phase),
-            "phase is a sub-sample offset in [0, 1), got {phase}"
-        );
+        assert_slot_timing(samples_per_slot, phase);
         assert!(slots > 0, "a grid needs at least one slot");
         let mut weights = Vec::with_capacity((slots + 1) * (samples_per_slot as usize + 2));
         let mut table = Vec::with_capacity(slots + 1);
@@ -42,12 +38,14 @@ impl SlotGrid {
             }
             table.push(Slot { start, at, taps });
         }
+        let uniform_unit = weights.iter().all(|&w| w == 1.0);
         Self {
             table,
             weights,
             span: (slots as f64 * samples_per_slot + phase).ceil() as usize,
             samples_per_slot,
             phase,
+            uniform_unit,
         }
     }
 
@@ -103,46 +101,60 @@ impl SlotGrid {
 
     #[must_use]
     pub fn energy(&self, window: &[f32], slot: usize) -> f32 {
-        self.weighted(window, slot, 0.0, |acc, w, x| acc + w * x)
+        let Some(&Slot { start, at, taps }) = self.table.get(slot) else {
+            return 0.0;
+        };
+        let Some(slice) = window.get(start..) else {
+            return 0.0;
+        };
+        let n = taps.min(slice.len());
+        if self.uniform_unit {
+            slice[..n].iter().copied().sum()
+        } else {
+            self.weights[at..at + n]
+                .iter()
+                .zip(&slice[..n])
+                .fold(0.0f32, |acc, (&w, &x)| acc + w * x)
+        }
     }
 
     #[must_use]
     pub fn envelope(&self, window: &[Complex<f32>], slot: usize) -> f32 {
-        self.weighted(window, slot, Complex::new(0.0, 0.0), |acc, w, x| {
-            acc + Complex::new(w * x.norm(), 0.0)
-        })
-        .re
+        let Some(&Slot { start, at, taps }) = self.table.get(slot) else {
+            return 0.0;
+        };
+        let Some(slice) = window.get(start..) else {
+            return 0.0;
+        };
+        let n = taps.min(slice.len());
+        if self.uniform_unit {
+            slice[..n].iter().map(|x| x.norm()).sum()
+        } else {
+            self.weights[at..at + n]
+                .iter()
+                .zip(&slice[..n])
+                .fold(0.0f32, |acc, (&w, x)| acc + w * x.norm())
+        }
     }
 
     #[must_use]
     pub fn integrate(&self, window: &[Complex<f32>], slot: usize) -> Complex<f32> {
-        self.weighted(window, slot, Complex::new(0.0, 0.0), |acc, w, x| {
-            acc + x * w
-        })
-    }
-
-    fn weighted<T: Copy>(
-        &self,
-        window: &[T],
-        slot: usize,
-        zero: T,
-        add: impl Fn(T, f32, T) -> T,
-    ) -> T {
         let Some(&Slot { start, at, taps }) = self.table.get(slot) else {
-            return zero;
+            return Complex::new(0.0, 0.0);
         };
-        let mut acc = zero;
-        for i in 0..taps {
-            let w = self.weights[at + i];
-            let x = window.get(start + i).copied().unwrap_or(zero);
-            acc = add(acc, w, x);
+        let Some(slice) = window.get(start..) else {
+            return Complex::new(0.0, 0.0);
+        };
+        let n = taps.min(slice.len());
+        if self.uniform_unit {
+            slice[..n].iter().copied().sum()
+        } else {
+            self.weights[at..at + n]
+                .iter()
+                .zip(&slice[..n])
+                .fold(Complex::new(0.0, 0.0), |acc, (&w, &x)| acc + x * w)
         }
-        acc
     }
-}
-
-pub fn magnitudes(iq: &[Complex<f32>], out: &mut Vec<f32>) {
-    out.extend(iq.iter().map(|s| s.re.mul_add(s.re, s.im * s.im).sqrt()));
 }
 
 #[cfg(test)]
@@ -190,7 +202,7 @@ mod tests {
     fn a_pulse_off_the_sample_grid_needs_the_matching_phase_table() {
         let (from, to): (f64, f64) = (3.0 * 1.024 + 0.5, 4.0 * 1.024 + 0.5);
         let window: Vec<f32> = (0..12)
-            .map(|k| (to.min(k as f64 + 1.0) - from.max(k as f64)).max(0.0) as f32)
+            .map(|k| (to.min(f64::from(k) + 1.0) - from.max(f64::from(k))).max(0.0) as f32)
             .collect();
         let peak = |phase: f64| {
             let grid = SlotGrid::new(1.024, 8, phase);
@@ -253,13 +265,5 @@ mod tests {
         assert_eq!(grid.energy(&window, 1), 2.0);
         assert_eq!(grid.energy(&window, 2), 0.0);
         assert_eq!(grid.energy(&window, 9), 0.0);
-    }
-
-    #[test]
-    fn magnitudes_are_the_envelope() {
-        let iq = [Complex::new(3.0f32, 4.0), Complex::new(0.0, -2.0)];
-        let mut mag = Vec::new();
-        magnitudes(&iq, &mut mag);
-        assert_eq!(mag, vec![5.0, 2.0]);
     }
 }

@@ -1,34 +1,51 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useCallback } from "react";
-import { create } from "zustand";
 import { fusionQuery, resetFusion } from "./api";
 import { omitNodes } from "./byNode";
-import { clearAction, failAction } from "./refusals";
-import type { DfFusionState, ServerEvent } from "./types";
+import { defineLiveStore, type LiveState } from "./liveStore";
+import { clearAction, flagAction } from "./refusals";
+import type { ChannelStatus, DfFusionState, DfFusionView } from "./types";
 import { useSeed } from "./useSeed";
 
-export interface FusionStore {
+interface Fusions {
   byNode: Readonly<Record<string, DfFusionState>>;
-  observe: (event: ServerEvent) => void;
-  set: (node: string, state: DfFusionState) => void;
-  forget: (nodes: readonly string[]) => void;
-  reset: () => void;
+  statusByNode: Readonly<Record<string, ChannelStatus>>;
 }
 
-export const useFusionStore = create<FusionStore>((set) => ({
-  byNode: {},
-  observe: (event) => {
-    if (event.type === "Hello") {
-      set({ byNode: {} });
-    } else if (event.type === "DfFusionUpdate") {
-      const { node, state: fusion } = event.data;
-      set((state) => ({ byNode: { ...state.byNode, [node]: fusion } }));
+interface FusionActions {
+  set: (node: string, state: DfFusionState, status?: ChannelStatus) => void;
+}
+
+export type FusionStore = LiveState<Fusions, FusionActions>;
+
+function fused(
+  node: string,
+  fusion: DfFusionState,
+  status: ChannelStatus | undefined,
+): (state: Fusions) => Fusions {
+  return (state) => ({
+    byNode: { ...state.byNode, [node]: fusion },
+    statusByNode:
+      status === undefined ? state.statusByNode : { ...state.statusByNode, [node]: status },
+  });
+}
+
+export const useFusionStore = defineLiveStore<Fusions, FusionActions>({
+  name: "fusion",
+  lifetime: "workspace",
+  initial: () => ({ byNode: {}, statusByNode: {} }),
+  observe: (event, set) => {
+    if (event.type === "DfFusionUpdate") {
+      const { node, state, status } = event.data;
+      set(fused(node, state, status));
     }
   },
-  set: (node, fusion) => set((state) => ({ byNode: { ...state.byNode, [node]: fusion } })),
-  forget: (nodes) => set((state) => ({ byNode: omitNodes(state.byNode, nodes) })),
-  reset: () => set({ byNode: {} }),
-}));
+  forgetNodes: (state, nodes) => ({
+    byNode: omitNodes(state.byNode, nodes),
+    statusByNode: omitNodes(state.statusByNode, nodes),
+  }),
+  actions: (set) => ({ set: (node, state, status) => set(fused(node, state, status)) }),
+});
 
 export const FUSION_ACTION = "Fusion";
 export const CLEAR_ACTION = "Clear";
@@ -37,7 +54,7 @@ export function useFusionSeed(node: string): void {
   const query = useQuery(fusionQuery(node));
   const held = useFusionStore((store) => store.byNode[node] !== undefined);
   const apply = useCallback(
-    (state: DfFusionState) => useFusionStore.getState().set(node, state),
+    (view: DfFusionView) => useFusionStore.getState().set(node, view.state, view.status),
     [node],
   );
   useSeed(node, FUSION_ACTION, query, held, apply);
@@ -47,7 +64,7 @@ export function useFusionClear(node: string): { clear: () => void; pending: bool
   const reset = useMutation({
     mutationFn: () => resetFusion(node),
     onSuccess: () => clearAction(node, CLEAR_ACTION),
-    onError: (error) => failAction(node, CLEAR_ACTION, error),
+    onError: (error) => flagAction(node, CLEAR_ACTION, error),
   });
   return { clear: () => reset.mutate(), pending: reset.isPending };
 }

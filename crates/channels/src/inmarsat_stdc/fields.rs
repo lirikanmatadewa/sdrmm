@@ -1,5 +1,11 @@
 use std::fmt::Write;
 
+use sdrmm_modem::ita2::{self, ShiftDecoder};
+use sdrmm_wire::LatLon;
+
+use crate::inmarsat_stdc::SeaArea;
+
+use crate::inmarsat_stdc::roman;
 use serde_json::{Value, json};
 
 pub const PRIORITY: [&str; 4] = ["routine", "safety", "urgency", "distress"];
@@ -211,29 +217,12 @@ pub fn mes_id(bytes: &[u8]) -> String {
     hex_upper(bytes)
 }
 
-const ITA2_LTRS: [&str; 32] = [
-    "\0", "E", "\n", "A", " ", "S", "I", "U", "\r", "D", "R", "J", "N", "F", "C", "K", "T", "Z",
-    "L", "W", "H", "Y", "P", "Q", "O", "B", "G", "", "M", "X", "V", "",
-];
-const ITA2_FIGS: [&str; 32] = [
-    "\0", "3", "\n", "-", " ", "'", "8", "7", "\r", "\u{5}", "4", "\u{7}", ",", "!", ":", "(", "5",
-    "+", ")", "2", "\u{a3}", "6", "0", "1", "9", "?", "&", "", ".", "/", ";", "",
-];
-const ITA2_LETTERS_SHIFT: usize = 0x1F;
-const ITA2_FIGURES_SHIFT: usize = 0x1B;
-
 pub fn ita2_decode(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    let mut figures = false;
-    for &byte in bytes {
-        match usize::from(byte & 0x1F) {
-            ITA2_LETTERS_SHIFT => figures = false,
-            ITA2_FIGURES_SHIFT => figures = true,
-            code if figures => out.push_str(ITA2_FIGS[code]),
-            code => out.push_str(ITA2_LTRS[code]),
-        }
-    }
-    out
+    let mut shift = ShiftDecoder::new(&ita2::FIGURES_INTERNATIONAL);
+    bytes
+        .iter()
+        .filter_map(|&byte| shift.decode(byte))
+        .collect()
 }
 
 pub fn egc_address_len(service: u8) -> usize {
@@ -357,19 +346,6 @@ pub fn nav_met_area_coordinator(area: u8) -> Option<&'static str> {
     })
 }
 
-pub fn area_roman(number: u8) -> String {
-    const TENS: [&str; 4] = ["", "X", "XX", "XXX"];
-    const ONES: [&str; 10] = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"];
-    if number == 0 || number >= 40 {
-        return number.to_string();
-    }
-    format!(
-        "{}{}",
-        TENS[usize::from(number / 10)],
-        ONES[usize::from(number % 10)]
-    )
-}
-
 pub fn egc_area(service: u8, address: &[u8]) -> Option<Value> {
     let (shape, c3_format) = area_shape(service)?;
     let payload = address.get(1..).unwrap_or(&[]);
@@ -391,6 +367,47 @@ pub fn egc_area(service: u8, address: &[u8]) -> Option<Value> {
     Some(area)
 }
 
+pub fn sea_area(service: u8, address: &[u8]) -> Option<SeaArea> {
+    let (shape, _) = area_shape(service)?;
+    let payload = address.get(1..)?;
+    match shape {
+        AreaShape::Rectangular => {
+            let &[lat, lon, north, east] = payload.first_chunk::<4>()?;
+            Some(SeaArea::Rectangle {
+                south_west: position(lat, lon, north),
+                north_deg: north & 0x7F,
+                east_deg: east,
+            })
+        }
+        AreaShape::Circular => {
+            let &[lat, lon, radius_high, radius_low] = payload.first_chunk::<4>()?;
+            Some(SeaArea::Circle {
+                center: position(lat, lon, radius_high),
+                radius_nm: u16::from_be_bytes([radius_high & 0x7F, radius_low]),
+            })
+        }
+        AreaShape::NavMetArea => Some(SeaArea::Navarea {
+            number: *payload.first()?,
+        }),
+        AreaShape::Coastal => Some(SeaArea::Coastal {
+            navarea: *payload.first()?,
+            letter: payload
+                .get(1)
+                .map(|byte| byte & 0x7F)
+                .filter(u8::is_ascii_uppercase)
+                .map(|letter| char::from(letter).to_string()),
+        }),
+        AreaShape::AllShips => None,
+    }
+}
+
+fn position(lat: u8, lon: u8, west_flag: u8) -> LatLon {
+    LatLon {
+        lat: f64::from(signed(i32::from(lat & 0x7F), lat & 0x80 != 0)),
+        lon: f64::from(signed(i32::from(lon), west_flag & 0x80 != 0)),
+    }
+}
+
 fn signed(magnitude: i32, negative: bool) -> i32 {
     if negative { -magnitude } else { magnitude }
 }
@@ -410,8 +427,8 @@ pub fn rectangular_geometry(payload: &[u8]) -> Option<Value> {
             "lat_deg": signed(i32::from(lat & 0x7F), lat & 0x80 != 0),
             "lon_deg": signed(i32::from(lon), north & 0x80 != 0),
         },
-        "north_extent_nm": i32::from(north & 0x7F),
-        "east_extent_nm": i32::from(east),
+        "north_extent_deg": i32::from(north & 0x7F),
+        "east_extent_deg": i32::from(east),
         "lat_hemisphere": lat_hemisphere,
         "lon_hemisphere": lon_hemisphere,
     }))
@@ -445,7 +462,7 @@ pub fn nav_met_geometry(shape: AreaShape, payload: &[u8]) -> Option<Value> {
     let number = *payload.first()?;
     let mut geometry = json!({
         "area_number": number,
-        "area_roman": area_roman(number),
+        "area_roman": roman(number),
         "coordinator": nav_met_area_coordinator(number),
     });
     let Some(object) = geometry.as_object_mut() else {
@@ -615,12 +632,21 @@ mod tests {
     }
 
     #[test]
+    fn rectangular_extents_cover_the_full_degree_range() {
+        let widest = rectangular_geometry(&[0x00, 0x00, 0x5A, 0xB4]).expect("rectangle");
+        assert_eq!(widest["north_extent_deg"], 90);
+        assert_eq!(widest["east_extent_deg"], 180);
+        assert!(widest["north_extent_nm"].is_null());
+        assert!(widest["east_extent_nm"].is_null());
+    }
+
+    #[test]
     fn geometry_matches_manual_worked_examples() {
         let rectangle = rectangular_geometry(&[0x3C, 0x0A, 0x9E, 0x19]).expect("rectangle");
         assert_eq!(rectangle["sw_corner"]["lat_deg"], 60);
         assert_eq!(rectangle["sw_corner"]["lon_deg"], -10);
-        assert_eq!(rectangle["north_extent_nm"], 30);
-        assert_eq!(rectangle["east_extent_nm"], 25);
+        assert_eq!(rectangle["north_extent_deg"], 30);
+        assert_eq!(rectangle["east_extent_deg"], 25);
         let circle = circular_geometry(&[0x0E, 0x42, 0x81, 0x2C]).expect("circle");
         assert_eq!(circle["center"]["lat_deg"], 14);
         assert_eq!(circle["center"]["lon_deg"], -66);
@@ -640,8 +666,39 @@ mod tests {
         assert_eq!(coastal["coordinator"], "France");
         assert_eq!(coastal["coastal_area"], "C");
         assert_eq!(coastal["subject"], "navigational-warnings");
-        assert_eq!(area_roman(17), "XVII");
-        assert_eq!(area_roman(21), "XXI");
+    }
+
+    #[test]
+    fn sea_area_reads_the_manual_worked_examples() {
+        let at = |lat, lon| LatLon { lat, lon };
+        assert_eq!(
+            sea_area(0x04, &[0x04, 0x3C, 0x0A, 0x9E, 0x19, 0, 0]),
+            Some(SeaArea::Rectangle {
+                south_west: at(60.0, -10.0),
+                north_deg: 30,
+                east_deg: 25,
+            })
+        );
+        assert_eq!(
+            sea_area(0x14, &[0x14, 0xA6, 0xA4, 0x03, 0xE7, 0, 0]),
+            Some(SeaArea::Circle {
+                center: at(-38.0, 164.0),
+                radius_nm: 999,
+            })
+        );
+        assert_eq!(
+            sea_area(0x31, &[0x31, 12, 0]),
+            Some(SeaArea::Navarea { number: 12 })
+        );
+        assert_eq!(
+            sea_area(0x13, b"\x13\x02CA\x00\x00"),
+            Some(SeaArea::Coastal {
+                navarea: 2,
+                letter: Some("C".to_owned()),
+            })
+        );
+        assert_eq!(sea_area(0x00, &[0, 0, 0]), None);
+        assert_eq!(sea_area(0x04, &[0x04, 0x3C]), None);
     }
 
     #[test]

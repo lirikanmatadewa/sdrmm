@@ -2,19 +2,22 @@ use std::time::Duration;
 
 use sdrmm_engine::Engine;
 use sdrmm_wire::{
-    ChannelInfo, ChannelSettings, DeviceSet, DeviceSettings, Held, PatchGraph, ResolveCtx,
-    ResolvedPatch, ServerEvent, StateScope, StateSnapshot, WorkspaceChannel, WorkspaceDevice,
-    WorkspaceState, patch::resolve,
+    ChannelInfo, ChannelSettings, DeviceSet, DeviceSettings, Held, NodeBody, PatchGraph,
+    ResolveCtx, ResolvedPatch, ServerEvent, StateScope, StateSnapshot, WorkspaceChannel,
+    WorkspaceDevice, WorkspaceState, patch::resolve,
 };
-use tokio::{sync::broadcast::error::RecvError, time::Instant};
 
 use crate::{
     AppState, array, calibration,
+    rest::lock_gate,
     store::{SettingsStep, Store, StoreError},
+    supervise::Burst,
 };
 
-const AUTOSAVE_IDLE: Duration = Duration::from_secs(2);
-const AUTOSAVE_MAX_WAIT: Duration = Duration::from_secs(15);
+const AUTOSAVE: Burst = Burst {
+    idle: Duration::from_secs(2),
+    max_wait: Duration::from_secs(15),
+};
 
 pub(crate) struct DeviceBinding {
     pub node: String,
@@ -44,7 +47,7 @@ pub(crate) fn adopt_named_devices(engine: &Engine, store: &Store) {
 
 pub(crate) fn resolve(graph: &PatchGraph, state: &StateSnapshot) -> ResolvedPatch {
     let ctx = ResolveCtx {
-        descriptors: Some(sdrmm_channels::descriptor_table()),
+        descriptors: Some(&sdrmm_decoder::descriptors()),
         live: Some(state),
     };
     let (mut patch, _) = resolve::compile_draft(graph, &ctx);
@@ -81,6 +84,7 @@ pub(crate) fn capture(
     graph: &PatchGraph,
     state: &StateSnapshot,
     unrestored: &[String],
+    stored: &WorkspaceState,
 ) -> (Vec<WorkspaceDevice>, Vec<WorkspaceChannel>) {
     let mut devices = Vec::new();
     let mut channels = Vec::new();
@@ -92,10 +96,10 @@ pub(crate) fn capture(
         else {
             continue;
         };
-        if unrestored.contains(&binding.node) {
-            continue;
-        }
         for (node, id) in binding.channels {
+            if unrestored.contains(&node) {
+                continue;
+            }
             let Some(channel) = set.channels.iter().find(|channel| channel.id == id) else {
                 continue;
             };
@@ -117,14 +121,69 @@ pub(crate) fn capture(
                         .tunes_itself()
                 })
         });
-        if !follows_a_scan {
+        if !follows_a_scan && !unrestored.contains(&binding.node) {
             devices.push(WorkspaceDevice {
+                settings: still_remembering(stored.device(&binding.node), set),
                 node: binding.node,
-                settings: set.settings.clone(),
             });
         }
     }
     (devices, channels)
+}
+
+/// What a radio saves: its live settings, with what its node remembered that this radio cannot
+/// take put back. A different radio than the one these settings were left by may have no bias tee
+/// or no such gain stage; the node goes on remembering it, so the radio that can take it gets it
+/// back.
+fn still_remembering(saved: Option<&WorkspaceDevice>, set: &DeviceSet) -> DeviceSettings {
+    let mut kept = set.settings.clone();
+    if let Some(saved) = saved {
+        let taken = saved.settings.supported_by(&set.capabilities);
+        kept.merge_from(&untaken(&saved.settings, &taken));
+    }
+    kept
+}
+
+fn untaken(saved: &DeviceSettings, taken: &DeviceSettings) -> DeviceSettings {
+    DeviceSettings {
+        center_hz: saved.center_hz.filter(|_| taken.center_hz.is_none()),
+        sample_rate: saved.sample_rate.filter(|_| taken.sample_rate.is_none()),
+        ppm: saved.ppm.filter(|_| taken.ppm.is_none()),
+        offset_hz: saved.offset_hz.filter(|_| taken.offset_hz.is_none()),
+        antenna: saved.antenna.clone().filter(|_| taken.antenna.is_none()),
+        bandwidth: saved.bandwidth.filter(|_| taken.bandwidth.is_none()),
+        dc_block: saved.dc_block.filter(|_| taken.dc_block.is_none()),
+        bias_tee: saved.bias_tee.filter(|_| taken.bias_tee.is_none()),
+        agc: saved.agc.clone().filter(|_| taken.agc.is_none()),
+        gains: saved
+            .gains
+            .iter()
+            .filter(|gain| !taken.gains.iter().any(|held| held.stage == gain.stage))
+            .cloned()
+            .collect(),
+        extra: saved
+            .extra
+            .iter()
+            .filter(|extra| !taken.extra.iter().any(|held| held.name == extra.name))
+            .cloned()
+            .collect(),
+        streams: saved
+            .streams
+            .iter()
+            .filter(|stream| {
+                !taken
+                    .streams
+                    .iter()
+                    .any(|held| held.stream == stream.stream)
+            })
+            .cloned()
+            .collect(),
+        rx_inputs: saved
+            .rx_inputs
+            .clone()
+            .filter(|_| taken.rx_inputs.is_none()),
+        ..DeviceSettings::default()
+    }
 }
 
 pub(crate) fn save_active(state: &AppState) -> Result<(), StoreError> {
@@ -150,7 +209,7 @@ fn live_state(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let (devices, channels) = capture(graph, &state.engine.snapshot(), &unrestored);
+    let (devices, channels) = capture(graph, &state.engine.snapshot(), &unrestored, &stored);
     stored.merge(devices);
     stored.merge_channels(channels);
     for held in array::capture_tunes(state) {
@@ -159,49 +218,90 @@ fn live_state(
     Ok(stored)
 }
 
+/// What a live settings change lands on, named the way the engine knows it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Turned<'a> {
+    Radio(u32),
+    Channel { set: u32, channel: u32 },
+    Array(&'a str),
+}
+
+/// Runs `change` as one step of the active workspace's history, attributed to `author`, so
+/// their undo takes it back. The caller holds the apply gate. A change that fails records
+/// nothing; one on a thing the canvas does not draw has no node whose history could hold it.
+pub(crate) fn recorded<T, E>(
+    state: &AppState,
+    turned: Turned<'_>,
+    author: Option<&str>,
+    change: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let edit = begin_edit(state, turned, author);
+    let changed = change()?;
+    if let Some(edit) = edit {
+        finish_edit(state, &edit);
+    }
+    Ok(changed)
+}
+
 /// A settings change in flight: which node the operator is turning, and where the workspace stood
 /// before the turn. Held across the engine patch so the history can record both sides of it.
-pub(crate) struct SettingsEdit {
+struct SettingsEdit {
     workspace: i64,
     node: String,
     graph: PatchGraph,
     before: WorkspaceState,
     author: Option<String>,
+    channel: bool,
 }
 
-/// Opens a settings change for the node the patch lands on, or `None` when it lands on a radio the
-/// active workspace does not draw: an ad-hoc device has no node whose history could hold it.
-pub(crate) fn begin_edit(
-    state: &AppState,
-    ds: u32,
-    channel: Option<u32>,
-    author: Option<&str>,
-) -> Option<SettingsEdit> {
-    let active = state.store.active_workspace().ok()??;
+fn begin_edit(state: &AppState, turned: Turned<'_>, author: Option<&str>) -> Option<SettingsEdit> {
+    let active = unrecorded_on_error(state.store.active_workspace())??;
     let graph = active.snapshot.graph;
-    let binding = bind(&graph, &state.engine.snapshot())
-        .into_iter()
-        .find(|binding| binding.device_set == ds)?;
-    let node = match channel {
-        Some(channel) => binding
-            .channels
-            .iter()
-            .find(|(_, bound)| *bound == channel)?
-            .0
-            .clone(),
-        None => binding.node,
-    };
-    let before = live_state(state, active.info.id, &graph).ok()?;
+    let node = turned_node(state, &graph, turned)?;
+    let before = unrecorded_on_error(live_state(state, active.info.id, &graph))?;
     Some(SettingsEdit {
         workspace: active.info.id,
         node,
         graph,
         before,
         author: author.map(str::to_owned),
+        channel: matches!(turned, Turned::Channel { .. }),
     })
 }
 
-pub(crate) fn finish_edit(state: &AppState, edit: SettingsEdit) {
+fn turned_node(state: &AppState, graph: &PatchGraph, turned: Turned<'_>) -> Option<String> {
+    let (set, channel) = match turned {
+        Turned::Array(node) => {
+            let held = graph.node(node)?;
+            return matches!(held.body, NodeBody::Array(_)).then(|| node.to_owned());
+        }
+        Turned::Radio(set) => (set, None),
+        Turned::Channel { set, channel } => (set, Some(channel)),
+    };
+    let binding = bind(graph, &state.engine.snapshot())
+        .into_iter()
+        .find(|binding| binding.device_set == set)?;
+    match channel {
+        Some(channel) => binding
+            .channels
+            .into_iter()
+            .find(|(_, bound)| *bound == channel)
+            .map(|(node, _)| node),
+        None => Some(binding.node),
+    }
+}
+
+fn unrecorded_on_error<T>(read: Result<T, StoreError>) -> Option<T> {
+    read.inspect_err(|err| {
+        tracing::warn!(%err, "could not read the workspace: a settings change goes unrecorded");
+    })
+    .ok()
+}
+
+fn finish_edit(state: &AppState, edit: &SettingsEdit) {
+    if edit.channel {
+        release(state, &edit.node);
+    }
     let after = match live_state(state, edit.workspace, &edit.graph) {
         Ok(after) => after,
         Err(err) => {
@@ -226,8 +326,18 @@ pub(crate) fn finish_edit(state: &AppState, edit: SettingsEdit) {
     }
 }
 
+/// Lets a channel whose restore failed be saved again: what the operator just set is what it holds
+/// now. A radio stays held until its settings land, since one retune does not set them all.
+fn release(state: &AppState, node: &str) {
+    state
+        .unrestored
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|held| held != node);
+}
+
 /// Puts every bound radio and channel back where the settings say, after undo or redo reached a
-/// step that moved them.
+/// step that moved them. A channel takes its settings whole, so it holds what `saved` holds.
 pub(crate) fn restore_settings(state: &AppState, graph: &PatchGraph, saved: &WorkspaceState) {
     let engine = &state.engine;
     let live = engine.snapshot();
@@ -253,6 +363,7 @@ pub(crate) fn restore_settings(state: &AppState, graph: &PatchGraph, saved: &Wor
                 continue;
             };
             let mut settings = stored.settings.clone();
+            settings.params = settings.params.stated();
             let hand = matches!(resolved.patch.held(&node), Some(Held::Hand));
             if let Some((set, heard)) = live_channel(&live, binding.device_set, channel)
                 && (hand || scanned(set, channel))
@@ -264,6 +375,7 @@ pub(crate) fn restore_settings(state: &AppState, graph: &PatchGraph, saved: &Wor
             }
         }
     }
+    array::restore_tunes(state, graph, saved);
 }
 
 fn live_channel(
@@ -295,7 +407,7 @@ fn learned_trunks(systems: &[sdrmm_wire::TrunkSystemStatus]) -> Vec<sdrmm_wire::
                 .channel_map
                 .iter()
                 .filter(|channel| channel.source == sdrmm_wire::TrunkChannelSource::Learned)
-                .map(|channel| sdrmm_wire::DmrChannelEntry {
+                .map(|channel| sdrmm_wire::TrunkChannelEntry {
                     lcn: channel.logical_channel,
                     freq_hz: channel.freq_hz,
                 })
@@ -305,56 +417,15 @@ fn learned_trunks(systems: &[sdrmm_wire::TrunkSystemStatus]) -> Vec<sdrmm_wire::
 }
 
 pub(crate) fn spawn_autosave(state: &AppState) {
-    let mut events = state.engine.subscribe_events();
-    let state = state.clone();
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!("no runtime in context: the workspace's settings will not be saved");
-        return;
-    };
-    let _guard = handle.enter();
-    tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(event) if !touches_settings(&event) => continue,
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => break,
+    let kept = state.clone();
+    state
+        .supervisor
+        .after_bursts("settings autosave", AUTOSAVE, touches_settings, move || {
+            let _serialized = lock_gate(&kept.apply_gate);
+            if let Err(err) = save_active(&kept) {
+                tracing::warn!(%err, "could not persist the workspace's settings");
             }
-            let hard = Instant::now() + AUTOSAVE_MAX_WAIT;
-            let mut idle = Instant::now() + AUTOSAVE_IDLE;
-            let mut open = true;
-            while open {
-                tokio::select! {
-                    () = tokio::time::sleep_until(idle.min(hard)) => break,
-                    received = events.recv() => match received {
-                        Ok(event) => {
-                            if touches_settings(&event) {
-                                idle = Instant::now() + AUTOSAVE_IDLE;
-                            }
-                        }
-                        Err(RecvError::Lagged(_)) => idle = Instant::now() + AUTOSAVE_IDLE,
-                        Err(RecvError::Closed) => open = false,
-                    },
-                }
-            }
-            let saving = state.clone();
-            match tokio::task::spawn_blocking(move || {
-                let _serialized = saving
-                    .apply_gate
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                save_active(&saving)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => tracing::warn!(%err, "could not persist the workspace's settings"),
-                Err(err) => tracing::warn!(%err, "settings autosave panicked"),
-            }
-            if !open {
-                break;
-            }
-        }
-    });
+        });
 }
 
 fn touches_settings(event: &ServerEvent) -> bool {
@@ -421,6 +492,14 @@ pub(crate) fn reconcile(
                 tracing::warn!(%err, set = set.id, "could not stop a hunt on switch");
             }
         }
+        if let Some(export) = set.network_export.as_ref() {
+            match engine.stop_network_export(set.id, &export.node) {
+                Ok(stopped) => crate::recorders::export_stopped(engine, &stopped),
+                Err(err) => {
+                    tracing::warn!(%err, set = set.id, "could not stop a network export on switch");
+                }
+            }
+        }
         for channel in &set.channels {
             if binding.channels.iter().any(|(_, id)| *id == channel.id) {
                 continue;
@@ -433,13 +512,9 @@ pub(crate) fn reconcile(
                 }
             }
         }
-        match restore_device(engine, &state.store, set.id, &binding.node, saved) {
-            Ok(Restored::Whole) => {}
-            Ok(Restored::Partial) => report.unrestored.push(binding.node.clone()),
-            Err(err) => {
-                tracing::warn!(err, set = set.id, "could not restore a radio on switch");
-                report.unrestored.push(binding.node.clone());
-            }
+        if let Err(err) = restore_device(engine, &state.store, set.id, &binding.node, saved) {
+            tracing::warn!(err, set = set.id, "could not restore a radio on switch");
+            report.unrestored.push(binding.node.clone());
         }
         for (node, channel) in &binding.channels {
             let Some(stored) = saved.channel(node) else {
@@ -459,23 +534,13 @@ pub(crate) fn reconcile(
     report
 }
 
-/// How much of what a node remembered the radio bound there could actually take.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Restored {
-    Whole,
-    /// A different radio is bound than the one these settings were left by, and it has no bias tee
-    /// or no such gain stage. What it can take lands; the node goes on remembering the rest, so the
-    /// radio that can take it gets it back.
-    Partial,
-}
-
 pub(crate) fn restore_device(
     engine: &sdrmm_engine::Engine,
     store: &Store,
     device_set: u32,
     node: &str,
     saved: &WorkspaceState,
-) -> Result<Restored, String> {
+) -> Result<(), String> {
     put_device(
         engine,
         store,
@@ -491,7 +556,7 @@ fn step_device(
     device_set: u32,
     node: &str,
     saved: &WorkspaceState,
-) -> Result<Restored, String> {
+) -> Result<(), String> {
     put_device(
         engine,
         store,
@@ -509,26 +574,18 @@ fn put_device(
     (device_set, node): (u32, &str),
     saved: &WorkspaceState,
     patch: DevicePatch,
-) -> Result<Restored, String> {
+) -> Result<(), String> {
     let remembered = saved
         .device(node)
-        .map(|device| device.settings.clone())
-        .unwrap_or_default()
+        .map_or_default(|device| device.settings.clone())
         .calibrated(&calibration::of(engine, store, device_set));
     if remembered == DeviceSettings::default() {
-        return Ok(Restored::Whole);
+        return Ok(());
     }
     let capabilities = engine
         .capabilities(device_set)
         .ok_or_else(|| format!("device set {device_set} is not open"))?;
-    let taken = remembered.supported_by(&capabilities);
-    let whole = taken == remembered;
-    patch(engine, device_set, taken).map_err(|err| err.to_string())?;
-    Ok(if whole {
-        Restored::Whole
-    } else {
-        Restored::Partial
-    })
+    patch(engine, device_set, remembered.supported_by(&capabilities)).map_err(|err| err.to_string())
 }
 
 pub(crate) fn channel_settings(
@@ -542,7 +599,7 @@ pub(crate) fn channel_settings(
         .filter(|channel| channel.settings.params.type_id() == channel_type)
         .map(|channel| channel.settings.clone())
         .or_else(|| {
-            let mut settings = ChannelSettings::default_for(channel_type)?;
+            let mut settings = sdrmm_decoder::default_settings(channel_type)?;
             if let Some(center_hz) = center_hz {
                 settings.frequency_hz = center_hz;
             }
@@ -552,6 +609,8 @@ pub(crate) fn channel_settings(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use sdrmm_wire::DeviceBackend;
+
     use sdrmm_device::{DeviceDriver, DeviceError, DeviceRegistry, SdrDevice};
     use sdrmm_wire::{
         DeviceInfo, DeviceNode, DeviceRef, NodeBody, PatchNode, Position, TrunkChannelSource,
@@ -566,8 +625,8 @@ pub(crate) mod tests {
     }
 
     impl DeviceDriver for NamedOnly {
-        fn id(&self) -> &'static str {
-            "named"
+        fn id(&self) -> DeviceBackend {
+            DeviceBackend::HACKRF
         }
 
         fn probe(&self) -> Vec<DeviceInfo> {
@@ -594,7 +653,7 @@ pub(crate) mod tests {
 
     fn info(key: &str) -> DeviceInfo {
         DeviceInfo {
-            driver: "named".to_string(),
+            driver: DeviceBackend::HACKRF,
             key: key.to_string(),
             label: format!("named {key}"),
             serial: None,
@@ -605,8 +664,8 @@ pub(crate) mod tests {
     struct HardwareOnly;
 
     impl DeviceDriver for HardwareOnly {
-        fn id(&self) -> &'static str {
-            "hardware"
+        fn id(&self) -> DeviceBackend {
+            DeviceBackend::AIRSPY
         }
 
         fn probe(&self) -> Vec<DeviceInfo> {
@@ -624,8 +683,7 @@ pub(crate) mod tests {
             id: "device".to_string(),
             body: NodeBody::Device(DeviceNode {
                 device: Some(reference),
-                locked_streams: Vec::new(),
-                split_tuning: false,
+                ..DeviceNode::default()
             }),
             position: Position { x: 0.0, y: 0.0 },
             size: None,
@@ -648,7 +706,7 @@ pub(crate) mod tests {
             .create_workspace(
                 "remote",
                 &workspace_naming(DeviceRef {
-                    backend: "named".to_string(),
+                    backend: DeviceBackend::HACKRF,
                     serial: None,
                     key: Some("10.0.0.5:1234".to_string()),
                 }),
@@ -664,7 +722,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(DeviceInfo::id)
                 .collect::<Vec<_>>(),
-            vec!["named:10.0.0.5:1234".to_string()]
+            vec!["hackrf:10.0.0.5:1234".to_string()]
         );
     }
 
@@ -675,7 +733,7 @@ pub(crate) mod tests {
             .create_workspace(
                 "bench",
                 &workspace_naming(DeviceRef {
-                    backend: "hardware".to_string(),
+                    backend: DeviceBackend::AIRSPY,
                     serial: None,
                     key: Some("00000001".to_string()),
                 }),
@@ -685,7 +743,7 @@ pub(crate) mod tests {
             .create_workspace(
                 "serial",
                 &workspace_naming(DeviceRef {
-                    backend: "named".to_string(),
+                    backend: DeviceBackend::HACKRF,
                     serial: Some("00000001".to_string()),
                     key: None,
                 }),
@@ -710,16 +768,12 @@ pub(crate) mod tests {
 
     fn status(
         node: &str,
-        color_code: Option<u8>,
+        color_code: Option<u16>,
         map: &[(u16, u64, TrunkChannelSource)],
     ) -> TrunkSystemStatus {
         TrunkSystemStatus {
             node: node.to_owned(),
-            detected: None,
             carriers: 1,
-            control: None,
-            followers: Vec::new(),
-            problems: Vec::new(),
             channel_map: map
                 .iter()
                 .map(
@@ -731,11 +785,8 @@ pub(crate) mod tests {
                     },
                 )
                 .collect(),
-            probes: Vec::new(),
-            searching: 0,
-            candidates: 0,
-            other_control_hz: Vec::new(),
             color_code,
+            ..TrunkSystemStatus::default()
         }
     }
 
@@ -758,7 +809,7 @@ pub(crate) mod tests {
         assert_eq!(saved[0].color_code, Some(10));
         assert_eq!(
             saved[0].channels,
-            vec![sdrmm_wire::DmrChannelEntry {
+            vec![sdrmm_wire::TrunkChannelEntry {
                 lcn: 17,
                 freq_hz: 451_012_500,
             }],

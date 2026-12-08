@@ -1,5 +1,5 @@
 use num_complex::Complex;
-use sdrmm_dsp::FmDemod;
+use sdrmm_dsp::{FmDemod, MovingAverage, SyncDetector, demod::sync::CrossingClock};
 
 pub(crate) const RATE: f64 = 48_000.0;
 pub(super) const CHUNK: usize = 4_096;
@@ -8,6 +8,7 @@ const NOMINAL_DEVIATION_HZ: f64 = 2_400.0;
 const DC_TRACK_SAMPLES: f32 = 2_400.0;
 const BOXCAR_MAX: usize = 32;
 const TIMING_GAIN: f64 = 0.12;
+const RECORD_LIMIT: usize = 4_096;
 
 pub(super) struct FrontEnd {
     fm: FmDemod,
@@ -32,77 +33,54 @@ impl FrontEnd {
         }
         &self.audio
     }
+
+    /// The carrier offset, read off the DC the discriminator settles on.
+    pub(super) fn frequency_error_hz(&self) -> f64 {
+        f64::from(self.dc) * NOMINAL_DEVIATION_HZ
+    }
 }
 
-struct Boxcar {
-    ring: [f32; BOXCAR_MAX],
-    len: usize,
-    pos: usize,
-    sum: f64,
+/// The soft symbols one sonde demod decided in a block, kept only while a scope looks.
+pub(super) struct Recorder {
+    on: bool,
+    symbols: Vec<f32>,
 }
 
-impl Boxcar {
-    fn new(len: usize) -> Self {
+impl Recorder {
+    pub(super) fn new() -> Self {
         Self {
-            ring: [0.0; BOXCAR_MAX],
-            len: len.clamp(1, BOXCAR_MAX),
-            pos: 0,
-            sum: 0.0,
+            on: false,
+            symbols: Vec::with_capacity(RECORD_LIMIT),
         }
     }
 
-    fn push(&mut self, x: f32) -> f32 {
-        self.sum += f64::from(x) - f64::from(self.ring[self.pos]);
-        self.ring[self.pos] = x;
-        self.pos = (self.pos + 1) % self.len;
-        (self.sum / self.len as f64) as f32
+    pub(super) fn start(&mut self, on: bool) {
+        self.on = on;
+        self.symbols.clear();
     }
-}
 
-struct ClockRecovery {
-    step: f64,
-    phase: f64,
-    prev: f32,
-}
-
-impl ClockRecovery {
-    fn new(baud: f64) -> Self {
-        Self {
-            step: baud / RATE,
-            phase: 0.0,
-            prev: 0.0,
+    pub(super) fn push(&mut self, symbol: f32) {
+        if self.on && self.symbols.len() < RECORD_LIMIT {
+            self.symbols.push(symbol);
         }
     }
 
-    fn push(&mut self, x: f32) -> Option<f32> {
-        let start = self.phase;
-        let mut next = start + self.step;
-        if (self.prev < 0.0) != (x < 0.0) {
-            let frac = f64::from(self.prev / (self.prev - x));
-            let crossing = start + self.step * frac;
-            next -= TIMING_GAIN * (crossing - crossing.round());
-        }
-        let symbol = (start < 0.5 && next >= 0.5).then(|| {
-            let frac = ((0.5 - start) / (next - start)) as f32;
-            self.prev + (x - self.prev) * frac
-        });
-        self.phase = next.rem_euclid(1.0);
-        self.prev = x;
-        symbol
+    pub(super) fn symbols(&self) -> &[f32] {
+        &self.symbols
     }
 }
 
 pub(super) struct SymbolClock {
-    boxcar: Boxcar,
-    clock: ClockRecovery,
+    boxcar: MovingAverage,
+    clock: CrossingClock,
 }
 
 impl SymbolClock {
     pub(super) fn new(baud: f64, smoothing: f64) -> Self {
         let samples = (RATE / baud * smoothing).round() as usize;
         Self {
-            boxcar: Boxcar::new(samples),
-            clock: ClockRecovery::new(baud),
+            boxcar: MovingAverage::new(samples.clamp(1, BOXCAR_MAX)),
+            clock: CrossingClock::new(RATE, baud, TIMING_GAIN),
         }
     }
 
@@ -128,10 +106,7 @@ impl Polarity {
 }
 
 pub(super) struct SyncMatcher {
-    pattern: u64,
-    mask: u64,
-    tolerance: u32,
-    register: u64,
+    detector: SyncDetector,
 }
 
 impl SyncMatcher {
@@ -139,16 +114,9 @@ impl SyncMatcher {
         let pattern = bits
             .iter()
             .fold(0u64, |acc, &bit| (acc << 1) | u64::from(bit == b'1'));
-        let mask = if bits.len() >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits.len()) - 1
-        };
+        let width = u32::try_from(bits.len()).map_or(64, |len| len.min(64));
         Self {
-            pattern,
-            mask,
-            tolerance,
-            register: 0,
+            detector: SyncDetector::new(pattern, width, tolerance),
         }
     }
 
@@ -165,24 +133,21 @@ impl SyncMatcher {
     }
 
     pub(super) fn push(&mut self, bit: bool) -> Option<Polarity> {
-        self.register = (self.register << 1) | u64::from(bit);
-        let distance = ((self.register ^ self.pattern) & self.mask).count_ones();
-        let width = self.mask.count_ones();
-        if distance <= self.tolerance {
-            Some(Polarity::Normal)
-        } else if width - distance <= self.tolerance {
-            Some(Polarity::Inverted)
+        let inverted = self.detector.push_either(bit)?;
+        Some(if inverted {
+            Polarity::Inverted
         } else {
-            None
-        }
+            Polarity::Normal
+        })
     }
 
+    /// The newest `count` bits, at most the width of the pattern.
     pub(super) fn last_bits(&self, count: u32) -> u64 {
-        self.register & ((1u64 << count) - 1)
+        self.detector.register() & ((1u64 << count) - 1)
     }
 
     pub(super) fn clear(&mut self) {
-        self.register = 0;
+        self.detector.reset();
     }
 }
 

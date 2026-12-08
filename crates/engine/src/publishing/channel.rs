@@ -7,11 +7,14 @@ use std::{
 };
 
 use num_complex::Complex;
-use rtrb::{Consumer, Producer, RingBuffer};
-use sdrmm_channels::{AUDIO_RATE, ChannelCtx, ChannelOutputs, ChannelRx};
-use sdrmm_wire::{ChannelSettings, DecoderEvent};
+use sdrmm_decoder::{AUDIO_RATE, ChannelCtx, ChannelOutputs, VideoPicture};
+use sdrmm_wire::ChannelSettings;
+use tokio::sync::broadcast;
 
-use super::Publisher;
+use super::{
+    Publisher,
+    spare::{Spare, spare},
+};
 use crate::{
     audio::{PcmBlock, PcmPayload},
     audio_recording::AudioTaps,
@@ -19,11 +22,12 @@ use crate::{
     recording::RecorderTap,
     runtime::{ChannelSinks, DecodedSink, dsp_block_len},
     symbols::SymbolBatcher,
-    video::VideoPacket,
+    video::{Lent, VideoPacket},
 };
 
 pub(crate) const IQ_WANTED: u8 = 1;
 pub(crate) const SYMBOLS_WANTED: u8 = 2;
+pub(crate) const VIDEO_WANTED: u8 = 4;
 
 const PUBLICATION_SLACK_S: f64 = 0.25;
 const MIN_PUBLICATION_DEPTH: usize = 64;
@@ -31,9 +35,33 @@ const PUBLICATION_BUDGET_BYTES: usize = 8 << 20;
 const BLOCK_SLACK: usize = 64;
 const OVERFLOW_REPORT_EVERY: Duration = Duration::from_secs(1);
 
-fn iq_capacity(input_rate: f64, device_rate: f64) -> usize {
+pub(crate) fn iq_capacity(input_rate: f64, device_rate: f64) -> usize {
     (dsp_block_len(device_rate) as f64 * input_rate / device_rate.max(1.0)).ceil() as usize
         + BLOCK_SLACK
+}
+
+/// What a decoder fed at `input_rate` off a radio at `device_rate` is told of its input.
+pub(crate) fn decoder_ctx(input_rate: f64, device_rate: f64) -> ChannelCtx {
+    ChannelCtx {
+        input_rate,
+        largest_block: iq_capacity(input_rate, device_rate),
+    }
+}
+
+/// Outputs with room for one block of what a channel on `settings` plays and reports, so its
+/// first block grows none.
+pub(crate) fn block_outputs(device_rate: f64, settings: &ChannelSettings) -> ChannelOutputs {
+    reserved_outputs(audio_capacity(
+        device_rate,
+        sdrmm_decoder::audio_channels(&settings.params),
+    ))
+}
+
+fn reserved_outputs(pcm_capacity: usize) -> ChannelOutputs {
+    let mut outputs = ChannelOutputs::default();
+    outputs.audio_pcm.reserve(pcm_capacity);
+    outputs.events.reserve(16);
+    outputs
 }
 
 fn audio_capacity(device_rate: f64, channels: u8) -> usize {
@@ -68,8 +96,8 @@ pub(crate) struct ChannelPacket {
 pub(crate) struct ChannelPublisher {
     pub(crate) queue: Publisher<ChannelPacket>,
     wanted: Arc<AtomicU8>,
-    retired_rx: Producer<Box<dyn ChannelRx>>,
-    fresh_rx: Consumer<Box<dyn ChannelRx>>,
+    /// The decoder that takes over after a crash or a retune, built on the publisher thread.
+    pub(crate) spare: Spare,
 }
 
 impl ChannelPublisher {
@@ -81,31 +109,29 @@ impl ChannelPublisher {
         decoded: DecodedSink,
     ) -> std::io::Result<Self> {
         let iq_capacity = iq_capacity(rate, device_rate);
-        let pcm_capacity = audio_capacity(
-            device_rate,
-            sdrmm_channels::audio_channels(&settings.params),
-        );
+        let pcm_capacity =
+            audio_capacity(device_rate, sdrmm_decoder::audio_channels(&settings.params));
         let depth = publication_depth(
             device_rate,
             iq_capacity * size_of::<Complex<f32>>() + pcm_capacity * size_of::<f32>(),
         );
         let device_set = decoded.device_set();
         let channel = decoded.channel();
-        let settings = settings.clone();
-        let make_rx = move || sdrmm_channels::create(ChannelCtx { input_rate: rate }, &settings);
-        let (retired_rx, mut old_rx) = RingBuffer::<Box<dyn ChannelRx>>::new(1);
-        let (mut ready_rx, fresh_rx) = RingBuffer::new(1);
-        let fresh = make_rx().map_err(std::io::Error::other)?;
-        if ready_rx.push(fresh).is_err() {
-            return Err(std::io::Error::other("receiver pool initialization failed"));
-        }
-        let mut rebuild_rx = false;
+        let mut tuned = settings.clone();
+        let (spare, mut maker) = spare(
+            Box::new(move |frequency_hz| {
+                tuned.frequency_hz = frequency_hz;
+                sdrmm_decoder::create(decoder_ctx(rate, device_rate), &tuned)
+            }),
+            settings.frequency_hz,
+        )
+        .map_err(std::io::Error::other)?;
         let wanted = Arc::new(AtomicU8::new(subscriptions(&sinks)));
         let poll_wanted = wanted.clone();
         let poll_sinks = sinks.clone();
         let mut iq = IqTap::new(rate);
         let mut symbols = SymbolBatcher::new();
-        let mut video_seq = 0u32;
+        let mut live = LiveView::default();
         let mut previous_end = 0;
         let metrics = sinks.publication.clone();
         let overflow = metrics.clone();
@@ -115,13 +141,7 @@ impl ChannelPublisher {
             "sdrmm-publish",
             depth,
             || ChannelPacket {
-                outputs: ChannelOutputs {
-                    audio_pcm: Vec::with_capacity(pcm_capacity),
-                    events: Vec::with_capacity(16),
-                    video: Vec::with_capacity(2),
-                    images: Vec::with_capacity(2),
-                    ..Default::default()
-                },
+                outputs: reserved_outputs(pcm_capacity),
                 iq: Vec::with_capacity(iq_capacity),
                 iq_start: 0,
                 input_len: 0,
@@ -168,22 +188,16 @@ impl ChannelPublisher {
                 for event in packet.outputs.events.drain(..) {
                     decoded.publish(packet.frequency, event);
                 }
-                if let Some(status) = packet.outputs.broadcast.take() {
-                    decoded.publish(packet.frequency, DecoderEvent::Broadcast(status));
+                if let Some(status) = packet.outputs.status.take() {
+                    decoded.publish_status(packet.frequency, status);
                 }
-                for image in packet.outputs.images.drain(..) {
+                live.publish(&sinks.video_tx, packet.video_position, &mut packet.outputs);
+                for image in packet.outputs.drain_images() {
                     decoded.publish_image(packet.frequency, image);
-                }
-                for picture in packet.outputs.video.drain(..) {
-                    let _ = sinks.video_tx.send(VideoPacket {
-                        seq: video_seq,
-                        timestamp: packet.video_position,
-                        picture: Arc::new(picture),
-                    });
-                    video_seq = video_seq.wrapping_add(1);
                 }
                 packet.recorder = None;
                 packet.outputs.reset();
+                live.reclaim(&mut packet.outputs);
                 packet.iq.clear();
             },
             move || {
@@ -200,42 +214,15 @@ impl ChannelPublisher {
                     overflow_seen = now;
                 }
                 poll_wanted.store(subscriptions(&poll_sinks), Ordering::Relaxed);
-                if let Ok(old) = old_rx.pop() {
-                    drop(old);
-                    rebuild_rx = true;
-                }
-                if rebuild_rx {
-                    match make_rx() {
-                        Ok(rx) => {
-                            rebuild_rx = ready_rx.push(rx).is_err();
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "receiver recovery preparation failed")
-                        }
-                    }
-                }
+                maker.poll();
             },
             metrics,
         )?;
         Ok(Self {
             queue,
             wanted,
-            retired_rx,
-            fresh_rx,
+            spare,
         })
-    }
-
-    pub(crate) fn recover(&mut self, receiver: &mut Box<dyn ChannelRx>) -> bool {
-        if self.retired_rx.slots() == 0 {
-            return false;
-        }
-        let Ok(mut fresh) = self.fresh_rx.pop() else {
-            return false;
-        };
-        std::mem::swap(receiver, &mut fresh);
-        let result = self.retired_rx.push(fresh);
-        debug_assert!(result.is_ok());
-        true
     }
 
     pub(crate) fn wanted(&self) -> u8 {
@@ -243,17 +230,52 @@ impl ChannelPublisher {
     }
 }
 
+/// The live view of one channel: its pictures in order, lent to the viewers.
+#[derive(Default)]
+struct LiveView {
+    seq: u32,
+    lent: Lent,
+}
+
+impl LiveView {
+    /// Sends what `outputs` shows on the live view, stamped `timestamp`.
+    fn publish(
+        &mut self,
+        video: &broadcast::Sender<VideoPacket>,
+        timestamp: u64,
+        outputs: &mut ChannelOutputs,
+    ) {
+        outputs.drain_live(|picture| self.send(video, timestamp, picture));
+    }
+
+    fn send(
+        &mut self,
+        video: &broadcast::Sender<VideoPacket>,
+        timestamp: u64,
+        picture: VideoPicture,
+    ) {
+        let _ = video.send(VideoPacket {
+            seq: self.seq,
+            timestamp,
+            picture: self.lent.lend(picture),
+        });
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn reclaim(&mut self, outputs: &mut ChannelOutputs) {
+        self.lent.reclaim(outputs);
+    }
+}
+
 fn subscriptions(sinks: &ChannelSinks) -> u8 {
     (u8::from(sinks.iq_tx.receiver_count() > 0) * IQ_WANTED)
         | (u8::from(sinks.symbol_tx.receiver_count() > 0) * SYMBOLS_WANTED)
+        | (u8::from(sinks.video_tx.receiver_count() > 0) * VIDEO_WANTED)
 }
 
 fn publish_audio(packet: &ChannelPacket, sinks: &ChannelSinks) {
-    let payload = if !packet.outputs.audio_pcm.is_empty() {
-        PcmPayload::Samples(Arc::from(packet.outputs.audio_pcm.as_slice()))
-    } else if packet.silence > 0 {
-        PcmPayload::Silence(packet.silence)
-    } else {
+    let Some(payload) = audio_payload(&packet.outputs.audio_pcm, packet.silence, packet.channels)
+    else {
         return;
     };
     let block = PcmBlock {
@@ -267,9 +289,87 @@ fn publish_audio(packet: &ChannelPacket, sinks: &ChannelSinks) {
     let _ = sinks.pcm_tx.send(block);
 }
 
+/// A decoder's own mute (a tone squelch, a call without its key) leaves exact zeros. They travel
+/// as silence, so listeners, audio FX and recorders treat them like a closed squelch.
+fn audio_payload(pcm: &[f32], silence: usize, channels: u8) -> Option<PcmPayload> {
+    if pcm.is_empty() {
+        return (silence > 0).then_some(PcmPayload::Silence(silence));
+    }
+    if pcm.iter().all(|&sample| sample == 0.0) {
+        return Some(PcmPayload::Silence(
+            pcm.len() / usize::from(channels.max(1)),
+        ));
+    }
+    Some(PcmPayload::Samples(Arc::from(pcm)))
+}
+
 #[cfg(test)]
 mod tests {
+    use sdrmm_decoder::DecodedImage;
+
     use super::*;
+
+    #[test]
+    fn a_viewer_sees_the_redraws_then_the_finished_picture_and_hands_them_back() {
+        let (video, mut viewer) = broadcast::channel(8);
+        let mut live = LiveView::default();
+        let mut outputs = ChannelOutputs::default();
+        if let Some(picture) = outputs.show() {
+            picture.draw_grey(1, 1, &[1]);
+        }
+        outputs.publish(DecodedImage {
+            source: "probe".into(),
+            mode: "Test".to_owned(),
+            complete: true,
+            lines: 2,
+            picture: VideoPicture::grey(1, 2, &[2, 2]),
+        });
+        live.publish(&video, 7, &mut outputs);
+        let seen: Vec<VideoPacket> = std::iter::from_fn(|| viewer.try_recv().ok()).collect();
+        let shown: Vec<_> = seen
+            .iter()
+            .map(|packet| (packet.seq, packet.timestamp, packet.picture.height))
+            .collect();
+        assert_eq!(shown, [(0, 7, 1), (1, 7, 2)]);
+        assert_eq!(outputs.images().len(), 1, "the image still goes out as one");
+        let lent: Vec<_> = seen
+            .iter()
+            .map(|packet| packet.picture.luma.as_ptr())
+            .collect();
+        drop(seen);
+        outputs.reset();
+        live.reclaim(&mut outputs);
+        let mut draw = || {
+            outputs.show().map(|picture| {
+                picture.planes(1, 1);
+                picture.luma.as_ptr()
+            })
+        };
+        let drawn = [draw(), draw()];
+        assert!(
+            lent.iter().all(|at| drawn.contains(&Some(*at))),
+            "every picture the viewer let go of was drawn into again"
+        );
+    }
+
+    #[test]
+    fn a_decoders_own_mute_travels_as_silence() {
+        assert!(matches!(
+            audio_payload(&[0.0; 960], 0, 2),
+            Some(PcmPayload::Silence(480))
+        ));
+        assert!(matches!(
+            audio_payload(&[], 300, 1),
+            Some(PcmPayload::Silence(300))
+        ));
+        assert!(audio_payload(&[], 0, 1).is_none());
+        let mut heard = [0.0; 480];
+        heard[479] = 0.01;
+        assert!(matches!(
+            audio_payload(&heard, 0, 1),
+            Some(PcmPayload::Samples(samples)) if samples.len() == 480
+        ));
+    }
 
     fn slack_ms(device_rate: f64, depth: usize) -> f64 {
         depth as f64 * dsp_block_len(device_rate) as f64 / device_rate * 1000.0

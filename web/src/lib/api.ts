@@ -1,10 +1,11 @@
 import { keepPreviousData, queryOptions } from "@tanstack/react-query";
 import createClient from "openapi-fetch";
 import type { paths } from "../generated/schema";
-import { getToken, rejectToken, withToken } from "./auth";
+import { getToken, rejectToken, signalUnauthorized, withToken } from "./auth";
 import { authorKey } from "./presence";
 import type {
   AboutResponse,
+  Account,
   ApiError,
   ArrayRecordingStarted,
   ArrayTuneRequest,
@@ -37,23 +38,26 @@ import type {
   DeviceInfo,
   DeviceSettings,
   DevicesResponse,
-  DfFusionState,
+  DfFusionView,
   DiagnosticsReport,
   DoctorReport,
+  EncoderTypesResponse,
   ErrorCode,
+  ExamplesResponse,
   ExportFormat,
   IonosondeReport,
   LicenseTextResponse,
   LogGroupKey,
+  MatrixSignInPrompt,
+  MatrixSignInState,
+  Me,
   NanoVnaAntenna,
   NanoVnaAntennaRequest,
   NanoVnaLibraryResponse,
   NanoVnaMeasurement,
   NanoVnaMeasurementInfo,
-  NmeaDevicesResponse,
   NodeActed,
   NodeAction,
-  OccupancyReport,
   PairingOffer,
   PatchApplyReport,
   PatchCatalog,
@@ -70,13 +74,15 @@ import type {
   RecordingFormat,
   RecordingInfo,
   RecordingsResponse,
-  RemoteStatus,
-  ResolvedState,
   SatelliteCatalogResponse,
   SavedRadio,
   SaveNanoVnaMeasurementRequest,
   SaveRadioRequest,
-  ScannerStatus,
+  SerialDevicesResponse,
+  ServerOutputsResponse,
+  SkyScanStatus,
+  SpeechModel,
+  SpeechModelsResponse,
   StateSnapshot,
   SurveyAction,
   SurveyGrid,
@@ -92,8 +98,14 @@ import type {
   WorkspaceSnapshot,
   WorkspacesResponse,
 } from "./types";
+import type { TransportOffer } from "./ws";
 
-export const client = createClient<paths>({ baseUrl: "/" });
+/** Resolves `fetch` per call, so a shim installed after this module loads (the site demo) still applies. */
+function currentFetch(request: Request): Promise<Response> {
+  return globalThis.fetch(request);
+}
+
+export const client = createClient<paths>({ baseUrl: "/", fetch: currentFetch });
 
 export const AUTHOR_HEADER = "x-sdrmm-author";
 
@@ -109,6 +121,7 @@ client.use({
   onResponse({ response }) {
     if (response.status === 401) {
       rejectToken();
+      signalUnauthorized();
     }
     return response;
   },
@@ -117,21 +130,24 @@ client.use({
 export const STATE_KEY = ["get", "/api/state"] as const;
 export const DEVICES_KEY = ["get", "/api/devices"] as const;
 export const NMEA_DEVICES_KEY = ["get", "/api/position/nmea-devices"] as const;
+export const SERIAL_PORTS_KEY = ["get", "/api/serial/ports"] as const;
+export const SERVER_OUTPUTS_KEY = ["get", "/api/audio/outputs"] as const;
 export const CHANNEL_TYPES_KEY = ["get", "/api/channeltypes"] as const;
+export const ENCODER_TYPES_KEY = ["get", "/api/encodertypes"] as const;
 export const PRESETS_KEY = ["get", "/api/presets"] as const;
 export const BOOKMARKS_KEY = ["get", "/api/bookmarks"] as const;
+export const ACCOUNTS_KEY = ["get", "/api/accounts"] as const;
 export const SAVED_RADIOS_KEY = ["get", "/api/saved-radios"] as const;
 export const RECORDINGS_KEY = ["get", "/api/recordings"] as const;
 export const AUDIO_RECORDINGS_KEY = ["get", "/api/audiorecordings"] as const;
 export const DECODER_LOG_KEY = ["get", "/api/decoderlog"] as const;
 export const TEMPLATES_KEY = ["get", "/api/templates"] as const;
+export const EXAMPLES_KEY = ["get", "/api/examples"] as const;
 export const AUTH_KEY = ["get", "/api/auth"] as const;
 export const DOCTOR_KEY = ["get", "/api/doctor"] as const;
 export const DIAGNOSTICS_KEY = ["get", "/api/diagnostics"] as const;
-export const OCCUPANCY_KEY = ["get", "/api/occupancy"] as const;
 export const IONOSONDE_KEY = ["get", "/api/ionosonde"] as const;
 export const ABOUT_KEY = ["get", "/api/about"] as const;
-export const REMOTE_KEY = ["get", "/api/remote"] as const;
 export const WORKSPACES_KEY = ["get", "/api/workspaces"] as const;
 export const PATCH_CATALOG_KEY = ["get", "/api/patch/catalog"] as const;
 export const RESOLVED_KEY = ["get", "/api/workspaces/active/resolved"] as const;
@@ -147,8 +163,9 @@ export const PHONES_KEY = ["get", "/api/phones"] as const;
 export const FUSION_KEY = ["get", "/api/fusion/{node}"] as const;
 export const SURVEY_KEY = ["get", "/api/survey/{node}"] as const;
 export const DENOISE_MODELS_KEY = ["get", "/api/denoise-models"] as const;
+export const SPEECH_MODELS_KEY = ["get", "/api/speech-models"] as const;
 
-const DENOISE_POLL_MS = 500;
+const MODEL_POLL_MS = 500;
 
 export function stateQuery() {
   return queryOptions({
@@ -163,17 +180,6 @@ export function callAudioUrl(url: string): string {
 
 export function capturedImageUrl(url: string): string {
   return withToken(url);
-}
-
-export function occupancyQuery(minSamples: number) {
-  return queryOptions({
-    queryKey: [...OCCUPANCY_KEY, minSamples] as const,
-    queryFn: async (): Promise<OccupancyReport> =>
-      unwrap(
-        await client.GET("/api/occupancy", { params: { query: { min_samples: minSamples } } }),
-      ),
-    refetchInterval: 15_000,
-  });
 }
 
 export function ionosondeQuery(enabled: boolean) {
@@ -221,8 +227,26 @@ export function devicesQuery() {
 export function nmeaDevicesQuery() {
   return queryOptions({
     queryKey: NMEA_DEVICES_KEY,
-    queryFn: async (): Promise<NmeaDevicesResponse> =>
+    queryFn: async (): Promise<SerialDevicesResponse> =>
       unwrap(await client.GET("/api/position/nmea-devices")),
+    staleTime: 5_000,
+  });
+}
+
+export function serialPortsQuery() {
+  return queryOptions({
+    queryKey: SERIAL_PORTS_KEY,
+    queryFn: async (): Promise<SerialDevicesResponse> =>
+      unwrap(await client.GET("/api/serial/ports")),
+    staleTime: 5_000,
+  });
+}
+
+export function serverOutputsQuery() {
+  return queryOptions({
+    queryKey: SERVER_OUTPUTS_KEY,
+    queryFn: async (): Promise<ServerOutputsResponse> =>
+      unwrap(await client.GET("/api/audio/outputs")),
     staleTime: 5_000,
   });
 }
@@ -234,6 +258,10 @@ export async function writeSerial(deviceId: string, serial: string): Promise<str
 
 export async function addNetworkRadio(address: string): Promise<DeviceInfo> {
   return unwrap(await client.POST("/api/devices/network", { body: { address } }));
+}
+
+export async function removeNetworkRadio(address: string): Promise<void> {
+  unwrap(await client.DELETE("/api/devices/network", { body: { address } }));
 }
 
 export async function patchNodeDevice(node: string, settings: DeviceSettings): Promise<void> {
@@ -250,6 +278,14 @@ export function channelTypesQuery() {
     queryKey: CHANNEL_TYPES_KEY,
     queryFn: async (): Promise<ChannelTypesResponse> =>
       unwrap(await client.GET("/api/channeltypes")),
+  });
+}
+
+export function encoderTypesQuery() {
+  return queryOptions({
+    queryKey: ENCODER_TYPES_KEY,
+    queryFn: async (): Promise<EncoderTypesResponse> =>
+      unwrap(await client.GET("/api/encodertypes")),
   });
 }
 
@@ -312,20 +348,48 @@ export async function deleteBookmark(id: number): Promise<void> {
   );
 }
 
-export function remoteQuery(pollMs: (status: RemoteStatus | undefined) => number | false) {
+export function accountsQuery() {
   return queryOptions({
-    queryKey: REMOTE_KEY,
-    queryFn: async (): Promise<RemoteStatus> => unwrap(await client.GET("/api/remote")),
-    refetchInterval: (query) => pollMs(query.state.data),
+    queryKey: ACCOUNTS_KEY,
+    queryFn: async (): Promise<Account[]> => unwrap(await client.GET("/api/accounts")).accounts,
   });
 }
 
-export async function pairRemote(): Promise<RemoteStatus> {
-  return unwrap(await client.POST("/api/remote/pair", {}));
+export async function createAccount(account: Account): Promise<Account> {
+  return unwrap(await client.POST("/api/accounts", { body: account }));
 }
 
-export async function unpairRemote(): Promise<void> {
-  unwrap(await client.DELETE("/api/remote", {}));
+export async function updateAccount(account: Account): Promise<Account> {
+  return unwrap(
+    await client.PUT("/api/accounts/{id}", {
+      params: { path: { id: account.id } },
+      body: account,
+    }),
+  );
+}
+
+export async function deleteAccount(id: string): Promise<void> {
+  unwrap(await client.DELETE("/api/accounts/{id}", { params: { path: { id } } }));
+}
+
+export const SIGN_IN_POLL_MS = 2_000;
+
+export function signInKey(id: string) {
+  return ["get", "/api/accounts/{id}/sign-in", id] as const;
+}
+
+export function signInQuery(id: string, enabled: boolean) {
+  return queryOptions({
+    queryKey: signInKey(id),
+    queryFn: async (): Promise<MatrixSignInState> =>
+      unwrap(await client.GET("/api/accounts/{id}/sign-in", { params: { path: { id } } })),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.state === "pending" ? SIGN_IN_POLL_MS : false),
+  });
+}
+
+export async function startSignIn(id: string): Promise<MatrixSignInPrompt> {
+  return unwrap(await client.POST("/api/accounts/{id}/sign-in", { params: { path: { id } } }));
 }
 
 export function denoiseModelsQuery(enabled: boolean) {
@@ -336,7 +400,7 @@ export function denoiseModelsQuery(enabled: boolean) {
     enabled,
     refetchInterval: (query) =>
       query.state.data?.models.some((model) => model.state === "downloading")
-        ? DENOISE_POLL_MS
+        ? MODEL_POLL_MS
         : false,
   });
 }
@@ -347,6 +411,26 @@ export async function downloadDenoiseModel(model: DenoiseModel): Promise<void> {
 
 export async function deleteDenoiseModel(model: DenoiseModel): Promise<void> {
   unwrap(await client.DELETE("/api/denoise-models/{model}", { params: { path: { model } } }));
+}
+
+export function speechModelsQuery() {
+  return queryOptions({
+    queryKey: SPEECH_MODELS_KEY,
+    queryFn: async (): Promise<SpeechModelsResponse> =>
+      unwrap(await client.GET("/api/speech-models")),
+    refetchInterval: (query) =>
+      query.state.data?.models.some((model) => model.state === "downloading")
+        ? MODEL_POLL_MS
+        : false,
+  });
+}
+
+export async function downloadSpeechModel(model: SpeechModel): Promise<void> {
+  unwrap(await client.POST("/api/speech-models/{model}", { params: { path: { model } } }));
+}
+
+export async function deleteSpeechModel(model: SpeechModel): Promise<void> {
+  unwrap(await client.DELETE("/api/speech-models/{model}", { params: { path: { model } } }));
 }
 
 export function savedRadiosQuery() {
@@ -476,12 +560,52 @@ export async function applyTemplate(id: string, node: string): Promise<void> {
   );
 }
 
+export function examplesQuery() {
+  return queryOptions({
+    queryKey: EXAMPLES_KEY,
+    queryFn: async (): Promise<ExamplesResponse> => unwrap(await client.GET("/api/examples")),
+    staleTime: 30_000,
+  });
+}
+
+export async function importExample(id: string): Promise<number> {
+  return unwrap(await client.POST("/api/examples/{id}/import", { params: { path: { id } } })).id;
+}
+
 export function authQuery() {
   return queryOptions({
     queryKey: AUTH_KEY,
     queryFn: async (): Promise<AuthInfo> => unwrap(await client.GET("/api/auth")),
     staleTime: Number.POSITIVE_INFINITY,
   });
+}
+
+export const ME_KEY = ["get", "/api/me"] as const;
+
+export function meQuery() {
+  return queryOptions({
+    queryKey: ME_KEY,
+    queryFn: async (): Promise<Me> => unwrap(await client.GET("/api/me")),
+    staleTime: Number.POSITIVE_INFINITY,
+    retry: false,
+  });
+}
+
+export function signInUrl(location: Location): string {
+  return `/api/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`;
+}
+
+export async function signOut(): Promise<void> {
+  const out = unwrap(await client.POST("/api/auth/logout"));
+  window.location.assign(out.redirect ?? "/");
+}
+
+export async function webTransportOffer(): Promise<TransportOffer | null> {
+  const transport = unwrap(await client.GET("/api/transport"));
+  if (transport.webtransport === undefined || transport.webtransport === null) {
+    return null;
+  }
+  return { info: transport.webtransport, ticket: transport.ticket ?? null };
 }
 
 export async function serverReachable(): Promise<boolean> {
@@ -519,6 +643,10 @@ export async function createWorkspace(name: string, snapshot?: WorkspaceSnapshot
       body: { name, ...(snapshot ? { snapshot } : {}) },
     }),
   ).id;
+}
+
+export async function createTestWorkspaces(scale: number): Promise<number> {
+  return unwrap(await client.POST("/api/workspaces/test", { body: { scale } })).id;
 }
 
 export async function updateWorkspace(
@@ -564,8 +692,10 @@ export async function activateWorkspace(id: number): Promise<PatchApplyReport> {
   return unwrap(await client.POST("/api/workspaces/{id}/activate", { params: { path: { id } } }));
 }
 
-export async function applyWorkspace(id: number): Promise<PatchApplyReport> {
-  return unwrap(await client.POST("/api/workspaces/{id}/apply", { params: { path: { id } } }));
+/** Brings the workspace up. Null when another one became the active workspace meanwhile. */
+export async function applyWorkspace(id: number): Promise<PatchApplyReport | null> {
+  const result = await client.POST("/api/workspaces/{id}/apply", { params: { path: { id } } });
+  return result.response.status === 409 ? null : unwrap(result);
 }
 
 export async function stepWorkspace(id: number, step: "undo" | "redo"): Promise<WorkspaceDetail> {
@@ -584,15 +714,6 @@ export function patchCatalogQuery() {
   return queryOptions({
     queryKey: PATCH_CATALOG_KEY,
     queryFn: async (): Promise<PatchCatalog> => unwrap(await client.GET("/api/patch/catalog")),
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-}
-
-export function resolvedQuery() {
-  return queryOptions({
-    queryKey: RESOLVED_KEY,
-    queryFn: async (): Promise<ResolvedState> =>
-      unwrap(await client.GET("/api/workspaces/active/resolved")),
     staleTime: Number.POSITIVE_INFINITY,
   });
 }
@@ -642,7 +763,7 @@ export function toolRunQuery(request: ToolRequest | null) {
 export function fusionQuery(node: string) {
   return queryOptions({
     queryKey: [...FUSION_KEY, node] as const,
-    queryFn: async (): Promise<DfFusionState> =>
+    queryFn: async (): Promise<DfFusionView> =>
       unwrap(await client.GET("/api/fusion/{node}", { params: { path: { node } } })),
     staleTime: Number.POSITIVE_INFINITY,
     refetchOnWindowFocus: false,
@@ -679,10 +800,6 @@ export async function startArrayRecording(
 
 export async function stopArrayRecording(node: string): Promise<void> {
   unwrap(await client.DELETE("/api/arrays/{node}/recording", { params: { path: { node } } }));
-}
-
-export async function clearRadarTracks(node: string): Promise<void> {
-  unwrap(await client.DELETE("/api/radar/{node}/tracks", { params: { path: { node } } }));
 }
 
 export function phonesQuery() {
@@ -728,6 +845,12 @@ export function surveyQuery(node: string) {
 export async function controlSurvey(node: string, action: SurveyAction): Promise<SurveyGrid> {
   return unwrap(
     await client.POST("/api/survey/{node}", { params: { path: { node } }, body: { action } }),
+  );
+}
+
+export async function controlSkyScan(node: string, action: SurveyAction): Promise<SkyScanStatus> {
+  return unwrap(
+    await client.POST("/api/sky-scan/{node}", { params: { path: { node } }, body: { action } }),
   );
 }
 
@@ -789,18 +912,6 @@ export async function nodeAction(node: string, action: NodeAction): Promise<Node
     throw new Error(failed.error);
   }
   return acted;
-}
-
-export function scanStatusOf(acted: NodeActed): ScannerStatus | null {
-  if (acted.result !== "controlled") {
-    return null;
-  }
-  for (const ack of acted.with) {
-    if (ack.sweep?.job === "scan") {
-      return ack.sweep.status;
-    }
-  }
-  return null;
 }
 
 export function decoderLogQuery(filter: DecoderLogFilter) {

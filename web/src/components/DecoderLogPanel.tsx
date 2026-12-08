@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
-import { FaceBody, FaceFooter } from "../canvas/nodes/NodeShell";
+import { useWorkspaceSelect } from "../canvas/context";
+import { Inspect, InspectSection } from "../canvas/inspector";
+import { FaceBody, FaceEmpty, FaceFooter } from "../canvas/nodes/NodeShell";
 import {
   clearDecoderLog,
   DECODER_LOG_KEY,
@@ -9,7 +11,6 @@ import {
 } from "../lib/api";
 import { useKindLabel } from "../lib/eventKinds";
 import { useSinkFeed } from "../lib/sinks";
-import { toastError } from "../lib/toasts";
 import type { LogGroupKey } from "../lib/types";
 import { Input } from "./BaseControls";
 import { ConfirmButton } from "./ConfirmButton";
@@ -21,6 +22,7 @@ import {
   COLUMN_STEP,
   type ColumnWidths,
   callsignTitle,
+  clearedCount,
   collectLive,
   DEFAULT_LOG_FILTER,
   droppedNotice,
@@ -31,22 +33,26 @@ import {
   type LogFilter,
   type LogRow,
   logDownloads,
+  type NodeNames,
+  nodeNames,
   readColumnWidths,
   resizeColumn,
-  rowSignature,
+  rowIds,
+  stationOf,
+  stripedAt,
   toQuery,
   totalColumnWidth,
   type WireScope,
   writeColumnWidths,
 } from "./decoderLog";
 import { formatClock } from "./decoderViews";
-import { ChoiceChip } from "./face/Chips";
+import { Chips, ChoiceChip } from "./face/Chips";
 import { FaceFault } from "./face/Fault";
 import { FaceStats, Stat } from "./face/Stats";
 import { formatMhz } from "./format";
 import { RowDetail } from "./LogRowDetail";
 import { groupOf, groupRows, VIEW_CHOICES, viewOf } from "./logGroups";
-import { useRowAnchor } from "./rowAnchor";
+import { WindowedTable } from "./WindowedTable";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -55,35 +61,45 @@ function newestMs(records: readonly { at: string }[]): number {
   return Number.isNaN(at) ? 0 : at;
 }
 
+/** Saves the widths as the state holds them, not as the last render read them. */
+function persistWidths(widths: ColumnWidths): ColumnWidths {
+  writeColumnWidths(widths);
+  return widths;
+}
+
 const LIMIT_CHOICES = LIMIT_OPTIONS.map((n) => ({ value: n, label: String(n) }));
 
 export function DecoderLogPanel({
   wires,
   group,
   onGroup,
+  limit,
+  onLimit,
 }: {
   wires: WireScope;
   group: LogGroupKey | null;
   onGroup: (group: LogGroupKey | null) => void;
+  limit: number;
+  onLimit: (limit: number) => void;
 }) {
   const queryClient = useQueryClient();
-  const [filter, setFilter] = useState<LogFilter>(DEFAULT_LOG_FILTER);
+  const [q, setQ] = useState(DEFAULT_LOG_FILTER.q);
+  const filter = useMemo<LogFilter>(() => ({ q, limit }), [q, limit]);
   const [search, setSearch] = useState(DEFAULT_LOG_FILTER.q);
   const [cleared, setCleared] = useState<number | null>(null);
   const [widths, setWidths] = useState<ColumnWidths>(readColumnWidths);
-  const commit = (): void => writeColumnWidths(widths);
+  const commit = (): void => setWidths(persistWidths);
   const scroller = useRef<HTMLDivElement | null>(null);
+  const named = useWorkspaceSelect((workspace) => nodeNames(workspace.graph));
+  const names = useMemo<NodeNames>(() => new Map(named), [named]);
 
   useEffect(() => {
-    if (search === filter.q) {
+    if (search === q) {
       return;
     }
-    const timer = window.setTimeout(
-      () => setFilter((f) => ({ ...f, q: search })),
-      SEARCH_DEBOUNCE_MS,
-    );
+    const timer = window.setTimeout(() => setQ(search), SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [search, filter.q]);
+  }, [search, q]);
 
   const query = toQuery(filter, wires);
   const log = useQuery({ ...decoderLogQuery(query), enabled: group === null });
@@ -92,8 +108,8 @@ export function DecoderLogPanel({
     enabled: group !== null,
   });
   const groups = useMemo(
-    () => (group === null ? [] : groupRows(grouped.data?.groups ?? [], group)),
-    [grouped.data, group],
+    () => (group === null ? [] : groupRows(grouped.data?.groups ?? [], group, names)),
+    [grouped.data, group, names],
   );
   const feed = useSinkFeed(wires.sink);
   const lost = feed.lost;
@@ -101,26 +117,24 @@ export function DecoderLogPanel({
 
   const entries = log.data?.entries;
   const rows = useMemo(
-    () => buildRows(entries ?? [], collectLive(feed.records, filter, clearedAt)),
-    [entries, feed.records, filter, clearedAt],
+    () => buildRows(entries ?? [], collectLive(feed.records, filter, clearedAt, undefined, names)),
+    [entries, feed.records, filter, clearedAt, names],
   );
 
   const clearMut = useMutation({
     mutationFn: () => clearDecoderLog(query),
     onSuccess: (deleted) => {
-      const live = rows.filter((row) => row.live).length;
       setClearedAt(newestMs(feed.records));
-      setCleared(deleted + live);
+      setCleared(clearedCount(deleted, rows, group === null));
     },
-    onError: toastError,
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: DECODER_LOG_KEY });
     },
   });
 
-  const patch = (next: Partial<LogFilter>): void => {
+  const pickLimit = (next: number): void => {
     setCleared(null);
-    setFilter((f) => ({ ...f, ...next }));
+    onLimit(next);
   };
 
   const source = group === null ? log : grouped;
@@ -131,16 +145,9 @@ export function DecoderLogPanel({
 
   return (
     <>
-      <FaceBody scroll={false}>
-        <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-          <div className="flex items-center gap-2">
-            <Input
-              className={`${FIELD_SM} min-w-0 flex-1`}
-              placeholder="Search station or summary"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              aria-label="Search decoder log"
-            />
+      <Inspect node={wires.sink}>
+        <InspectSection>
+          <Chips inset="none">
             <ChoiceChip
               label="Group"
               title="One row per frequency or station"
@@ -153,7 +160,20 @@ export function DecoderLogPanel({
               title="Row limit"
               value={filter.limit}
               options={LIMIT_CHOICES}
-              onChange={(limit) => patch({ limit })}
+              onChange={pickLimit}
+            />
+          </Chips>
+        </InspectSection>
+      </Inspect>
+      <FaceBody scroll={false}>
+        <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
+          <div className="flex items-center gap-2">
+            <Input
+              className={`${FIELD_SM} min-w-0 flex-1`}
+              placeholder="Search station or summary"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Search decoder log"
             />
           </div>
 
@@ -164,24 +184,17 @@ export function DecoderLogPanel({
             {group === null ? (
               <LogTable
                 rows={rows}
+                names={names}
                 scroller={scroller}
                 widths={widths}
                 setWidths={setWidths}
                 commit={commit}
               />
             ) : (
-              <DecoderLogGroups rows={groups} by={group} scroller={scroller} />
+              <DecoderLogGroups node={wires.sink} rows={groups} by={group} scroller={scroller} />
             )}
 
-            {shown === 0 && (
-              <div className="px-3 py-2 text-sm text-ink-dim">
-                {source.isPending
-                  ? "Loading…"
-                  : isFiltered(filter)
-                    ? "No rows match this filter."
-                    : "Nothing logged yet."}
-              </div>
-            )}
+            {shown === 0 && <FaceEmpty hint={emptyHint(wires, filter, source.isPending)} />}
           </div>
         </div>
         {source.isError && <FaceFault message={`Log unavailable: ${source.error.message}`} />}
@@ -220,26 +233,76 @@ export function DecoderLogPanel({
   );
 }
 
+function emptyHint(wires: WireScope, filter: LogFilter, pending: boolean): string | undefined {
+  if (!wires.wired) {
+    return undefined;
+  }
+  if (pending) {
+    return "Loading";
+  }
+  return isFiltered(filter) ? "No rows match" : "Nothing logged yet";
+}
+
 function LogTable({
   rows,
+  names,
   scroller,
   widths,
   setWidths,
   commit,
 }: {
   rows: readonly LogRow[];
+  names: NodeNames;
   scroller: RefObject<HTMLDivElement | null>;
   widths: ColumnWidths;
   setWidths: (update: (widths: ColumnWidths) => ColumnWidths) => void;
   commit: () => void;
 }) {
   const [opened, setOpened] = useState<string | null>(null);
-  const anchor = useRowAnchor(scroller, opened);
+  const kindLabel = useKindLabel();
+  const ids = rowIds(rows);
+  const toggle = (id: string): void => setOpened((current) => (current === id ? null : id));
   return (
-    <table
+    <WindowedTable
+      scroller={scroller}
+      keys={ids}
+      pinned={opened}
+      columns={LOG_COLUMNS.length}
       className="table-fixed border-collapse text-xs"
       style={{ width: totalColumnWidth(widths), minWidth: "100%" }}
-    >
+      head={<LogHead widths={widths} setWidths={setWidths} commit={commit} />}
+      renderRow={(index) => {
+        const row = rows[index];
+        const id = ids[index] ?? "";
+        return (
+          row !== undefined && (
+            <LogRows
+              id={id}
+              row={row}
+              station={stationOf(row, names)}
+              kind={kindLabel(row.kind)}
+              striped={stripedAt(index, rows.length)}
+              open={opened === id}
+              onToggle={toggle}
+            />
+          )
+        );
+      }}
+    />
+  );
+}
+
+function LogHead({
+  widths,
+  setWidths,
+  commit,
+}: {
+  widths: ColumnWidths;
+  setWidths: (update: (widths: ColumnWidths) => ColumnWidths) => void;
+  commit: () => void;
+}) {
+  return (
+    <>
       <colgroup>
         {LOG_COLUMNS.map((column) => (
           <col
@@ -271,23 +334,7 @@ function LogTable({
           })}
         </tr>
       </thead>
-      <tbody>
-        {rows.map((row, index) => {
-          const id = rowSignature(row);
-          const open = opened === id;
-          return (
-            <LogRows
-              key={row.key}
-              row={row}
-              striped={index % 2 === 1}
-              open={open}
-              anchor={open ? anchor : undefined}
-              onToggle={() => setOpened(open ? null : id)}
-            />
-          );
-        })}
-      </tbody>
-    </table>
+    </>
   );
 }
 
@@ -310,7 +357,7 @@ function ColumnHandle({
       aria-orientation="vertical"
       aria-label={`Resize ${label} column`}
       tabIndex={0}
-      className="group absolute inset-y-0 -right-[5px] z-10 flex w-[9px] cursor-col-resize touch-none justify-center focus-visible:outline-none"
+      className="group absolute inset-y-0 -right-[5px] z-10 flex w-[9px] cursor-col-resize touch-none justify-center focus-visible:outline-none touch:before:absolute touch:before:inset-y-0 touch:before:-inset-x-2"
       onPointerDown={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -355,46 +402,48 @@ function ColumnHandle({
 }
 
 function LogRows({
+  id,
   row,
+  station,
+  kind,
   striped,
   open,
-  anchor,
   onToggle,
 }: {
+  id: string;
   row: LogRow;
+  station: string | null;
+  kind: string;
   striped: boolean;
   open: boolean;
-  anchor?: RefObject<HTMLTableRowElement | null>;
-  onToggle: () => void;
+  onToggle: (id: string) => void;
 }) {
-  const kindLabel = useKindLabel();
   return (
     <>
       <tr
-        ref={anchor}
         className={tableRow(striped)}
         aria-expanded={open}
         tabIndex={0}
-        onClick={onToggle}
+        onClick={() => onToggle(id)}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            onToggle();
+            onToggle(id);
           }
         }}
       >
         <td className={`${TABLE_CELL} truncate tabular-nums text-ink-dim`} title={row.at}>
           {formatClock(row.at)}
         </td>
-        <td className={`${TABLE_TEXT} truncate text-ink-dim`}>{kindLabel(row.kind)}</td>
+        <td className={`${TABLE_TEXT} truncate text-ink-dim`}>{kind}</td>
         <td className={`${TABLE_CELL} truncate text-right tabular-nums text-ink`}>
           {formatMhz(row.freqHz)}
         </td>
         <td
-          className={`${TABLE_CELL} truncate text-ink`}
-          title={row.callsign === null ? (row.station ?? undefined) : callsignTitle(row.callsign)}
+          className={`${TABLE_CELL} truncate ${row.station === null ? "text-ink-dim" : "text-ink"}`}
+          title={row.callsign === null ? (station ?? undefined) : callsignTitle(row.callsign)}
         >
-          {row.station ?? "-"}
+          {station ?? "-"}
           {row.callsign !== null && (
             <span className="ml-1 text-ink-dim">{row.callsign.country}</span>
           )}

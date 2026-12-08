@@ -1,82 +1,113 @@
 use super::*;
-use crate::testutil::{run_events, settings};
 use fec::SETTINGS;
 use modulate::{burst_symbols, modulate};
-use pdu::build::{acars_mpdu, spdu};
+use pdu::build::{acars_mpdu, lpdu_logon_confirm, mpdu_uplink, spdu};
+use sdrmm_decoder_test_support::{add_awgn, awgn, run_events, settings};
+use sdrmm_modem::synth::{add_noise, spaced};
+use sdrmm_wire::ChannelParams;
 
-struct Noise(u64);
-
-impl Noise {
-    fn next(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 as f32 / u64::MAX as f32) * 2.0 - 1.0
-    }
-}
+const GAP_S: f64 = 0.25;
 
 fn burst_iq(payload: &[u8], setting: usize, cfo: f64) -> Vec<Complex<f32>> {
     let symbols = burst_symbols(payload, &SETTINGS[setting]);
     modulate(&symbols, RATE, SUBCARRIER_OFFSET_HZ + cfo, 0.5)
 }
 
-fn with_noise(mut iq: Vec<Complex<f32>>, level: f32, seed: u64) -> Vec<Complex<f32>> {
-    let mut noise = Noise(seed);
-    for sample in &mut iq {
-        *sample += Complex::new(noise.next() * level, noise.next() * level);
-    }
+fn with_noise(mut iq: Vec<Complex<f32>>, level: f32, seed: u32) -> Vec<Complex<f32>> {
+    add_noise(&mut iq, seed, level);
     iq
 }
 
-fn gap() -> Vec<Complex<f32>> {
-    vec![Complex::default(); 3_000]
+/// One burst with dead air before and after it.
+fn alone(payload: &[u8], setting: usize, cfo: f64) -> Vec<Complex<f32>> {
+    spaced([burst_iq(payload, setting, cfo)], GAP_S, RATE)
 }
 
-pub(crate) fn fixture() -> crate::fixtures::Fixture {
-    let mut iq = gap();
-    iq.extend(burst_iq(&spdu(7, 1_234, 52), 0, 0.0));
-    iq.extend(gap());
-    crate::fixtures::Fixture::new(ChannelParams::Hfdl(HfdlParams::default()), iq)
+pub(crate) fn fixture() -> crate::builtin::fixtures::Fixture {
+    crate::builtin::fixtures::Fixture::new(
+        ChannelParams::new("hfdl", &HfdlParams::default()).expect("hfdl settings"),
+        alone(&spdu(7, 1_234, 52), 0, 0.0),
+    )
 }
 
 fn channel() -> HfdlChannel {
     HfdlChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Hfdl(HfdlParams::default())),
+        ChannelCtx::at(RATE),
+        settings(ChannelParams::new("hfdl", &HfdlParams::default()).expect("hfdl settings")),
     )
     .expect("channel")
 }
 
 fn decode(iq: &[Complex<f32>]) -> Vec<HfdlEvent> {
-    let mut receiver = Receiver::new(RATE);
+    let mut receiver = Receiver::new(RATE).expect("receiver");
     let mut events = Vec::new();
+    let mut losses = sdrmm_decoder::Tally::default();
     for chunk in iq.chunks(8_192) {
-        receiver.process(chunk, &mut events);
+        receiver.process(chunk, &mut events, &mut losses);
     }
     events
 }
 
 fn single(payload: &[u8], setting: usize, cfo: f64, level: f32) -> Vec<HfdlEvent> {
-    let mut iq = gap();
-    iq.extend(burst_iq(payload, setting, cfo));
-    iq.extend(gap());
-    decode(&with_noise(
-        iq,
-        level,
-        0xd00d_f00d_0042_4242 + setting as u64,
-    ))
+    let iq = alone(payload, setting, cfo);
+    decode(&with_noise(iq, level, 0x0042_4242 + setting as u32))
 }
 
 #[test]
 fn decodes_a_ground_station_squitter() {
-    let mut iq = gap();
-    iq.extend(burst_iq(&spdu(7, 1_234, 52), 0, 0.0));
-    iq.extend(gap());
+    let iq = alone(&spdu(7, 1_234, 52), 0, 0.0);
     let events = run_events(&mut channel(), &iq);
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, DecoderEvent::Hfdl(message) if message.crc_ok && message.message_type == "squitter"))
+            .filter_map(|event| sdrmm_decoder::link::read(event, "hfdl"))
+            .any(|message| message.crc_ok && message.message_type == "squitter")
+    );
+}
+
+#[test]
+fn a_retune_forgets_the_aircraft_ids_heard_before() {
+    let mut channel = channel();
+    let confirm = mpdu_uplink(4, 0xFF, &[lpdu_logon_confirm(0x040087, 0x42)]);
+    let mut events = Vec::new();
+    channel.receiver.parser.parse(
+        &confirm,
+        300,
+        0.0,
+        &mut events,
+        &mut sdrmm_decoder::Tally::default(),
+    );
+    assert_eq!(
+        channel.receiver.parser.resolve_icao(4, 0x42),
+        Some("040087")
+    );
+    sdrmm_decoder_test_support::retune(&mut channel, &mut ChannelOutputs::default(), self::channel);
+    assert_eq!(channel.receiver.parser.resolve_icao(4, 0x42), None);
+}
+
+#[test]
+fn the_scope_sees_eight_tight_8psk_clusters() {
+    let iq = alone(&acars_mpdu(), 3, 25.0);
+    let mut channel = channel();
+    let mut out = ChannelOutputs::default();
+    out.symbols.set_wanted(true);
+    for block in iq.chunks(8_192) {
+        channel.process(block, &mut out);
+    }
+    let tap = &out.symbols;
+    assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+    assert_eq!(tap.reference.len(), 16);
+    assert!(
+        tap.symbols.len() >= 2 * 1_000,
+        "{} values",
+        tap.symbols.len()
+    );
+    assert_eq!(tap.symbol_rate, demod::SYMBOL_RATE);
+    assert!(tap.evm < 0.1, "EVM {}", tap.evm);
+    assert!(
+        (tap.freq_error_hz - 25.0).abs() < 5.0,
+        "{}",
+        tap.freq_error_hz
     );
 }
 
@@ -111,11 +142,12 @@ fn fec_corrected_is_zero_on_a_clean_burst() {
 
 #[test]
 fn acars_message_carries_quality() {
-    let mut iq = gap();
-    iq.extend(burst_iq(&acars_mpdu(), 1, -35.0));
-    iq.extend(gap());
+    let iq = alone(&acars_mpdu(), 1, -35.0);
     let events = run_events(&mut channel(), &with_noise(iq, 0.01, 7));
-    let Some(DecoderEvent::Hfdl(message)) = events.first() else {
+    let Some(message) = events
+        .first()
+        .and_then(|event| sdrmm_decoder::link::read(event, "hfdl"))
+    else {
         panic!("no HFDL event");
     };
     assert_eq!(message.message_type, "acars");
@@ -149,8 +181,9 @@ fn xng_message(event: &xng_mode_hfdl::pdu::HfdlEvent) -> DataLinkMessage {
             true,
         ),
     };
-    datalink::message(
+    link::message(
         &body,
+        &sdrmm_decoder_test_support::xng::FIELDS,
         Quality {
             crc_ok,
             fec_corrected: event.fec_corrected,
@@ -162,19 +195,16 @@ fn xng_message(event: &xng_mode_hfdl::pdu::HfdlEvent) -> DataLinkMessage {
 }
 
 fn mixed_traffic(level: f32) -> Vec<Complex<f32>> {
-    let mut iq = gap();
-    for (payload, setting, cfo) in [
+    let bursts = [
         (spdu(4, 2_397, 52), 0, 12.0),
         (acars_mpdu(), 1, -30.0),
         (acars_mpdu(), 2, 40.0),
         (spdu(1, 2_399, 52), 4, -5.0),
         (acars_mpdu(), 3, 8.0),
         (acars_mpdu(), 5, 0.0),
-    ] {
-        iq.extend(burst_iq(&payload, setting, cfo));
-        iq.extend(gap());
-    }
-    with_noise(iq, level, 0x5eed)
+    ]
+    .map(|(payload, setting, cfo)| burst_iq(&payload, setting, cfo));
+    with_noise(spaced(bursts, GAP_S, RATE), level, 0x5eed)
 }
 
 fn content(message: DataLinkMessage) -> DataLinkMessage {
@@ -213,15 +243,7 @@ fn finds_everything_xng_finds_on_noisy_traffic() {
 
 #[test]
 fn stays_silent_on_noise() {
-    let mut noise = Noise(0xfeed);
-    let iq: Vec<Complex<f32>> = (0..720_000)
-        .map(|_| Complex::new(gaussian(&mut noise), gaussian(&mut noise)) * 0.3)
-        .collect();
-    assert!(decode(&iq).is_empty());
-}
-
-fn gaussian(noise: &mut Noise) -> f32 {
-    (0..12).map(|_| noise.next() * 0.5).sum::<f32>()
+    assert!(decode(&awgn(720_000, 0.3, 0xfeed)).is_empty());
 }
 
 fn faded(iq: &[Complex<f32>], seed: u64) -> Vec<Complex<f32>> {
@@ -246,16 +268,11 @@ fn trial(setting: usize, sigma: f32, seed: u64, fading: bool) -> Vec<Complex<f32
         acars_mpdu()
     };
     let cfo = (seed % 7) as f64 * 13.0 - 39.0;
-    let mut iq = gap();
-    iq.extend(burst_iq(&payload, setting, cfo));
-    iq.extend(gap());
+    let mut iq = alone(&payload, setting, cfo);
     if fading {
         iq = faded(&iq, seed);
     }
-    let mut noise = Noise(0x9e37_79b9_7f4a_7c15 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
-    for sample in &mut iq {
-        *sample += Complex::new(gaussian(&mut noise), gaussian(&mut noise)) * sigma;
-    }
+    add_awgn(&mut iq, sigma, seed);
     iq
 }
 

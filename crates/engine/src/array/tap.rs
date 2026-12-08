@@ -44,7 +44,8 @@ impl TapEvent {
             | Self::Lane(
                 LaneEvent::Mark { at, .. }
                 | LaneEvent::Uncertain { at, .. }
-                | LaneEvent::HardwareTime { at, .. },
+                | LaneEvent::HardwareTime { at, .. }
+                | LaneEvent::Deaf { at, .. },
             ) => at,
         }
     }
@@ -286,6 +287,10 @@ impl LaneFeed {
 
     pub(crate) fn events_lost(&self) -> u64 {
         self.events_lost.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn lost(&self) -> bool {
+        self.samples.is_abandoned() && self.ready() == 0
     }
 
     pub(crate) fn settle(&mut self, notes: &mut AlignNotes, lane: usize, offset: i64) {

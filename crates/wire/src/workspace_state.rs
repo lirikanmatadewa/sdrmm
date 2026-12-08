@@ -6,7 +6,7 @@ use crate::{
     array::{ArrayTune, WorkspaceArray},
     channel::ChannelSettings,
     device::DeviceSettings,
-    patch::DmrChannelEntry,
+    patch::{MAX_NODE_ID_LEN, MAX_NODES, MAX_TRUNK_CHANNEL_MAP, TrunkChannelEntry},
 };
 
 pub const WORKSPACE_STATE_VERSION: u32 = 2;
@@ -22,6 +22,10 @@ pub struct WorkspaceState {
     pub trunks: Vec<WorkspaceTrunk>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arrays: Vec<WorkspaceArray>,
+    /// Array nodes the operator set recording, kept out of the patch so the flag never reshapes
+    /// the array itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recording_arrays: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for WorkspaceState {
@@ -37,8 +41,15 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             trunks: Vec<WorkspaceTrunk>,
             #[serde(default)]
             arrays: Vec<WorkspaceArray>,
+            #[serde(default)]
+            recording_arrays: Vec<String>,
         }
         let mut document = Value::deserialize(deserializer)?;
+        if !written_as_objects(&document) {
+            return Err(serde::de::Error::custom(
+                "workspace state and its devices and channels must be objects",
+            ));
+        }
         lift_channels_to_the_top(&mut document);
         drop_retired_channels(&mut document);
         let stated = Stated::deserialize(document).map_err(serde::de::Error::custom)?;
@@ -48,6 +59,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             channels: stated.channels,
             trunks: stated.trunks,
             arrays: stated.arrays,
+            recording_arrays: stated.recording_arrays,
         })
     }
 }
@@ -60,9 +72,9 @@ pub struct WorkspaceTrunk {
     /// Which site the plan belongs to. Neighbouring sites of one system repeat logical channel
     /// numbers on different frequencies, so a plan learned from one site is wrong for the next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_code: Option<u8>,
+    pub color_code: Option<u16>,
     #[serde(default)]
-    pub channels: Vec<DmrChannelEntry>,
+    pub channels: Vec<TrunkChannelEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -86,7 +98,57 @@ impl WorkspaceState {
             channels: Vec::new(),
             trunks: Vec::new(),
             arrays: Vec::new(),
+            recording_arrays: Vec::new(),
         }
+    }
+
+    /// What a patch would accept of the same data: no more entries than a patch has nodes, each
+    /// under a node id a patch takes, and trunk plans and channel settings their nodes take.
+    pub fn validate(&self) -> Result<(), String> {
+        self.check_counts()?;
+        if let Some(node) = self
+            .node_ids()
+            .find(|node| node.is_empty() || node.len() > MAX_NODE_ID_LEN)
+        {
+            return Err(format!("invalid node id {node:?}"));
+        }
+        for trunk in &self.trunks {
+            check_trunk(trunk)?;
+        }
+        for channel in &self.channels {
+            channel
+                .settings
+                .squelch
+                .validate()
+                .and_then(|()| channel.settings.if_filter.validate())
+                .map_err(|reason| format!("channel {}: {reason}", channel.node))?;
+        }
+        Ok(())
+    }
+
+    fn check_counts(&self) -> Result<(), String> {
+        for (list, len) in [
+            ("devices", self.devices.len()),
+            ("channels", self.channels.len()),
+            ("trunk plans", self.trunks.len()),
+            ("arrays", self.arrays.len()),
+            ("recording arrays", self.recording_arrays.len()),
+        ] {
+            if len > MAX_NODES {
+                return Err(format!("more than {MAX_NODES} {list}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn node_ids(&self) -> impl Iterator<Item = &str> {
+        self.devices
+            .iter()
+            .map(|device| device.node.as_str())
+            .chain(self.channels.iter().map(|channel| channel.node.as_str()))
+            .chain(self.trunks.iter().map(|trunk| trunk.node.as_str()))
+            .chain(self.arrays.iter().map(|array| array.node.as_str()))
+            .chain(self.recording_arrays.iter().map(String::as_str))
     }
 
     #[must_use]
@@ -148,6 +210,25 @@ impl WorkspaceState {
         self.channels.retain(|channel| present(&channel.node));
         self.trunks.retain(|trunk| present(&trunk.node));
         self.arrays.retain(|array| present(&array.node));
+        self.recording_arrays.retain(|node| present(node));
+    }
+
+    #[must_use]
+    pub fn records_array(&self, node: &str) -> bool {
+        self.recording_arrays.iter().any(|held| held == node)
+    }
+
+    /// Whether the flag moved.
+    pub fn set_array_recording(&mut self, node: &str, on: bool) -> bool {
+        if self.records_array(node) == on {
+            return false;
+        }
+        if on {
+            self.recording_arrays.push(node.to_owned());
+        } else {
+            self.recording_arrays.retain(|held| held != node);
+        }
+        true
     }
 
     #[must_use]
@@ -166,7 +247,7 @@ impl WorkspaceState {
     }
 
     #[must_use]
-    pub fn trunk(&self, node: &str, color_code: Option<u8>) -> Option<&WorkspaceTrunk> {
+    pub fn trunk(&self, node: &str, color_code: Option<u16>) -> Option<&WorkspaceTrunk> {
         self.trunks
             .iter()
             .find(|trunk| trunk.node == node && trunk.color_code == color_code)
@@ -177,28 +258,57 @@ impl WorkspaceState {
             if trunk.channels.is_empty() {
                 continue;
             }
-            match self
+            if let Some(held) = self
                 .trunks
                 .iter_mut()
                 .find(|held| held.node == trunk.node && held.color_code == trunk.color_code)
             {
-                Some(held) => {
-                    for channel in trunk.channels {
-                        match held
-                            .channels
-                            .iter_mut()
-                            .find(|kept| kept.lcn == channel.lcn)
-                        {
-                            Some(kept) => *kept = channel,
-                            None => held.channels.push(channel),
-                        }
+                for channel in trunk.channels {
+                    match held
+                        .channels
+                        .iter_mut()
+                        .find(|kept| kept.lcn == channel.lcn)
+                    {
+                        Some(kept) => *kept = channel,
+                        None => held.channels.push(channel),
                     }
-                    held.channels.sort_unstable_by_key(|channel| channel.lcn);
                 }
-                None => self.trunks.push(trunk),
+                held.channels.sort_unstable_by_key(|channel| channel.lcn);
+            } else {
+                let mut fresh = trunk;
+                fresh.channels.sort_unstable_by_key(|channel| channel.lcn);
+                self.trunks.push(fresh);
             }
         }
     }
+}
+
+fn check_trunk(trunk: &WorkspaceTrunk) -> Result<(), String> {
+    if trunk.channels.len() > MAX_TRUNK_CHANNEL_MAP {
+        return Err(format!(
+            "channel plan of node {} holds more than {MAX_TRUNK_CHANNEL_MAP} channels",
+            trunk.node
+        ));
+    }
+    if trunk.channels.iter().any(|entry| entry.freq_hz == 0) {
+        return Err(format!(
+            "channel plan of node {} has a channel at 0 Hz",
+            trunk.node
+        ));
+    }
+    Ok(())
+}
+
+/// The upgrades below read entries by key, so a state written as a sequence would skip them on
+/// import and take them on the next load, changing what a saved workspace holds.
+fn written_as_objects(document: &Value) -> bool {
+    document.is_object()
+        && ["devices", "channels"].into_iter().all(|list| {
+            document
+                .get(list)
+                .and_then(Value::as_array)
+                .is_none_or(|entries| entries.iter().all(Value::is_object))
+        })
 }
 
 fn drop_retired_channels(document: &mut Value) {
@@ -259,7 +369,7 @@ fn lift_channels_to_the_top(document: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::{ChannelParams, NfmParams};
+    use crate::channel::ChannelParams;
 
     fn channel(node: &str, frequency_hz: f64) -> WorkspaceChannel {
         WorkspaceChannel {
@@ -267,8 +377,9 @@ mod tests {
             settings: ChannelSettings {
                 frequency_hz,
                 squelch: crate::Squelch::Off,
-                params: ChannelParams::Nfm(NfmParams::default()),
+                params: ChannelParams::bare("probe"),
                 blanker: crate::audio::NoiseBlankerSettings::default(),
+                if_filter: Default::default(),
             },
         }
     }
@@ -283,13 +394,13 @@ mod tests {
         }
     }
 
-    fn trunk(node: &str, color_code: Option<u8>, channels: &[(u16, u64)]) -> WorkspaceTrunk {
+    fn trunk(node: &str, color_code: Option<u16>, channels: &[(u16, u64)]) -> WorkspaceTrunk {
         WorkspaceTrunk {
             node: node.to_string(),
             color_code,
             channels: channels
                 .iter()
-                .map(|(lcn, freq_hz)| DmrChannelEntry {
+                .map(|(lcn, freq_hz)| TrunkChannelEntry {
                     lcn: *lcn,
                     freq_hz: *freq_hz,
                 })
@@ -315,6 +426,60 @@ mod tests {
         let state: WorkspaceState = serde_json::from_value(stored).expect("loads");
         assert!(state.channel("gone").is_none());
         assert_eq!(state.channel("kept"), Some(&channel("kept", 145_500_000.0)));
+    }
+
+    #[test]
+    fn a_plan_saved_under_a_dmr_colour_code_loads_beside_a_p25_nac() {
+        let stored = serde_json::json!({
+            "version": WORKSPACE_STATE_VERSION,
+            "trunks": [
+                { "node": "dmr", "color_code": 3, "channels": [{ "lcn": 17, "freq_hz": 451_012_500 }] },
+                { "node": "p25", "color_code": 0x4D2, "channels": [{ "lcn": 0x1234, "freq_hz": 851_068_750 }] },
+            ],
+        });
+        let state: WorkspaceState = serde_json::from_value(stored).expect("loads");
+        assert_eq!(
+            state.trunk("dmr", Some(3)),
+            Some(&trunk("dmr", Some(3), &[(17, 451_012_500)]))
+        );
+        assert_eq!(
+            state.trunk("p25", Some(0x4D2)),
+            Some(&trunk("p25", Some(0x4D2), &[(0x1234, 851_068_750)]))
+        );
+    }
+
+    #[test]
+    fn validate_refuses_what_a_patch_would_refuse() {
+        let mut state = WorkspaceState::new();
+        state.merge(vec![device("radio", 100e6)]);
+        state.merge_channels(vec![channel("voice", 145_500_000.0)]);
+        state.merge_trunks(vec![trunk("sys", Some(3), &[(17, 451_012_500)])]);
+        assert_eq!(state.validate(), Ok(()));
+
+        let mut zero = state.clone();
+        zero.trunks[0].channels[0].freq_hz = 0;
+        assert!(zero.validate().is_err());
+
+        let plan: Vec<(u16, u64)> = (0..=MAX_TRUNK_CHANNEL_MAP as u16)
+            .map(|lcn| (lcn, 451_000_000))
+            .collect();
+        let mut long = state.clone();
+        long.trunks = vec![trunk("sys", Some(3), &plan)];
+        assert!(long.validate().is_err());
+
+        let mut unnamed = state.clone();
+        unnamed.merge(vec![device("", 100e6)]);
+        assert!(unnamed.validate().is_err());
+
+        let mut crowded = state.clone();
+        crowded.recording_arrays = (0..=MAX_NODES).map(|n| format!("a{n}")).collect();
+        assert!(crowded.validate().is_err());
+
+        let mut squelched = state;
+        squelched.channels[0].settings.squelch = crate::Squelch::Manual {
+            level_db: f32::INFINITY,
+        };
+        assert!(squelched.validate().is_err());
     }
 
     #[test]
@@ -365,6 +530,20 @@ mod tests {
         assert_eq!(held.channels.len(), 2);
         assert_eq!(held.channels[0].lcn, 2, "the plan was left unsorted");
         assert_eq!(held.channels[1].freq_hz, 451_050_000);
+    }
+
+    #[test]
+    fn a_newly_learned_plan_is_written_down_in_channel_order() {
+        let mut state = WorkspaceState::new();
+        state.merge_trunks(vec![trunk(
+            "sys",
+            Some(3),
+            &[(17, 451_050_000), (2, 451_000_000)],
+        )]);
+
+        let held = state.trunk("sys", Some(3)).expect("the plan");
+        let order: Vec<u16> = held.channels.iter().map(|channel| channel.lcn).collect();
+        assert_eq!(order, vec![2, 17]);
     }
 
     #[test]
@@ -432,12 +611,31 @@ mod tests {
     }
 
     #[test]
+    fn an_array_set_recording_is_kept_until_its_node_goes() {
+        let mut state = WorkspaceState::new();
+        assert!(state.set_array_recording("north", true));
+        assert!(!state.set_array_recording("north", true));
+        let json = serde_json::to_string(&state).expect("json");
+        let back: WorkspaceState = serde_json::from_str(&json).expect("state");
+        assert!(back.records_array("north"));
+        state.retain_nodes(|node| node != "north");
+        assert!(!state.records_array("north"));
+    }
+
+    #[test]
     fn a_foreign_version_reads_as_empty() {
         let mut state = WorkspaceState::new();
         state.merge(vec![device("a", 100.0)]);
         state.version = WORKSPACE_STATE_VERSION + 1;
 
         assert!(state.current().devices.is_empty());
+    }
+
+    #[test]
+    fn a_state_written_as_a_sequence_is_refused() {
+        assert!(serde_json::from_str::<WorkspaceState>("[1, [], []]").is_err());
+        let sequenced_device = r#"{"version": 1, "devices": [["radio", {}]]}"#;
+        assert!(serde_json::from_str::<WorkspaceState>(sequenced_device).is_err());
     }
 
     #[test]

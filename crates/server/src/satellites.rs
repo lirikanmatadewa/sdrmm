@@ -5,7 +5,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
-    thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,6 +14,7 @@ use sdrmm_wire::{
     ControlAck, ControlCommand, ControlVerb, DecodedRecord, DecoderEvent, DopplerSteer,
     EventOrigin, LatLon, NO_CHANNEL, NodeBody, POSITION_PORT, PassPoint, ResolvedPatch,
     SatelliteFix, SatelliteNode, SatellitePass, SatelliteStatus, ServerEvent, SkyTrack,
+    position::{WAITING_FOR_FIX, WIRE_A_POSITION},
 };
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     control::{self, ControlBus},
     gps::GpsHub,
     resolved::{Resolved, ResolvedHub},
+    supervise::{Panicked, Restart, Thread},
 };
 
 pub(crate) mod catalog;
@@ -34,6 +35,22 @@ const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 const PASS_EVERY: Duration = Duration::from_secs(60);
 const PASS_HORIZON_S: f64 = 2.0 * 86_400.0;
 const HORIZON_DEG: f64 = 0.0;
+/// Opening a radio takes seconds, so one the satellite runs opens this long before the rise.
+const RUN_LEAD_S: f64 = 30.0;
+const PICK_A_SATELLITE: &str = "Pick a satellite";
+const SET_A_DOWNLINK: &str = "Set a downlink frequency";
+
+/// Why a satellite is not steered: a wait shows faint, a fault red.
+enum Halt {
+    Waiting(&'static str),
+    Fault(String),
+}
+
+impl From<String> for Halt {
+    fn from(error: String) -> Self {
+        Self::Fault(error)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Wiring {
@@ -52,7 +69,7 @@ pub(crate) struct SatelliteHub {
     statuses: Arc<Mutex<HashMap<String, SatelliteStatus>>>,
     wake: Mutex<Option<mpsc::Sender<()>>>,
     stop: Arc<AtomicBool>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<Thread>>,
     pub(crate) catalog: Catalog,
 }
 
@@ -106,7 +123,7 @@ impl SatelliteHub {
             return;
         }
         let (wake_tx, wake_rx) = mpsc::channel();
-        let tracker = Tracker {
+        let mut tracker = Tracker {
             engine: Arc::downgrade(&state.engine),
             gps: state.gps.clone(),
             resolved: state.resolved.clone(),
@@ -118,9 +135,11 @@ impl SatelliteHub {
             published_at: None,
             placed: HashSet::new(),
         };
-        match std::thread::Builder::new()
-            .name("sdrmm-satellites".to_owned())
-            .spawn(move || tracker.run(&wake_rx))
+        let crashed = tracker.shows_crash();
+        let track = move || tracker.run(&wake_rx);
+        match state
+            .supervisor
+            .thread_or("satellite tracker", Restart::OnPanic, track, crashed)
         {
             Ok(handle) => {
                 *worker = Some(handle);
@@ -135,10 +154,9 @@ impl Drop for SatelliteHub {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         locked(&self.wake).take();
-        if let Some(worker) = locked(&self.worker).take()
-            && worker.join().is_err()
-        {
-            tracing::error!("satellite tracker panicked");
+        let worker = locked(&self.worker).take();
+        if let Some(worker) = worker {
+            worker.stop();
         }
     }
 }
@@ -200,7 +218,7 @@ fn fix_record(status: &SatelliteStatus) -> DecodedRecord {
         channel: NO_CHANNEL,
         at: format!("{:.9}", jiff::Timestamp::now()),
         freq_hz: status.downlink_hz.unwrap_or_default(),
-        event: DecoderEvent::Satellite(SatelliteFix::of(status)),
+        event: DecoderEvent::of(&SatelliteFix::of(status)),
         sinks: Vec::new(),
         view: None,
         callsign: None,
@@ -208,7 +226,33 @@ fn fix_record(status: &SatelliteStatus) -> DecodedRecord {
 }
 
 impl Tracker {
-    fn run(mut self, wake: &mpsc::Receiver<()>) {
+    /// Shows every satellite down with what crashed the tracker, until its next run.
+    fn shows_crash(&self) -> impl Fn(&Panicked) + Send + 'static {
+        let (statuses, engine) = (self.statuses.clone(), self.engine.clone());
+        move |panicked| {
+            let down: Vec<SatelliteStatus> = locked(&statuses)
+                .values_mut()
+                .map(|status| {
+                    *status = SatelliteStatus {
+                        node: status.node.clone(),
+                        error: Some(panicked.shown()),
+                        ..SatelliteStatus::default()
+                    };
+                    status.clone()
+                })
+                .collect();
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            for status in down {
+                engine.emit_event(ServerEvent::SatelliteUpdate {
+                    status: Box::new(status),
+                });
+            }
+        }
+    }
+
+    fn run(&mut self, wake: &mpsc::Receiver<()>) {
         let mut rebind = true;
         loop {
             if self.stop.load(Ordering::Acquire) {
@@ -249,7 +293,7 @@ impl Tracker {
             );
             statuses.insert(wiring.node.clone(), status);
         }
-        *locked(&self.statuses) = statuses.clone();
+        locked(&self.statuses).clone_from(&statuses);
         self.placed.retain(|node| statuses.contains_key(node));
         for status in statuses.values() {
             if status.ground.is_none() && self.placed.remove(&status.node) {
@@ -277,7 +321,11 @@ impl Tracker {
         };
         match self.steer(wiring, now, &mut status) {
             Ok(steering) => (status, Some(steering)),
-            Err(error) => {
+            Err(Halt::Waiting(waiting)) => {
+                status.waiting = Some(waiting.to_owned());
+                (status, None)
+            }
+            Err(Halt::Fault(error)) => {
                 status.error = Some(error);
                 (status, None)
             }
@@ -289,15 +337,19 @@ impl Tracker {
         wiring: &Wiring,
         now: f64,
         status: &mut SatelliteStatus,
-    ) -> Result<track::Steering, String> {
-        let orbit = orbit_of(&mut self.satellites, wiring).ok_or("pick a satellite")?;
+    ) -> Result<track::Steering, Halt> {
+        let orbit =
+            orbit_of(&mut self.satellites, wiring).ok_or(Halt::Waiting(PICK_A_SATELLITE))?;
         let satellite = orbit.satellite.as_ref().map_err(Clone::clone)?;
         status.name = satellite.tle.name.clone();
         status.catalog = Some(satellite.tle.catalog.clone());
         status.tle_age_days = Some(satellite.age_days(now));
         place(&mut orbit.track, satellite, status, now).map_err(|error| error.to_string())?;
-        let source = wiring.position.as_ref().ok_or("wire a position")?;
-        let fix = self.gps.fix(source).ok_or("waiting for a position fix")?;
+        let source = wiring
+            .position
+            .as_ref()
+            .ok_or(Halt::Waiting(WIRE_A_POSITION))?;
+        let fix = self.gps.fix(source).ok_or(Halt::Waiting(WAITING_FOR_FIX))?;
         let observer = track::observer(&fix);
         let steering = track::steer(satellite, &observer, &wiring.settings, now)
             .map_err(|error| error.to_string())?;
@@ -347,32 +399,68 @@ fn drive(
         return;
     };
     let sky = SkyTrack {
+        name: status.name.clone(),
         look: steering.look,
         visible: status.visible,
         next_pass: status.next_pass,
         pass_track: status.pass_track.clone(),
     };
-    let mut acks = control.deliver(engine, patch, node, &ControlCommand::Point(sky));
-    let doppler = match (wiring.settings.downlink_hz, steering.doppler) {
-        (Some(freq_hz), Some(doppler)) => {
+    let due = runs(status, unix_now());
+    let (mut acks, on) = point_and_run(control, engine, patch, node, sky, due);
+    let doppler =
+        if let (Some(freq_hz), Some(doppler)) = (wiring.settings.downlink_hz, steering.doppler) {
             acks.extend(control.deliver(engine, patch, node, &ControlCommand::Tune { freq_hz }));
             doppler
-        }
-        _ => {
+        } else {
             if control::takes(patch, node, ControlVerb::Tune) {
-                status.error = Some("set a downlink frequency".to_owned());
+                status.waiting = Some(SET_A_DOWNLINK.to_owned());
             }
             DopplerSteer::default()
-        }
-    };
+        };
     acks.extend(control.deliver(engine, patch, node, &ControlCommand::Doppler(doppler)));
+    if !on && control::takes(patch, node, ControlVerb::Run) {
+        acks.retain(|ack| ack.error.as_deref() != Some(control::NOT_RUNNING));
+    }
     take_acks(status, acks);
+}
+
+/// Points its rotators first: their acks say whether one follows it, and only then may its
+/// radios run. Gives the acks and whether it ran them.
+fn point_and_run(
+    control: &ControlBus,
+    rig: &dyn control::Rig,
+    patch: &ResolvedPatch,
+    node: &str,
+    sky: SkyTrack,
+    due: bool,
+) -> (Vec<ControlAck>, bool) {
+    let pointed = control.deliver(rig, patch, node, &ControlCommand::Point(sky));
+    let on = due && holds_a_rotator(&pointed);
+    let mut acks = control.deliver(rig, patch, node, &ControlCommand::Run { on });
+    acks.extend(pointed);
+    (acks, on)
+}
+
+/// A satellite wired to rotators runs its radios only while one of them follows it, so a
+/// recorder never takes a pass the antenna points away from.
+fn holds_a_rotator(pointed: &[ControlAck]) -> bool {
+    pointed.is_empty() || pointed.iter().any(|ack| !ack.outranked)
+}
+
+/// Between passes the radios it runs rest, and the decoders on them with it.
+fn runs(status: &SatelliteStatus, now: f64) -> bool {
+    status.visible
+        || status
+            .next_pass
+            .and_then(|pass| pass.aos)
+            .is_some_and(|aos| aos as f64 - now <= RUN_LEAD_S)
 }
 
 fn take_acks(status: &mut SatelliteStatus, acks: Vec<ControlAck>) {
     for ack in acks {
         match ack.error {
             Some(error) => status.error = Some(format!("{}: {error}", ack.target)),
+            None if ack.outranked => {}
             None if !status.driving.contains(&ack.target) => status.driving.push(ack.target),
             None => {}
         }
@@ -456,12 +544,186 @@ mod tests {
         }
     }
 
+    struct NoRig;
+
+    impl control::Rig for NoRig {
+        fn tune(&self, _: sdrmm_wire::ChannelAddr, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn steer(&self, _: sdrmm_wire::ChannelAddr, _: DopplerSteer) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn sweep(
+            &self,
+            _: sdrmm_wire::ChannelAddr,
+            _: &control::Sweep<'_>,
+        ) -> Result<Option<sdrmm_wire::SweepStatus>, String> {
+            Ok(None)
+        }
+
+        fn halt(&self, _: sdrmm_wire::ChannelAddr, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn up(name: &str, peak_deg: f64) -> SkyTrack {
+        SkyTrack {
+            name: Some(name.to_owned()),
+            look: sdrmm_wire::SatelliteLook {
+                azimuth_deg: 90.0,
+                elevation_deg: 30.0,
+                range_km: 900.0,
+                range_rate_km_s: 1.0,
+            },
+            visible: true,
+            next_pass: Some(SatellitePass {
+                aos: Some(0),
+                los: Some(600),
+                max_elevation_deg: peak_deg,
+                max_at: 300,
+            }),
+            pass_track: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_satellite_the_rotator_does_not_follow_lets_its_recorder_rest() {
+        let graph = PatchGraph {
+            nodes: vec![
+                node("top", NodeBody::Satellite(SatelliteNode::default())),
+                node("low", NodeBody::Satellite(SatelliteNode::default())),
+                node(
+                    "dish",
+                    NodeBody::Rotator(sdrmm_wire::RotatorNode::default()),
+                ),
+                node("dev", NodeBody::Device(sdrmm_wire::DeviceNode::default())),
+            ],
+            edges: vec![
+                edge(("top", "control"), ("dish", "control")),
+                edge(("low", "control"), ("dish", "control")),
+                edge(("low", "control"), ("dev", "control")),
+            ],
+        };
+        let patch =
+            sdrmm_wire::patch::resolve::compile(&graph, &Default::default()).expect("compiles");
+        let runs = Arc::new(crate::run_gate::RunGate::default());
+        let bus = ControlBus::gated_by(runs.clone());
+        let resting = || {
+            runs.gated(&graph)
+                .node("dev")
+                .is_some_and(|node| matches!(&node.body, NodeBody::Device(dev) if dev.waiting))
+        };
+        point_and_run(&bus, &NoRig, &patch, "top", up("top", 70.0), true);
+        let (acks, on) = point_and_run(&bus, &NoRig, &patch, "low", up("low", 20.0), true);
+        assert!(!on);
+        assert!(
+            resting(),
+            "the dish follows the other pass, so the recorder rests"
+        );
+        assert!(acks.iter().any(|ack| ack.target == "dish" && ack.outranked));
+        bus.deliver(&NoRig, &patch, "top", &ControlCommand::Release);
+        let (_, on) = point_and_run(&bus, &NoRig, &patch, "low", up("low", 20.0), true);
+        assert!(on);
+        assert!(!resting(), "the dish came back, and so does the recording");
+    }
+
+    #[test]
+    fn a_satellite_without_a_rotator_runs_on_its_pass_alone() {
+        assert!(holds_a_rotator(&[]));
+    }
+
+    #[test]
+    fn a_satellite_runs_its_radios_from_just_before_the_rise() {
+        let rising = |aos: i64| SatelliteStatus {
+            next_pass: Some(SatellitePass {
+                aos: Some(aos),
+                los: Some(aos + 600),
+                max_elevation_deg: 40.0,
+                max_at: aos + 300,
+            }),
+            ..SatelliteStatus::default()
+        };
+        assert!(!runs(&rising(1_000), 900.0));
+        assert!(runs(&rising(1_000), 1_000.0 - RUN_LEAD_S));
+        assert!(runs(
+            &SatelliteStatus {
+                visible: true,
+                ..SatelliteStatus::default()
+            },
+            0.0
+        ));
+        assert!(!runs(&SatelliteStatus::default(), 0.0));
+    }
+
+    const ISS: &str = "ISS (ZARYA)
+1 25544U 98067A   24001.50000000  .00016717  00000-0  30306-3 0  9999
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.50377579432041";
+
+    fn tracker() -> Tracker {
+        Tracker {
+            engine: Weak::new(),
+            gps: Arc::default(),
+            resolved: Arc::default(),
+            control: Arc::default(),
+            plan: Arc::default(),
+            statuses: Arc::default(),
+            stop: Arc::default(),
+            satellites: HashMap::new(),
+            published_at: None,
+            placed: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_missing_satellite_or_position_is_a_wait_not_a_fault() {
+        let mut tracker = tracker();
+        let unpicked = Wiring {
+            node: "sat".to_owned(),
+            settings: SatelliteNode::default(),
+            position: None,
+        };
+        let (status, steering) = tracker.follow(&unpicked, 0.0);
+        assert!(steering.is_none());
+        assert_eq!(status.waiting.as_deref(), Some(PICK_A_SATELLITE));
+        assert_eq!(status.error, None);
+        let broken = Wiring {
+            settings: SatelliteNode {
+                tle: Some("not elements".to_owned()),
+                ..SatelliteNode::default()
+            },
+            ..unpicked
+        };
+        let (status, _) = tracker.follow(&broken, 0.0);
+        assert_eq!(status.waiting, None);
+        assert!(status.error.is_some());
+        let unplaced = Wiring {
+            settings: SatelliteNode {
+                tle: Some(ISS.to_owned()),
+                ..SatelliteNode::default()
+            },
+            ..broken
+        };
+        let now = 1_704_110_400.0;
+        let (status, _) = tracker.follow(&unplaced, now);
+        assert_eq!(status.waiting.as_deref(), Some(WIRE_A_POSITION));
+        let fixless = Wiring {
+            position: Some("gps".to_owned()),
+            ..unplaced
+        };
+        let (status, _) = tracker.follow(&fixless, now);
+        assert_eq!(status.waiting.as_deref(), Some(WAITING_FOR_FIX));
+        assert_eq!(status.error, None);
+    }
+
     #[test]
     fn only_the_wired_position_is_followed() {
         let channel = || {
             NodeBody::Channel(ChannelNode {
                 channel_type: "nfm".to_owned(),
                 tuning_locked: false,
+                audio: Default::default(),
             })
         };
         let graph = PatchGraph {
@@ -484,5 +746,45 @@ mod tests {
         });
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].position.as_deref(), Some("gps"));
+    }
+
+    #[test]
+    fn a_tracker_that_crashes_shows_its_satellites_down() {
+        let tracker = tracker();
+        locked(&tracker.statuses).insert(
+            "sat".to_owned(),
+            SatelliteStatus {
+                node: "sat".to_owned(),
+                name: Some("ISS".to_owned()),
+                ..SatelliteStatus::default()
+            },
+        );
+        tracker.shows_crash()(&Panicked("bad orbit".to_owned()));
+        let status = locked(&tracker.statuses).get("sat").cloned().expect("kept");
+        assert_eq!(status.error.as_deref(), Some("Crashed: bad orbit"));
+        assert_eq!(status.name, None);
+    }
+
+    #[test]
+    fn a_tracker_that_crashes_runs_again() {
+        let state = AppState::new(
+            Engine::new(None),
+            Arc::new(crate::Store::open(None).expect("store")),
+        );
+        let hub = SatelliteHub::default();
+        locked(&hub.plan).wirings.push(Wiring {
+            node: "sat".to_owned(),
+            settings: SatelliteNode::default(),
+            position: None,
+        });
+        state.supervisor.crash("satellite tracker");
+        hub.ensure_worker(&state);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !locked(&hub.statuses).contains_key("sat") {
+            assert!(Instant::now() < deadline, "the tracker stays down");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.supervisor.runs("satellite tracker"), 2);
+        assert_eq!(state.supervisor.faults()[0].part, "satellite tracker");
     }
 }

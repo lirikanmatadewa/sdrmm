@@ -1,27 +1,30 @@
 import type {
   HuntSweepParams,
   NodeBody,
-  NodeBodyOf,
   NodeKind,
   PatchCatalog,
   PatchNodeOf,
-  ProcessorKind,
+  ProcessorType,
   ScanSettings,
 } from "../lib/types";
 
 export interface NewNodeSeed {
-  channelType?: string;
+  /** The decoder, encoder or plugin processor the node runs; a node that picks one has no
+   * body without it. */
+  typeId?: string;
 }
 
-export type SettingsKind = ProcessorKind;
+export function processorTypeOf(catalog: PatchCatalog, typeId: string): ProcessorType | undefined {
+  return catalog.processors?.find((type) => type.type_id === typeId);
+}
 
-type SettingsMap = {
-  [K in SettingsKind]: NonNullable<NodeBodyOf<K>["data"]["settings"]>;
-};
-
-export type SettingsOf<K extends SettingsKind> = SettingsMap[K];
-
-type ProcessorNode = PatchNodeOf<SettingsKind>;
+/** What a fresh node of `type` starts on. */
+export function processorDefaults(type: ProcessorType | undefined): Record<string, unknown> {
+  const defaults = type?.defaults;
+  return typeof defaults === "object" && defaults !== null
+    ? structuredClone(defaults as Record<string, unknown>)
+    : {};
+}
 
 export function defaultBody(catalog: PatchCatalog, kind: NodeKind): NodeBody | null {
   const entry = catalog.nodes.find((type) => type.kind === kind);
@@ -36,29 +39,18 @@ export function newNodeBody(
   seed: NewNodeSeed = {},
 ): NodeBody | null {
   if (kind === "channel") {
-    return {
-      kind,
-      data: { channel_type: seed.channelType ?? "nfm" },
-    };
+    return seed.typeId === undefined ? null : { kind, data: { channel_type: seed.typeId } };
+  }
+  if (kind === "encoder") {
+    return seed.typeId === undefined ? null : { kind, data: { encoder_type: seed.typeId } };
+  }
+  if (kind === "processor") {
+    const type = processorTypeOf(catalog, seed.typeId ?? "");
+    return type === undefined
+      ? null
+      : { kind, data: { processor_type: type.type_id, settings: processorDefaults(type) } };
   }
   return defaultBody(catalog, kind);
-}
-
-export function defaultSettings<K extends SettingsKind>(
-  catalog: PatchCatalog,
-  kind: K,
-): SettingsOf<K> | null {
-  const body = defaultBody(catalog, kind) as NodeBodyOf<SettingsKind> | null;
-  return (body?.data.settings as SettingsOf<K> | undefined) ?? null;
-}
-
-export function settingsOf<K extends SettingsKind>(
-  node: PatchNodeOf<K>,
-  catalog: PatchCatalog,
-): SettingsOf<K> | null {
-  const typed = node as unknown as ProcessorNode;
-  const stored = typed.data.settings as SettingsOf<K> | undefined;
-  return stored ?? defaultSettings(catalog, typed.kind as K);
 }
 
 export function carriesSettings(catalog: PatchCatalog, kind: NodeKind): boolean {

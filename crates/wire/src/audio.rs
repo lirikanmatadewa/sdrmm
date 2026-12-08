@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+pub const AUDIO_RATE_HZ: u32 = 48_000;
+
 pub const MAX_AUDIO_NOTCHES: usize = 4;
 
 pub const MIN_BLANKER_THRESHOLD: f32 = 1.5;
@@ -11,36 +13,60 @@ pub const MIN_AUDIO_TONE_HZ: f64 = 30.0;
 pub const MAX_AUDIO_TONE_HZ: f64 = 20_000.0;
 pub const MIN_NOTCH_WIDTH_HZ: f64 = 10.0;
 pub const MAX_NOTCH_WIDTH_HZ: f64 = 2_000.0;
-pub const MAX_AUDIO_FX_CHAIN: usize = 16;
 pub const DENOISE_MODELS_PREFIX: &str = "denoise/v1";
 pub const DENOISE_MODELS_URL: &str = "https://downloads.sdrmm.com/denoise/v1";
 
-fn default_blanker_threshold() -> f32 {
-    5.0
+pub const DEFAULT_BLANKER_THRESHOLD: f32 = 5.0;
+pub const DEFAULT_DENOISE_STRENGTH: f32 = 0.5;
+pub const DEFAULT_CLICK_THRESHOLD: f32 = 6.0;
+pub const DEFAULT_FILTER_LOW_HZ: f64 = 300.0;
+pub const DEFAULT_FILTER_HIGH_HZ: f64 = 3_000.0;
+pub const DEFAULT_NOTCH_WIDTH_HZ: f64 = 100.0;
+pub const DEFAULT_NOTCH_FREQ_HZ: f64 = 1_000.0;
+pub const MIN_PEAK_GAIN_DB: f64 = 1.0;
+pub const MAX_PEAK_GAIN_DB: f64 = 24.0;
+pub const DEFAULT_PEAK_FREQ_HZ: f64 = 700.0;
+pub const DEFAULT_PEAK_WIDTH_HZ: f64 = 100.0;
+pub const DEFAULT_PEAK_GAIN_DB: f64 = 12.0;
+
+const fn default_blanker_threshold() -> f32 {
+    DEFAULT_BLANKER_THRESHOLD
 }
 
-fn default_denoise_strength() -> f32 {
-    0.5
+const fn default_denoise_strength() -> f32 {
+    DEFAULT_DENOISE_STRENGTH
 }
 
-fn default_click_threshold() -> f32 {
-    6.0
+const fn default_click_threshold() -> f32 {
+    DEFAULT_CLICK_THRESHOLD
 }
 
-fn default_filter_low_hz() -> f64 {
-    300.0
+const fn default_filter_low_hz() -> f64 {
+    DEFAULT_FILTER_LOW_HZ
 }
 
-fn default_filter_high_hz() -> f64 {
-    3_000.0
+const fn default_filter_high_hz() -> f64 {
+    DEFAULT_FILTER_HIGH_HZ
 }
 
-fn default_notch_width_hz() -> f64 {
-    100.0
+const fn default_notch_width_hz() -> f64 {
+    DEFAULT_NOTCH_WIDTH_HZ
 }
 
-fn default_notch_freq_hz() -> f64 {
-    1_000.0
+const fn default_notch_freq_hz() -> f64 {
+    DEFAULT_NOTCH_FREQ_HZ
+}
+
+const fn default_peak_freq_hz() -> f64 {
+    DEFAULT_PEAK_FREQ_HZ
+}
+
+const fn default_peak_width_hz() -> f64 {
+    DEFAULT_PEAK_WIDTH_HZ
+}
+
+const fn default_peak_gain_db() -> f64 {
+    DEFAULT_PEAK_GAIN_DB
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -132,7 +158,7 @@ impl DenoiseModel {
     }
 
     #[must_use]
-    pub fn artifact(self) -> DenoiseArtifact {
+    pub fn artifact(self) -> ModelArtifact {
         let (bytes, sha256) = match self {
             Self::Dpdfnet2 => (
                 5_090_797,
@@ -143,19 +169,20 @@ impl DenoiseModel {
                 "9a9acae4e956ecf11e08b3aa961b1adede0ab7a3abe7c2343d27e024472d96f2",
             ),
         };
-        DenoiseArtifact { bytes, sha256 }
+        ModelArtifact { bytes, sha256 }
     }
 }
 
+/// A downloadable model file's exact size and SHA-256, so a download is checked before use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DenoiseArtifact {
+pub struct ModelArtifact {
     pub bytes: u64,
     pub sha256: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum DenoiseModelState {
+pub enum ModelState {
     Missing,
     Downloading { received: u64 },
     Ready,
@@ -167,7 +194,7 @@ pub struct DenoiseModelStatus {
     pub model: DenoiseModel,
     pub bytes: u64,
     #[serde(flatten)]
-    pub state: DenoiseModelState,
+    pub state: ModelState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -232,6 +259,46 @@ impl Default for NotchSettings {
     }
 }
 
+/// A bell that lifts one tone, a CW note or a data carrier, out of the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct PeakSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_peak_freq_hz")]
+    pub freq_hz: f64,
+    #[serde(default = "default_peak_width_hz")]
+    pub width_hz: f64,
+    #[serde(default = "default_peak_gain_db")]
+    pub gain_db: f64,
+}
+
+impl Default for PeakSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            freq_hz: default_peak_freq_hz(),
+            width_hz: default_peak_width_hz(),
+            gain_db: default_peak_gain_db(),
+        }
+    }
+}
+
+impl PeakSettings {
+    fn validate(&self) -> Result<(), String> {
+        check_tone_hz("peak frequency", self.freq_hz)?;
+        check_width_hz("peak width", self.width_hz)?;
+        if self.gain_db.is_finite() && (MIN_PEAK_GAIN_DB..=MAX_PEAK_GAIN_DB).contains(&self.gain_db)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "peak gain must be in {MIN_PEAK_GAIN_DB}..={MAX_PEAK_GAIN_DB} dB, got {}",
+                self.gain_db
+            ))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AudioFilterSettings {
     #[serde(default)]
@@ -283,6 +350,8 @@ pub struct AudioProcessing {
     #[serde(default)]
     pub notches: Vec<NotchSettings>,
     #[serde(default)]
+    pub peak: PeakSettings,
+    #[serde(default)]
     pub auto_notch: bool,
     #[serde(default)]
     pub denoise: DenoiseSettings,
@@ -292,10 +361,16 @@ pub struct AudioProcessing {
 
 impl AudioProcessing {
     #[must_use]
+    pub fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
+
+    #[must_use]
     pub fn is_active(&self) -> bool {
         self.click_removal.enabled
             || self.filter.enabled
             || !self.notches.is_empty()
+            || self.peak.enabled
             || self.auto_notch
             || self.denoise.enabled
             || self.agc != AudioAgcMode::Off
@@ -332,58 +407,99 @@ impl AudioProcessing {
         }
         for notch in &self.notches {
             check_tone_hz("notch frequency", notch.freq_hz)?;
-            if !notch.width_hz.is_finite()
-                || !(MIN_NOTCH_WIDTH_HZ..=MAX_NOTCH_WIDTH_HZ).contains(&notch.width_hz)
-            {
-                return Err(format!(
-                    "notch width must be in {MIN_NOTCH_WIDTH_HZ}..={MAX_NOTCH_WIDTH_HZ} Hz, got {}",
-                    notch.width_hz
-                ));
-            }
+            check_width_hz("notch width", notch.width_hz)?;
         }
-        Ok(())
+        self.peak.validate()
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct AudioFxNode {
-    #[serde(default)]
-    pub settings: AudioProcessing,
+/// Where a route's audio starts: a channel the engine runs, or a voice the server carries into
+/// the patch (a microphone, a voice chat), named by its node.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum AudioFrom {
+    Channel {
+        device_set: u32,
+        channel: u32,
+    },
+    /// Only a wire makes one, through `Feed::audio_routes`.
+    #[non_exhaustive]
+    Voice {
+        node: String,
+    },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 pub struct AudioRoute {
-    pub device_set: u32,
-    pub channel: u32,
-    #[serde(default)]
-    pub fx: Vec<String>,
+    pub from: AudioFrom,
+    /// The node whose Audio FX chain the audio passes, while that chain is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx: Option<String>,
 }
 
 impl AudioRoute {
     #[must_use]
     pub const fn channel(device_set: u32, channel: u32) -> Self {
         Self {
-            device_set,
-            channel,
-            fx: Vec::new(),
+            from: AudioFrom::Channel {
+                device_set,
+                channel,
+            },
+            fx: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn voice(node: &str) -> Self {
+        Self {
+            from: AudioFrom::Voice {
+                node: node.to_owned(),
+            },
+            fx: None,
+        }
+    }
+
+    #[must_use]
+    pub fn through(self, fx: Option<String>) -> Self {
+        Self { fx, ..self }
+    }
+
+    /// The channel this route taps, or None for a voice.
+    #[must_use]
+    pub const fn channel_addr(&self) -> Option<(u32, u32)> {
+        match &self.from {
+            AudioFrom::Channel {
+                device_set,
+                channel,
+            } => Some((*device_set, *channel)),
+            AudioFrom::Voice { .. } => None,
         }
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.fx.len() > MAX_AUDIO_FX_CHAIN {
-            return Err(format!(
-                "audio passes through at most {MAX_AUDIO_FX_CHAIN} audio FX nodes, got {}",
-                self.fx.len()
-            ));
-        }
         if self
             .fx
-            .iter()
-            .any(|node| node.is_empty() || node.len() > crate::patch::MAX_NODE_ID_LEN)
+            .as_ref()
+            .is_some_and(|node| node.is_empty() || node.len() > crate::patch::MAX_NODE_ID_LEN)
         {
             return Err("an audio FX node id is empty or too long".to_owned());
         }
+        if let AudioFrom::Voice { node } = &self.from
+            && (node.is_empty() || node.len() > crate::patch::MAX_NODE_ID_LEN)
+        {
+            return Err("a voice node id is empty or too long".to_owned());
+        }
         Ok(())
+    }
+}
+
+fn check_width_hz(what: &str, hz: f64) -> Result<(), String> {
+    if hz.is_finite() && (MIN_NOTCH_WIDTH_HZ..=MAX_NOTCH_WIDTH_HZ).contains(&hz) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} must be in {MIN_NOTCH_WIDTH_HZ}..={MAX_NOTCH_WIDTH_HZ} Hz, got {hz}"
+        ))
     }
 }
 
@@ -395,6 +511,12 @@ fn check_tone_hz(what: &str, hz: f64) -> Result<(), String> {
             "{what} must be in {MIN_AUDIO_TONE_HZ}..={MAX_AUDIO_TONE_HZ} Hz, got {hz}"
         ))
     }
+}
+
+/// The sound cards a speaker can play on at the server, by the names their system gives them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ServerOutputsResponse {
+    pub outputs: Vec<String>,
 }
 
 #[cfg(test)]
@@ -412,23 +534,23 @@ mod tests {
     #[test]
     fn a_route_that_names_no_fx_is_the_channel_itself() {
         let parsed: AudioRoute =
-            serde_json::from_str(r#"{"device_set":1,"channel":2}"#).expect("parses");
+            serde_json::from_str(r#"{"from":{"from":"channel","device_set":1,"channel":2}}"#)
+                .expect("parses");
         assert_eq!(parsed, AudioRoute::channel(1, 2));
         parsed.validate().expect("a bare channel route is valid");
     }
 
     #[test]
-    fn a_route_through_too_many_fx_nodes_is_refused() {
-        let route = AudioRoute {
-            fx: vec!["fx".to_owned(); MAX_AUDIO_FX_CHAIN + 1],
-            ..AudioRoute::channel(0, 0)
-        };
-        assert!(route.validate().is_err());
+    fn a_route_through_a_blank_fx_node_is_refused() {
         let blank = AudioRoute {
-            fx: vec![String::new()],
+            fx: Some(String::new()),
             ..AudioRoute::channel(0, 0)
         };
         assert!(blank.validate().is_err());
+        assert!(AudioRoute::voice("").validate().is_err());
+        AudioRoute::voice("mic")
+            .validate()
+            .expect("a named voice is valid");
     }
 
     #[test]
@@ -466,7 +588,7 @@ mod tests {
         let status = DenoiseModelStatus {
             model: DenoiseModel::Dpdfnet8,
             bytes: 10,
-            state: DenoiseModelState::Downloading { received: 4 },
+            state: ModelState::Downloading { received: 4 },
         };
         assert_eq!(
             serde_json::to_value(&status).expect("serializes"),
@@ -490,10 +612,11 @@ mod tests {
 
     #[test]
     fn every_stage_counts_as_active_on_its_own() {
-        let stages: [fn(&mut AudioProcessing); 6] = [
+        let stages: [fn(&mut AudioProcessing); 7] = [
             |a| a.click_removal.enabled = true,
             |a| a.filter.enabled = true,
             |a| a.notches.push(NotchSettings::default()),
+            |a| a.peak.enabled = true,
             |a| a.auto_notch = true,
             |a| a.denoise.enabled = true,
             |a| a.agc = AudioAgcMode::Slow,
@@ -510,7 +633,7 @@ mod tests {
 
     #[test]
     fn out_of_range_settings_are_named_rather_than_clamped() {
-        let bad: [Break; 7] = [
+        let bad: [Break; 11] = [
             (|a| a.click_removal.threshold = 1.0, "click threshold"),
             (|a| a.click_removal.threshold = f32::NAN, "click nan"),
             (|a| a.denoise.strength = 1.5, "strength"),
@@ -529,6 +652,10 @@ mod tests {
                 },
                 "notch width",
             ),
+            (|a| a.peak.freq_hz = 5.0, "peak frequency"),
+            (|a| a.peak.width_hz = 1.0, "peak width"),
+            (|a| a.peak.gain_db = 30.0, "peak gain"),
+            (|a| a.peak.gain_db = f64::NAN, "peak nan"),
         ];
         for (break_it, what) in bad {
             let mut chain = AudioProcessing::default();

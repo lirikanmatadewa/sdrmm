@@ -1,188 +1,74 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{RadioClockStandard, channel::DabTransmissionMode};
+use super::{EventContract, EventKind};
+use crate::base64;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct RdsUpdate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pi: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ps: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub radiotext: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pty: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pty_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tp: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ta: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub music: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub alt_freqs_hz: Vec<f64>,
-    pub groups: u64,
-    pub blocks: u64,
-    pub block_errors: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BroadcastSystem {
-    #[default]
-    Dab,
-    DabPlus,
-    DvbS,
-    DvbS2,
-    DvbT,
-    DvbT2,
-    Drm30,
-    DrmPlus,
-}
-
-impl BroadcastSystem {
-    pub const ALL: [Self; 8] = [
-        Self::Dab,
-        Self::DabPlus,
-        Self::DvbS,
-        Self::DvbS2,
-        Self::DvbT,
-        Self::DvbT2,
-        Self::Drm30,
-        Self::DrmPlus,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Dab => "DAB",
-            Self::DabPlus => "DAB+",
-            Self::DvbS => "DVB-S",
-            Self::DvbS2 => "DVB-S2",
-            Self::DvbT => "DVB-T",
-            Self::DvbT2 => "DVB-T2",
-            Self::Drm30 => "DRM30",
-            Self::DrmPlus => "DRM+",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BroadcastServiceKind {
-    #[default]
-    Audio,
-    Data,
-    Video,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct BroadcastService {
-    pub id: u32,
-    pub label: String,
-    pub kind: BroadcastServiceKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bitrate_kbps: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    #[serde(default)]
-    pub selected: bool,
-}
-
+/// A file or packet a broadcast data service carried, as every broadcast decoder hands it on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct BroadcastData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<u16>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "base64")]
+    #[schema(value_type = String, format = Byte)]
     pub label: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<u32>,
     pub name: String,
     pub media_type: String,
+    #[serde(with = "base64")]
+    #[schema(value_type = String, format = Byte)]
     pub bytes: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct SuperframeStatus {
-    pub format: u8,
-    pub sosf: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pilot: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trailer: Option<u8>,
-    pub reference: u32,
-    pub payload: u32,
+impl EventContract for BroadcastData {
+    const KIND: EventKind = EventKind::BROADCAST_DATA;
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct BroadcastStatus {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dynamic_label: Option<String>,
-    #[serde(default)]
-    pub data_groups_ok: u32,
-    #[serde(default)]
-    pub data_groups_bad: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_error: Option<String>,
-    #[serde(default)]
-    pub video_frames_ok: u32,
-    #[serde(default)]
-    pub video_frames_bad: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_error: Option<String>,
-    #[serde(default)]
-    pub audio_frames_ok: u32,
-    #[serde(default)]
-    pub audio_frames_bad: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_error: Option<String>,
-    pub system: BroadcastSystem,
-    pub locked: bool,
-    pub snr_db: f32,
-    pub frequency_error_hz: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol_rate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transmission_mode: Option<DabTransmissionMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ensemble_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ensemble_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_rate: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bit_error_rate: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bitrate_kbps: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub frames_ok: u32,
-    #[serde(default)]
-    pub frames_bad: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub services: Vec<BroadcastService>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub superframe: Option<SuperframeStatus>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct RadioClockFrame {
-    pub standard: RadioClockStandard,
-    pub datetime: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub utc_offset_minutes: Option<i16>,
-    #[serde(default)]
-    pub dst: bool,
-    #[serde(default)]
-    pub leap_warning: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dut1_seconds: Option<f32>,
-    pub symbols: String,
+    fn slide() -> BroadcastData {
+        BroadcastData {
+            protocol: None,
+            label: b"ab".to_vec(),
+            service_id: Some(1),
+            name: "slide.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: vec![0xff, 0xd8, 0xff, 0xe0],
+        }
+    }
+
+    #[test]
+    fn payload_bytes_travel_as_base64_text() {
+        let json = serde_json::to_value(slide()).expect("serializes");
+        assert_eq!(json["bytes"], "/9j/4A==");
+        assert_eq!(json["label"], "YWI=");
+        let back: BroadcastData = serde_json::from_value(json).expect("parses");
+        assert_eq!(back, slide());
+    }
+
+    #[test]
+    fn a_stored_array_of_numbers_still_loads() {
+        let back: BroadcastData = serde_json::from_value(serde_json::json!({
+            "label": [97, 98],
+            "service_id": 1,
+            "name": "slide.png",
+            "media_type": "image/png",
+            "bytes": [255, 216, 255, 224]
+        }))
+        .expect("legacy parses");
+        assert_eq!(back, slide());
+    }
+
+    #[test]
+    fn an_empty_label_is_left_out() {
+        let json = serde_json::to_value(BroadcastData {
+            label: Vec::new(),
+            ..slide()
+        })
+        .expect("serializes");
+        assert!(json.get("label").is_none());
+    }
 }

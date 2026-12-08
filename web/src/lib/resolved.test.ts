@@ -15,6 +15,7 @@ import {
   inputsOf,
   observeResolved,
   reachesOf,
+  readResolved,
   runningSet,
   withPatch,
   withProblems,
@@ -26,7 +27,7 @@ function channel(id: number, node: string, stream = 0): ChannelInfo {
     id,
     node,
     stream,
-    settings: { frequency_hz: 100_000_000, params: { type: "nfm", settings: {} } as never },
+    settings: { frequency_hz: 100_000_000, params: { type: "voice", settings: {} } },
   };
 }
 
@@ -44,13 +45,13 @@ function patch() {
       [
         resolvedPort(
           { name: "iq", port_type: "iq", direction: "out", multi: "many" },
-          { reaches: [{ sink: "nfm", port: "iq" }] },
+          { reaches: [{ sink: "voice", port: "iq" }] },
         ),
       ],
       { runs: "radio", device_set: 1 },
     ),
     resolvedNodeOf(
-      "nfm",
+      "voice",
       "channel",
       [
         iqIn("dev"),
@@ -67,7 +68,7 @@ function patch() {
         {
           feeds: [
             {
-              source: "nfm",
+              source: "voice",
               port: "audio",
               via: ["fx"],
               tap: { tap: "channel", device_set: 1, channel: 4 },
@@ -83,6 +84,7 @@ function patch() {
                 ],
               },
             },
+            { source: "mic", port: "audio", tap: { tap: "node", node: "mic" } },
           ],
         },
       ),
@@ -97,7 +99,7 @@ function patch() {
             reaches: [
               { sink: "spk", port: "audio" },
               {
-                sink: "nfm",
+                sink: "voice",
                 port: "control",
                 target_runs: { runs: "channel", device_set: 1, channel: 4, stream: 0 },
               },
@@ -111,7 +113,7 @@ function patch() {
   ]);
 }
 
-const live = [deviceSet({ id: 1, channels: [channel(4, "nfm"), channel(6, "trunk")] })];
+const live = [deviceSet({ id: 1, channels: [channel(4, "voice"), channel(6, "trunk")] })];
 
 describe("the resolved store", () => {
   it("applies a resolved patch and problems as they arrive", () => {
@@ -125,6 +127,20 @@ describe("the resolved store", () => {
     expect(state?.patch.nodes).toHaveLength(5);
     observeResolved(client, { type: "Hello", data: {} } as never);
     expect(client.getQueryData<ResolvedState>(RESOLVED_KEY)).toBe(state);
+  });
+
+  it("keeps a push that lands while an older read is in flight", async () => {
+    const client = new QueryClient();
+    const stale = { node: "voice", source: "bind" as const, text: "Not placed on its radio" };
+    const old: ResolvedState = { patch: patch(), problems: [stale] };
+    const pending: { answer?: (state: ResolvedState) => void } = {};
+    const reading = readResolved(client, () => new Promise((done) => (pending.answer = done)));
+    observeResolved(client, { type: "NodeProblems", data: { problems: [] } });
+    pending.answer?.(old);
+    const read = await reading;
+    expect(read.problems).toEqual([]);
+    expect(read.patch).toBe(old.patch);
+    expect(await readResolved(client, async () => old)).toEqual(old);
   });
 
   it("keeps problems when a patch arrives and the patch when problems do", () => {
@@ -148,27 +164,27 @@ describe("resolved lookups", () => {
     const resolved = patch();
     expect(boundRadios(resolved, live).get("dev")?.id).toBe(1);
     expect(boundRadios(resolved, []).size).toBe(0);
-    expect(boundChannels(resolved, live).get("nfm")?.id).toBe(4);
-    expect(channelOwners(resolved)).toEqual(new Map([["nfm", "dev"]]));
+    expect(boundChannels(resolved, live).get("voice")?.id).toBe(4);
+    expect(channelOwners(resolved)).toEqual(new Map([["voice", "dev"]]));
   });
 
   it("reads feeds and reaches by port", () => {
     const resolved = patch();
-    expect(feedsOf(resolved, "nfm", "iq").map((feed) => feed.source)).toEqual(["dev"]);
-    expect(feedsOf(resolved, "nfm", "audio")).toEqual([]);
-    expect(reachesOf(resolved, "nfm", "audio").map((reach) => reach.sink)).toEqual(["spk"]);
-    expect(feedsOf(null, "nfm", "iq")).toEqual([]);
+    expect(feedsOf(resolved, "voice", "iq").map((feed) => feed.source)).toEqual(["dev"]);
+    expect(feedsOf(resolved, "voice", "audio")).toEqual([]);
+    expect(reachesOf(resolved, "voice", "audio").map((reach) => reach.sink)).toEqual(["spk"]);
+    expect(feedsOf(null, "voice", "iq")).toEqual([]);
   });
 
   it("names the node a decoder is held by, never a hand lock", () => {
     const resolved = resolvedPatch([
-      { ...resolvedNodeOf("nfm", "channel"), held: { by: "wire", node: "scan" } },
-      { ...resolvedNodeOf("am", "channel"), held: { by: "hand" } },
+      { ...resolvedNodeOf("voice", "channel"), held: { by: "wire", node: "scan" } },
+      { ...resolvedNodeOf("talk", "channel"), held: { by: "hand" } },
       { ...resolvedNodeOf("scan", "scanner"), label: "Scanner" },
     ]);
-    expect(heldByOf(resolved, "nfm")).toBe("Scanner");
-    expect(heldByOf(resolved, "am")).toBeNull();
-    expect(heldByOf(null, "nfm")).toBeNull();
+    expect(heldByOf(resolved, "voice")).toBe("Scanner");
+    expect(heldByOf(resolved, "talk")).toBeNull();
+    expect(heldByOf(null, "voice")).toBeNull();
   });
 
   it("names the kinds an input ignores", () => {
@@ -186,21 +202,20 @@ describe("resolved lookups", () => {
   });
 
   it("names every audio stream a port plays as the server does", () => {
-    expect(inputsOf(patch(), live, "spk", "audio").map((input) => input.source)).toEqual([
-      "nfm/fx",
-      "trunk",
-    ]);
+    const inputs = inputsOf(patch(), live, "spk", "audio");
+    expect(inputs.map((input) => input.source)).toEqual(["voice/fx", "trunk", "mic"]);
+    expect(inputs[2]).toMatchObject({ node: "mic", deviceSet: null, channel: null });
   });
 
   it("reads where a node runs from what the server served", () => {
     const resolved = patch();
-    for (const node of ["dev", "nfm", "scan"]) {
+    for (const node of ["dev", "voice", "scan"]) {
       expect(runningSet(resolved, live, node)?.id).toBe(1);
     }
     expect(runningSet(resolved, live, "lost")).toBeNull();
     expect(runningSet(resolved, live, "spk")).toBeNull();
     expect(controlledChannel(resolved, live, "scan")).toMatchObject({
-      node: "nfm",
+      node: "voice",
       channel: { id: 4 },
     });
     expect(controlledChannel(resolved, live, "lost")).toBeNull();

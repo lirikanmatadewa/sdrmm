@@ -6,12 +6,21 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-const KINDS: &[(&str, &str)] = &[
-    ("darwin", ".app.tar.gz"),
-    ("linux", ".AppImage"),
-    ("windows", "-setup.exe"),
-    ("windows", ".msi"),
+/// Each kind: the platform's OS name, the artifact suffix, the Tauri installer key, and the
+/// `cargo-packager` format. Windows artifacts also get an `{os}-{arch}-{installer}` key: Tauri
+/// clients look that up first, so an MSI install updates through the MSI instead of gaining a
+/// second, per-user NSIS install that its shortcuts never launch.
+const KINDS: &[(&str, &str, Option<&str>, &str)] = &[
+    ("darwin", ".app.tar.gz", None, "app"),
+    ("linux", ".AppImage", None, "appimage"),
+    ("windows", "-setup.exe", Some("nsis"), "nsis"),
+    ("windows", ".msi", Some("msi"), "wix"),
 ];
+
+/// Releases before the move to `cargo packager` were Tauri apps, whose updater calls macOS
+/// `darwin`; the current app calls it `macos`. The manifest names both until no Tauri build is
+/// left to update.
+const MACOS: (&str, &str) = ("darwin", "macos");
 
 const NON_UPDATER_KINDS: &[&str] = &[".deb", ".rpm", ".dmg"];
 
@@ -45,12 +54,15 @@ struct Manifest {
 struct Platform {
     signature: String,
     url: String,
+    format: &'static str,
 }
 
+#[derive(Clone)]
 struct Candidate {
     rank: usize,
     file: String,
     signature: String,
+    format: &'static str,
 }
 
 pub fn manifest(dir: &Path, version: &str, base_url: &str, out: Option<&Path>) -> Result<()> {
@@ -90,21 +102,45 @@ pub fn manifest(dir: &Path, version: &str, base_url: &str, out: Option<&Path>) -
 
 fn build(sigs: &[(String, String)], version: &str, base_url: &str) -> Result<Manifest> {
     let base_url = base_url.trim_end_matches('/');
+    let version = version.strip_prefix('v').unwrap_or(version);
     let mut best: BTreeMap<String, Candidate> = BTreeMap::new();
+    let mut by_installer: BTreeMap<String, Candidate> = BTreeMap::new();
 
     for (sig_name, signature) in sigs {
         let file = sig_name
             .strip_suffix(".sig")
             .with_context(|| format!("`{sig_name}` is not a .sig file"))?
             .to_string();
-        let Some((platform, rank)) = classify(&file)? else {
+        let Some(Kind {
+            platform,
+            rank,
+            installer,
+            format,
+        }) = classify(&file)?
+        else {
             continue;
         };
+        ensure!(
+            file.contains(version),
+            "`{file}` carries no {version}: it was bundled from a stale version stamp, and \
+             advertising it as {version} makes every client re-download the same update forever"
+        );
         let candidate = Candidate {
             rank,
             file,
             signature: signature.trim().to_string(),
+            format,
         };
+        if let Some(installer) = installer {
+            let key = format!("{platform}-{installer}");
+            ensure!(
+                !by_installer.contains_key(&key),
+                "`{}` and `{}` both claim {platform}",
+                by_installer[&key].file,
+                candidate.file
+            );
+            by_installer.insert(key, candidate.clone());
+        }
         match best.entry(platform.clone()) {
             Entry::Vacant(slot) => {
                 slot.insert(candidate);
@@ -131,8 +167,17 @@ fn build(sigs: &[(String, String)], version: &str, base_url: &str) -> Result<Man
         );
     }
 
+    let renamed: Vec<(String, Candidate)> = best
+        .iter()
+        .filter_map(|(platform, candidate)| {
+            let arch = platform.strip_prefix(&format!("{}-", MACOS.0))?;
+            Some((format!("{}-{arch}", MACOS.1), candidate.clone()))
+        })
+        .collect();
+    best.extend(renamed);
+    best.extend(by_installer);
     Ok(Manifest {
-        version: version.strip_prefix('v').unwrap_or(version).to_string(),
+        version: version.to_string(),
         platforms: best
             .into_iter()
             .map(|(platform, candidate)| {
@@ -142,6 +187,7 @@ fn build(sigs: &[(String, String)], version: &str, base_url: &str) -> Result<Man
                     Platform {
                         signature: candidate.signature,
                         url,
+                        format: candidate.format,
                     },
                 )
             })
@@ -149,12 +195,22 @@ fn build(sigs: &[(String, String)], version: &str, base_url: &str) -> Result<Man
     })
 }
 
-fn classify(file: &str) -> Result<Option<(String, usize)>> {
+struct Kind {
+    platform: String,
+    rank: usize,
+    installer: Option<&'static str>,
+    format: &'static str,
+}
+
+fn classify(file: &str) -> Result<Option<Kind>> {
     let kind = KINDS
         .iter()
         .enumerate()
-        .find_map(|(rank, (os, ext))| file.ends_with(ext).then_some((*os, rank)));
-    let Some((os, rank)) = kind else {
+        .find_map(|(rank, (os, ext, installer, format))| {
+            file.ends_with(ext)
+                .then_some((*os, rank, *installer, *format))
+        });
+    let Some((os, rank, installer, format)) = kind else {
         ensure!(
             NON_UPDATER_KINDS.iter().any(|ext| file.ends_with(ext)),
             "`{file}` is not an updater artifact any bundle target emits"
@@ -171,7 +227,12 @@ fn classify(file: &str) -> Result<Option<(String, usize)>> {
                  before both slices land in one release."
             )
         })?;
-    Ok(Some((format!("{os}-{arch}"), rank)))
+    Ok(Some(Kind {
+        platform: format!("{os}-{arch}"),
+        rank,
+        installer,
+        format,
+    }))
 }
 
 #[cfg(test)]
@@ -182,12 +243,12 @@ mod tests {
 
     fn release() -> Vec<(String, String)> {
         [
-            "SDR--_1.2.3_aarch64.app.tar.gz",
-            "SDR--_1.2.3_x86_64.app.tar.gz",
-            "SDR--_1.2.3_aarch64.AppImage",
-            "SDR--_1.2.3_amd64.AppImage",
-            "SDR--_1.2.3_arm64-setup.exe",
-            "SDR--_1.2.3_x64-setup.exe",
+            "SDRmm_1.2.3_aarch64.app.tar.gz",
+            "SDRmm_1.2.3_x86_64.app.tar.gz",
+            "SDRmm_1.2.3_aarch64.AppImage",
+            "SDRmm_1.2.3_amd64.AppImage",
+            "SDRmm_1.2.3_arm64-setup.exe",
+            "SDRmm_1.2.3_x64-setup.exe",
         ]
         .iter()
         .map(|file| (format!("{file}.sig"), format!("sig-of-{file}\n")))
@@ -198,23 +259,48 @@ mod tests {
     fn maps_every_matrix_strand_to_its_platform_key() {
         let manifest = build(&release(), "1.2.3", BASE).unwrap();
         assert_eq!(manifest.version, "1.2.3");
-        let keys: Vec<_> = manifest.platforms.keys().map(String::as_str).collect();
-        assert_eq!(keys, EXPECTED);
+        for platform in EXPECTED {
+            assert!(manifest.platforms.contains_key(*platform), "{platform}");
+        }
+    }
+
+    #[test]
+    fn each_windows_installer_updates_through_its_own_kind() {
+        let mut sigs = release();
+        sigs.push((
+            "SDRmm_1.2.3_x64_en-US.msi.sig".to_string(),
+            "sig-of-msi".to_string(),
+        ));
+        let manifest = build(&sigs, "1.2.3", BASE).unwrap();
+        let url = |key: &str| manifest.platforms[key].url.clone();
+        assert_eq!(
+            url("windows-x86_64-msi"),
+            format!("{BASE}/SDRmm_1.2.3_x64_en-US.msi")
+        );
+        assert_eq!(
+            url("windows-x86_64-nsis"),
+            format!("{BASE}/SDRmm_1.2.3_x64-setup.exe")
+        );
+        assert_eq!(
+            url("windows-aarch64-nsis"),
+            format!("{BASE}/SDRmm_1.2.3_arm64-setup.exe")
+        );
+        assert!(!manifest.platforms.contains_key("windows-aarch64-msi"));
     }
 
     #[test]
     fn url_is_the_artifact_beside_the_signature() {
         let manifest = build(&release(), "1.2.3", &format!("{BASE}/")).unwrap();
         let linux = &manifest.platforms["linux-x86_64"];
-        assert_eq!(linux.url, format!("{BASE}/SDR--_1.2.3_amd64.AppImage"));
-        assert_eq!(linux.signature, "sig-of-SDR--_1.2.3_amd64.AppImage");
+        assert_eq!(linux.url, format!("{BASE}/SDRmm_1.2.3_amd64.AppImage"));
+        assert_eq!(linux.signature, "sig-of-SDRmm_1.2.3_amd64.AppImage");
     }
 
     #[test]
     fn prefers_nsis_over_msi() {
         let mut sigs = release();
         sigs.push((
-            "SDR--_1.2.3_x64_en-US.msi.sig".to_string(),
+            "SDRmm_1.2.3_x64_en-US.msi.sig".to_string(),
             "sig-of-msi".to_string(),
         ));
         sigs.sort();
@@ -239,7 +325,7 @@ mod tests {
 
     #[test]
     fn rejects_the_unrenamed_macos_artifact() {
-        let sigs = vec![("SDR--.app.tar.gz.sig".to_string(), "sig".to_string())];
+        let sigs = vec![("SDRmm.app.tar.gz.sig".to_string(), "sig".to_string())];
         let err = build(&sigs, "1.2.3", BASE).unwrap_err().to_string();
         assert!(err.contains("names no architecture"), "{err}");
     }
@@ -260,7 +346,7 @@ mod tests {
     #[test]
     fn ignores_a_known_non_updater_signature() {
         let mut sigs = release();
-        sigs.push(("SDR--_1.2.3_amd64.deb.sig".to_string(), "sig".to_string()));
+        sigs.push(("SDRmm_1.2.3_amd64.deb.sig".to_string(), "sig".to_string()));
         let manifest = build(&sigs, "1.2.3", BASE).unwrap();
         assert!(
             manifest.platforms["linux-x86_64"]
@@ -272,13 +358,34 @@ mod tests {
     #[test]
     fn rejects_an_unknown_signed_artifact() {
         let mut sigs = release();
-        sigs.push(("SDR--_1.2.3_amd64.pkg.sig".to_string(), "sig".to_string()));
+        sigs.push(("SDRmm_1.2.3_amd64.pkg.sig".to_string(), "sig".to_string()));
         let err = build(&sigs, "1.2.3", BASE).unwrap_err().to_string();
         assert!(err.contains("not an updater artifact"), "{err}");
     }
 
     #[test]
+    fn tauri_and_cargo_packager_clients_both_find_the_macos_update() {
+        let manifest = build(&release(), "1.2.3", BASE).unwrap();
+        let tauri = &manifest.platforms["darwin-aarch64"];
+        let packager = &manifest.platforms["macos-aarch64"];
+        assert_eq!(tauri.url, packager.url);
+        assert_eq!(packager.format, "app");
+        assert_eq!(manifest.platforms["linux-x86_64"].format, "appimage");
+        assert_eq!(manifest.platforms["windows-x86_64"].format, "nsis");
+    }
+
+    #[test]
     fn strips_the_tag_prefix_from_the_version() {
         assert_eq!(build(&release(), "v1.2.3", BASE).unwrap().version, "1.2.3");
+    }
+
+    #[test]
+    fn rejects_an_artifact_bundled_from_a_stale_version_stamp() {
+        let sigs: Vec<_> = release()
+            .into_iter()
+            .map(|(name, signature)| (name.replace("1.2.3", "0.0.0"), signature))
+            .collect();
+        let err = build(&sigs, "1.2.3", BASE).unwrap_err().to_string();
+        assert!(err.contains("carries no 1.2.3"), "{err}");
     }
 }

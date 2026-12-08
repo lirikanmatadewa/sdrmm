@@ -116,7 +116,7 @@ impl Engine {
             }
             let frame = LiveFrame {
                 center_hz: tune.center_hz,
-                lane_centers_hz: plan.lane_centers_hz.clone(),
+                lane_centers_hz: plan.lane_centers_hz,
                 ..state.frame.clone()
             };
             let config = ControlConfig {
@@ -201,8 +201,8 @@ impl Engine {
                 .iter()
                 .filter(|(_, array)| *array == node)
                 .map(|(stream, _)| {
-                    let before = lane_setup(previous, *stream, &scope);
-                    let after = lane_setup(&state.settings, *stream, &scope);
+                    let before = lane_setup(previous, *stream, scope);
+                    let after = lane_setup(&state.settings, *stream, scope);
                     (
                         *stream,
                         before.tuned != after.tuned,

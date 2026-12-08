@@ -9,14 +9,15 @@ use tokio::sync::Mutex;
 
 const FEED_URL: &str = "https://prop.kc2g.com/api/stations.json";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const FRESH_FOR: Duration = Duration::from_secs(15 * 60);
+const FRESH_FOR: Duration = Duration::from_mins(15);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const FEED_LABEL: &str = "the ionosonde feed";
 const MAX_READING_AGE: jiff::SignedDuration = jiff::SignedDuration::from_hours(6);
 const MIN_MUF_MHZ: f64 = 1.0;
 const MAX_MUF_MHZ: f64 = 100.0;
 const USER_AGENT: &str = concat!(
-    "SDR--/",
+    "SDRmm/",
     env!("CARGO_PKG_VERSION"),
     " (+",
     "propagation map)"
@@ -132,16 +133,7 @@ async fn fetch(url: &str, now_utc: jiff::Timestamp) -> Result<IonosondeReport, S
     if !status.is_success() {
         return Err(format!("the ionosonde feed answered {status}"));
     }
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| format!("could not read the ionosonde feed: {error}"))?;
-    if body.len() > MAX_BODY_BYTES {
-        return Err(format!(
-            "the ionosonde feed returned {} bytes, over the {MAX_BODY_BYTES} byte budget",
-            body.len()
-        ));
-    }
+    let body = crate::reference::feed::body_within(response, FEED_LABEL, MAX_BODY_BYTES).await?;
     let entries: Vec<FeedEntry> = serde_json::from_slice(&body)
         .map_err(|error| format!("could not read the ionosonde feed as JSON: {error}"))?;
     Ok(normalize(entries, now_utc))
@@ -173,7 +165,14 @@ fn station(entry: FeedEntry, now_utc: jiff::Timestamp) -> Option<IonosondeStatio
         return None;
     }
     let latitude = entry.station.latitude.trim().parse::<f64>().ok()?;
-    let longitude = wrap_longitude(entry.station.longitude.trim().parse::<f64>().ok()?);
+    let longitude = entry
+        .station
+        .longitude
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|longitude| longitude.is_finite())
+        .map(wrap_longitude)?;
     if !latitude.is_finite() || !(-90.0..=90.0).contains(&latitude) {
         return None;
     }
@@ -202,15 +201,12 @@ fn measured_at(time: Option<&str>) -> Option<jiff::Timestamp> {
     }
     time.parse::<jiff::civil::DateTime>()
         .ok()?
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .ok()
         .map(|zoned| zoned.timestamp())
 }
 
 fn wrap_longitude(longitude: f64) -> f64 {
-    if !longitude.is_finite() {
-        return f64::NAN;
-    }
     let wrapped = (longitude + 180.0).rem_euclid(360.0) - 180.0;
     if wrapped == -180.0 { 180.0 } else { wrapped }
 }
@@ -246,6 +242,16 @@ mod tests {
           "station": {"code": "UC000", "id": 5, "name": "Unscored, Somewhere",
                       "latitude": "-38.7", "longitude": "297.7"},
           "time": "2026-08-16T18:20:00", "mufd": 25.7, "cs": -1.0
+        },
+        {
+          "station": {"code": "NL000", "id": 6, "name": "No longitude",
+                      "latitude": "10.0", "longitude": "NaN"},
+          "time": "2026-08-16T18:20:01", "mufd": 25.0, "cs": 100.0
+        },
+        {
+          "station": {"code": "IL000", "id": 7, "name": "Endless longitude",
+                      "latitude": "10.0", "longitude": "inf"},
+          "time": "2026-08-16T18:20:01", "mufd": 25.0, "cs": 100.0
         }
     ]"#;
 
@@ -284,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_or_empty_reading_is_left_out() {
+    fn a_stale_empty_or_unplaceable_reading_is_left_out() {
         let report = report();
         let codes: Vec<&str> = report
             .stations
@@ -343,6 +349,28 @@ mod tests {
         assert!(report.stations.is_empty());
         assert!(report.error.is_some(), "the failure was swallowed");
         assert_eq!(report.source, IONOSONDE_SOURCE);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_feed_is_refused_while_it_is_still_arriving() {
+        let flood = "x".repeat(MAX_BODY_BYTES + 1024);
+        let app = axum::Router::new().route(
+            "/stations.json",
+            axum::routing::get(move || {
+                let flood = flood.clone();
+                async move { flood }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let error = fetch(&format!("http://{address}/stations.json"), now())
+            .await
+            .expect_err("refused");
+        assert!(error.contains("sent more than"), "{error}");
     }
 
     #[tokio::test]

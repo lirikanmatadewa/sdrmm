@@ -7,6 +7,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
+use crate::target_dir;
+
 mod distribution;
 mod e2e;
 mod privacy;
@@ -30,29 +32,33 @@ const SIMULATOR_ENV: &str = "SDRMM_IOS_SIMULATOR";
 const NEEDS_MAC: &str = "iOS builds need macOS with Xcode 27";
 const UNIT_TESTS: &str = "SDRmmTests";
 const UI_TESTS: &str = "SDRmmUITests";
+/// The simulator now and then kills or fails to stop the app between UI tests; a real failure
+/// fails every attempt.
+const UI_ATTEMPTS: &str = "2";
 
 #[derive(Clone, Debug, clap::Subcommand)]
 pub(crate) enum IosAction {
+    /// Builds the core library and generates the Xcode project
     Generate,
+    /// Builds the app for the simulator
     Build,
+    /// Runs the unit tests on the simulator
     Test {
+        /// Also runs the UI tests
         #[arg(long)]
         ui: bool,
-        #[arg(long)]
-        floor: bool,
+        /// Runs only these tests
         #[arg(long)]
         only: Vec<String>,
     },
+    /// Lints the Swift sources
     Lint,
+    /// Runs the end-to-end tests against a local server
     E2e,
+    /// Archives a release build
     Archive,
+    /// Uploads the archive to App Store Connect
     Upload,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Device {
-    Primary,
-    Floor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,27 +69,20 @@ struct Simulator {
 }
 
 impl Simulator {
-    fn of(device: Device, custom: Option<&str>) -> Self {
-        match device {
-            Device::Primary => Self {
-                name: custom.unwrap_or("iPhone 17").to_owned(),
-                device_type: "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
-                runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
-            },
-            Device::Floor => Self {
-                name: custom.map_or_else(|| "iPhone 16".to_owned(), |name| format!("{name} 18")),
-                device_type: "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
-                runtime: "com.apple.CoreSimulator.SimRuntime.iOS-18-1",
-            },
+    fn named(custom: Option<&str>) -> Self {
+        Self {
+            name: custom.unwrap_or("iPhone 17").to_owned(),
+            device_type: "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+            runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TestRun {
-    device: Device,
     label: &'static str,
     selection: Vec<String>,
+    retry: bool,
 }
 
 pub(crate) fn run(root: &Path, action: &IosAction) -> Result<()> {
@@ -92,7 +91,7 @@ pub(crate) fn run(root: &Path, action: &IosAction) -> Result<()> {
         IosAction::E2e => on_mac(|| e2e(root)),
         IosAction::Generate => on_mac(|| generate(root)),
         IosAction::Build => on_mac(|| build(root)),
-        IosAction::Test { ui, floor, only } => on_mac(|| test(root, &test_runs(*ui, *floor, only))),
+        IosAction::Test { ui, only } => on_mac(|| test(root, &test_runs(*ui, only))),
         IosAction::Archive => on_mac(|| archive(root)),
         IosAction::Upload => on_mac(|| distribution::upload(root)),
     }
@@ -141,14 +140,6 @@ fn lint(root: &Path) -> Result<()> {
             root,
         )
     })
-}
-
-fn target_dir(root: &Path) -> PathBuf {
-    match std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-        Some(dir) if dir.is_absolute() => dir,
-        Some(dir) => root.join(dir),
-        None => root.join("target"),
-    }
 }
 
 fn derived_data(root: &Path) -> PathBuf {
@@ -299,69 +290,133 @@ fn build(root: &Path) -> Result<()> {
     )
 }
 
-fn test_runs(ui: bool, floor: bool, only: &[String]) -> Vec<TestRun> {
-    let run = |device, label, selection: &[String]| TestRun {
-        device,
+fn test_runs(ui: bool, only: &[String]) -> Vec<TestRun> {
+    let run = |label, selection: &[String], retry| TestRun {
         label,
         selection: selection.to_vec(),
+        retry,
     };
     if !only.is_empty() {
-        let mut runs = vec![run(Device::Primary, "only", only)];
-        if floor {
-            runs.push(run(Device::Floor, "floor", only));
-        }
-        return runs;
+        return vec![run("only", only, false)];
     }
-    let unit = [UNIT_TESTS.to_owned()];
-    let mut runs = vec![run(Device::Primary, "unit", &unit)];
+    let mut runs = vec![run("unit", &[UNIT_TESTS.to_owned()], false)];
     if ui {
-        runs.push(run(Device::Primary, "ui", &[UI_TESTS.to_owned()]));
-    }
-    if floor {
-        runs.push(run(Device::Floor, "floor", &unit));
+        runs.push(run("ui", &[UI_TESTS.to_owned()], true));
     }
     runs
 }
 
 fn test(root: &Path, runs: &[TestRun]) -> Result<()> {
     build(root)?;
-    let custom = std::env::var(SIMULATOR_ENV).ok();
+    let udid = ensure_simulator(&Simulator::named(
+        std::env::var(SIMULATOR_ENV).ok().as_deref(),
+    ))?;
     for run in runs {
-        let udid = ensure_simulator(&Simulator::of(run.device, custom.as_deref()))?;
-        run_tests(root, &udid, run.label, &run.selection, &[])?.require_tests(&run.selection)?;
+        let bundle = result_bundle(root, run.label)?;
+        let counts = match run_tests(root, &udid, run, &bundle, &[]) {
+            Err(error) if run.retry => rerun_failed(root, &udid, &bundle, error)?,
+            outcome => outcome?,
+        };
+        counts.require_tests(&run.selection)?;
     }
     Ok(())
+}
+
+/// xcodebuild retries a failed test but not one whose runner crashed, as when the simulator's
+/// testmanagerd hangs and is killed; a rebooted simulator gives those one more go.
+fn rerun_failed(root: &Path, udid: &str, bundle: &str, error: anyhow::Error) -> Result<Counts> {
+    let tree = match xcresult(bundle, "tests") {
+        Ok(tree) => tree,
+        Err(read) => return Err(error.context(read)),
+    };
+    let failed = failed_tests(&tree)?;
+    if failed.is_empty() {
+        return Err(error);
+    }
+    println!(
+        "{error:#}\nrerunning {} on a rebooted simulator",
+        failed.join(", ")
+    );
+    crate::run("xcrun", &["simctl", "shutdown", udid], root)?;
+    boot(root, udid)?;
+    let rerun = TestRun {
+        label: "ui-rerun",
+        selection: failed,
+        retry: true,
+    };
+    run_tests(root, udid, &rerun, &result_bundle(root, rerun.label)?, &[])
+}
+
+fn failed_tests(tree: &serde_json::Value) -> Result<Vec<String>> {
+    let mut failed = Vec::new();
+    collect_failed(&tree["testNodes"], &mut failed)?;
+    Ok(failed)
+}
+
+fn collect_failed(nodes: &serde_json::Value, failed: &mut Vec<String>) -> Result<()> {
+    for node in nodes.as_array().into_iter().flatten() {
+        if node["nodeType"] == "Test Case" {
+            if node["result"] == "Failed" {
+                failed.push(test_id(node)?);
+            }
+        } else {
+            collect_failed(&node["children"], failed)?;
+        }
+    }
+    Ok(())
+}
+
+/// `test://com.apple.xcode/<project>/<bundle>/<class>/<method>` to the
+/// `<bundle>/<class>/<method>` that `-only-testing` takes.
+fn test_id(node: &serde_json::Value) -> Result<String> {
+    let url = node["nodeIdentifierURL"].as_str().unwrap_or_default();
+    url.strip_prefix("test://com.apple.xcode/")
+        .and_then(|path| path.split_once('/'))
+        .map(|(_, id)| id.to_owned())
+        .with_context(|| format!("failed test without a test id: {node}"))
 }
 
 fn e2e(root: &Path) -> Result<()> {
     build(root)?;
     let custom = std::env::var(SIMULATOR_ENV).ok();
-    let udid = ensure_simulator(&Simulator::of(Device::Primary, custom.as_deref()))?;
+    let udid = ensure_simulator(&Simulator::named(custom.as_deref()))?;
     let server = e2e::Server::start(root, &target_dir(root))?;
-    let link = server.pairing_link(root)?;
-    println!("pairing link {link}");
-    let selection = [e2e::SELECTION.to_owned()];
-    let counts = run_tests(root, &udid, "e2e", &selection, &[(e2e::LINK_ENV, &link)])?;
+    boot(root, &udid)?;
+    let env = server.open_for_phones(root)?;
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let run = TestRun {
+        label: "e2e",
+        selection: vec![e2e::SELECTION.to_owned()],
+        retry: false,
+    };
+    let counts = run_tests(root, &udid, &run, &result_bundle(root, run.label)?, &env)?;
     drop(server);
-    counts.require_passed(&selection)
+    counts.require_passed(&run.selection)
 }
 
-fn run_tests(
-    root: &Path,
-    udid: &str,
-    label: &str,
-    selection: &[String],
-    env: &[(&str, &str)],
-) -> Result<Counts> {
+fn result_bundle(root: &Path, label: &str) -> Result<String> {
     let results = target_dir(root).join("ios/results");
     std::fs::create_dir_all(&results).with_context(|| format!("create {}", results.display()))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("clock before 1970")?
         .as_secs();
+    Ok(display(&results.join(format!("{label}-{stamp}.xcresult"))))
+}
+
+fn run_tests(
+    root: &Path,
+    udid: &str,
+    run: &TestRun,
+    bundle: &str,
+    env: &[(&str, &str)],
+) -> Result<Counts> {
     let destination = format!("platform=iOS Simulator,id={udid}");
-    let bundle = display(&results.join(format!("{label}-{stamp}.xcresult")));
-    let only: Vec<String> = selection
+    let only: Vec<String> = run
+        .selection
         .iter()
         .map(|selected| format!("-only-testing:{selected}"))
         .collect();
@@ -369,18 +424,21 @@ fn run_tests(
         "-destination",
         &destination,
         "-resultBundlePath",
-        &bundle,
+        bundle,
         "-parallel-testing-enabled",
         "NO",
         "-collect-test-diagnostics",
         "never",
     ];
+    if run.retry {
+        args.extend(["-retry-tests-on-failure", "-test-iterations", UI_ATTEMPTS]);
+    }
     args.extend(only.iter().map(String::as_str));
     args.push("test-without-building");
     let ran = xcodebuild(root, &args, env);
-    let counts = results_summary(&bundle);
+    let counts = xcresult(bundle, "summary").and_then(|summary| Counts::from_summary(&summary));
     if let Ok(counts) = &counts {
-        println!("{label}: {counts}");
+        println!("{}: {counts}", run.label);
     }
     ran?;
     counts
@@ -436,13 +494,13 @@ impl std::fmt::Display for Counts {
     }
 }
 
-fn results_summary(bundle: &str) -> Result<Counts> {
+fn xcresult(bundle: &str, report: &str) -> Result<serde_json::Value> {
     let output = Command::new("xcrun")
         .args([
             "xcresulttool",
             "get",
             "test-results",
-            "summary",
+            report,
             "--path",
             bundle,
         ])
@@ -452,9 +510,7 @@ fn results_summary(bundle: &str) -> Result<Counts> {
         output.status.success(),
         "`xcresulttool` could not read {bundle}"
     );
-    let summary: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("parse `xcresulttool` output")?;
-    Counts::from_summary(&summary)
+    serde_json::from_slice(&output.stdout).context("parse `xcresulttool` output")
 }
 
 fn ensure_simulator(simulator: &Simulator) -> Result<String> {
@@ -488,6 +544,10 @@ fn ensure_simulator(simulator: &Simulator) -> Result<String> {
         String::from_utf8_lossy(&created.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&created.stdout).trim().to_owned())
+}
+
+fn boot(root: &Path, udid: &str) -> Result<()> {
+    crate::run("xcrun", &["simctl", "bootstatus", udid, "-b"], root)
 }
 
 fn find_device(listing: &serde_json::Value, simulator: &Simulator) -> Option<String> {
@@ -581,20 +641,19 @@ mod tests {
     }
 
     #[test]
-    fn default_runs_are_unit_then_ui_then_floor() {
-        let runs: Vec<_> = test_runs(true, true, &[])
+    fn default_runs_are_unit_then_ui() {
+        let runs: Vec<_> = test_runs(true, &[])
             .into_iter()
-            .map(|run| (run.device, run.label, run.selection))
+            .map(|run| (run.label, run.selection, run.retry))
             .collect();
         assert_eq!(
             runs,
             vec![
-                (Device::Primary, "unit", vec![UNIT_TESTS.to_owned()]),
-                (Device::Primary, "ui", vec![UI_TESTS.to_owned()]),
-                (Device::Floor, "floor", vec![UNIT_TESTS.to_owned()]),
+                ("unit", vec![UNIT_TESTS.to_owned()], false),
+                ("ui", vec![UI_TESTS.to_owned()], true),
             ]
         );
-        assert_eq!(test_runs(false, false, &[]).len(), 1);
+        assert_eq!(test_runs(false, &[]).len(), 1);
     }
 
     #[test]
@@ -603,35 +662,28 @@ mod tests {
             "SDRmmTests/KeychainVaultTests".to_owned(),
             "SDRmmTests/AppLaunchTests".to_owned(),
         ];
-        let runs = test_runs(true, false, &only);
+        let runs = test_runs(true, &only);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].selection, only);
-        assert_eq!(test_runs(false, true, &only)[1].device, Device::Floor);
     }
 
     #[test]
     fn a_custom_simulator_name_keeps_device_type_and_runtime() {
-        let primary = Simulator::of(Device::Primary, Some("SDRmm-X"));
         assert_eq!(
-            primary,
+            Simulator::named(Some("SDRmm-X")),
             Simulator {
                 name: "SDRmm-X".to_owned(),
-                ..Simulator::of(Device::Primary, None)
+                ..Simulator::named(None)
             }
         );
-        assert_eq!(
-            Simulator::of(Device::Floor, Some("SDRmm-X")).name,
-            "SDRmm-X 18"
-        );
-        assert_eq!(Simulator::of(Device::Floor, None).name, "iPhone 16");
     }
 
     #[test]
     fn find_device_matches_name_within_runtime() {
-        let simulator = Simulator::of(Device::Primary, None);
+        let simulator = Simulator::named(None);
         let listing = serde_json::json!({
             "devices": {
-                "com.apple.CoreSimulator.SimRuntime.iOS-18-1": [{"name": "iPhone 17", "udid": "OLD"}],
+                "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [{"name": "iPhone 17", "udid": "OLD"}],
                 "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
                     {"name": "iPhone 17 Pro", "udid": "PRO"},
                     {"name": "iPhone 17", "udid": "NEW"}
@@ -650,6 +702,36 @@ mod tests {
         let error =
             Counts::from_summary(&serde_json::json!({"passedTests": 1})).expect_err("missing keys");
         assert!(error.to_string().contains("failedTests"), "{error}");
+    }
+
+    #[test]
+    fn failed_tests_are_named_for_only_testing() {
+        let case = |name: &str, result: &str| {
+            serde_json::json!({
+                "nodeType": "Test Case",
+                "nodeIdentifierURL": format!("test://com.apple.xcode/SDRmm/SDRmmUITests/{name}"),
+                "result": result,
+                "children": [{"nodeType": "Failure Message", "result": "Failed"}]
+            })
+        };
+        let suite = serde_json::json!({
+            "nodeType": "Test Suite",
+            "result": "Failed",
+            "children": [
+                case("DfDriveUITests/testClearAsksConfirmation", "Failed"),
+                case("DfDriveUITests/testRoseAndGuidance", "Passed"),
+                case("EndToEndUITests/testPairAndHuntAgainstServer", "Skipped"),
+            ]
+        });
+        let tree =
+            serde_json::json!({"testNodes": [{"nodeType": "Test Plan", "children": [suite]}]});
+        assert_eq!(
+            failed_tests(&tree).expect("ids"),
+            vec!["SDRmmUITests/DfDriveUITests/testClearAsksConfirmation".to_owned()]
+        );
+        let nameless =
+            serde_json::json!({"testNodes": [{"nodeType": "Test Case", "result": "Failed"}]});
+        failed_tests(&nameless).expect_err("a failure must not be dropped");
     }
 
     #[test]

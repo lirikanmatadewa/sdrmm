@@ -1,3 +1,4 @@
+use sdrmm_decoder::Tally;
 use sdrmm_wire::{DvChannelDefinition, DvFrame, DvFrameKind};
 
 use super::{
@@ -8,7 +9,7 @@ use super::{
     },
     coding::{
         AACH_BITS, BSCH, BlockDecoder, FULL_SLOT, HALF_SLOT, MAX_TYPE5_BITS, SB1_SCRAMBLING, Soft,
-        rm_decode, scrambling_code, scrambling_sequence,
+        rm_decode_soft, scrambling_code, scrambling_sequence,
     },
     mac::{
         Address, Downlink, FRAGMENT_HEADER_BITS, Length, PduType, SysInfo, parse_access_assign,
@@ -104,7 +105,7 @@ pub(crate) struct Receiver {
     type5: [Soft; MAX_TYPE5_BITS],
     block: [bool; FULL_SLOT.type1],
     upper: Upper,
-    rejected: u32,
+    pub(crate) lost: Tally,
 }
 
 impl Receiver {
@@ -126,22 +127,8 @@ impl Receiver {
             type5: [0; MAX_TYPE5_BITS],
             block: [false; FULL_SLOT.type1],
             upper: Upper::new(),
-            rejected: 0,
+            lost: Tally::default(),
         }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.sync.reset();
-        self.cell = None;
-        self.time = None;
-        self.sysinfo = None;
-        self.reported = None;
-        self.drop_state();
-        self.upper.reset();
-    }
-
-    pub(crate) fn rejected(&self) -> u32 {
-        self.rejected
     }
 
     pub(crate) fn push(&mut self, first: Soft, second: Soft, out: &mut Vec<DvFrame>) {
@@ -154,7 +141,7 @@ impl Receiver {
             }
             Some(SyncEvent::Missed) => {
                 self.advance();
-                self.rejected = self.rejected.saturating_add(1);
+                self.lost.reject(1);
             }
             Some(SyncEvent::Lost) => {
                 self.time = None;
@@ -273,7 +260,7 @@ impl Receiver {
     }
 
     fn reject(&mut self) {
-        self.rejected = self.rejected.saturating_add(1);
+        self.lost.reject(1);
     }
 
     fn set_cell(&mut self, cell: Cell) {
@@ -312,11 +299,13 @@ impl Receiver {
     fn access_assign(&self, at: usize, first: usize, second_at: usize) -> Option<Downlink> {
         self.cell?;
         let time = self.time?;
+        let mut soft = [0.0; AACH_BITS];
         let positions = (at..at + first).chain(second_at..second_at + AACH_BITS - first);
-        let word = positions.enumerate().fold(0u32, |word, (i, k)| {
-            word << 1 | u32::from((self.window[k] > 0) ^ self.scrambling[i])
-        });
-        let (info, _) = rm_decode(word)?;
+        for ((value, k), &scrambled) in soft.iter_mut().zip(positions).zip(&self.scrambling) {
+            let received = f32::from(self.window[k]);
+            *value = if scrambled { -received } else { received };
+        }
+        let (info, _) = rm_decode_soft(&soft)?;
         Some(parse_access_assign(info, time.frame))
     }
 
@@ -454,7 +443,7 @@ impl Receiver {
         let fragment = &mut self.fragments[slot];
         let address = fragment.address.take()?;
         if !fragment.append(body) {
-            self.rejected = self.rejected.saturating_add(1);
+            self.lost.reject(1);
             return Some(stop);
         }
         self.upper

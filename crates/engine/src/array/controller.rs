@@ -4,16 +4,16 @@ use std::{
         Arc, Weak,
         mpsc::{self, RecvTimeoutError},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use num_complex::Complex;
 use rtrb::Consumer;
-use sdrmm_channels::array_processor::MAX_LANES;
+use sdrmm_array::MAX_LANES;
+use sdrmm_device::{Latency, Stop, Supervised};
 use sdrmm_dsp::{
-    array_sync::{COARSE_LAGS, coarse_decimation},
-    manifold::{Direction, Vec3, steer},
+    array::array_sync::{COARSE_LAGS, coarse_decimation},
+    array::manifold::{Direction, Vec3, steer},
 };
 use sdrmm_wire::{
     ArrayCal, ArrayCalRecord, ArrayCalSource, ArrayFailure, ArrayGain, CalPhase, Coherence,
@@ -32,7 +32,10 @@ use super::{
         SyncLink, WarmOrder, WorkerOrder, WorkerReport,
     },
 };
-use crate::EngineError;
+use crate::{
+    EngineError,
+    supervise::{Received, receive},
+};
 
 pub(crate) const TICK: Duration = Duration::from_millis(20);
 pub(crate) const RETRY_DELAYS: [Duration; 3] = [
@@ -104,27 +107,33 @@ pub(crate) struct ControllerIo {
     pub(crate) link: SyncLink,
 }
 
-pub(crate) fn spawn_controller(
-    name: String,
-    io: ControllerIo,
-) -> Result<JoinHandle<()>, EngineError> {
-    std::thread::Builder::new()
-        .name(name)
-        .spawn(move || serve(io))
-        .map_err(|error| EngineError::Processor(format!("start array controller: {error}")))
+/// Starts the controller. If it panics, the array stops with what it said.
+pub(crate) fn spawn_controller(name: String, io: ControllerIo) -> Result<Supervised, EngineError> {
+    let board = io.board.clone();
+    Supervised::spawn(
+        name,
+        Latency::Ordinary,
+        move |fault| board.stopped(fault),
+        move |stop| serve(io, &stop),
+    )
+    .map_err(|error| EngineError::Processor(format!("start array controller: {error}")))
 }
 
-fn serve(io: ControllerIo) {
+fn serve(io: ControllerIo, stop: &Stop) {
     let (mut controller, commands) = Controller::new(io, Instant::now());
-    if await_start(&mut controller, &commands) {
+    if await_start(&mut controller, &commands, stop) {
         controller.start(Instant::now());
-        serve_started(&mut controller, &commands);
+        serve_started(&mut controller, &commands, stop);
     }
     controller.stop();
 }
 
-fn await_start(controller: &mut Controller, commands: &mpsc::Receiver<ControlCommand>) -> bool {
-    while let Ok(command) = commands.recv() {
+fn await_start(
+    controller: &mut Controller,
+    commands: &mpsc::Receiver<ControlCommand>,
+    stop: &Stop,
+) -> bool {
+    while let Received::Item(command) = receive(stop, commands, None) {
         if matches!(command, ControlCommand::Start) {
             return true;
         }
@@ -135,8 +144,12 @@ fn await_start(controller: &mut Controller, commands: &mpsc::Receiver<ControlCom
     false
 }
 
-fn serve_started(controller: &mut Controller, commands: &mpsc::Receiver<ControlCommand>) {
-    loop {
+fn serve_started(
+    controller: &mut Controller,
+    commands: &mpsc::Receiver<ControlCommand>,
+    stop: &Stop,
+) {
+    while !stop.requested() {
         let first = match commands.recv_timeout(TICK) {
             Ok(command) => Some(command),
             Err(RecvTimeoutError::Timeout) => None,
@@ -874,6 +887,10 @@ impl Controller {
         }
     }
 
+    #[expect(
+        clippy::large_types_passed_by_value,
+        reason = "the event is popped and destructured"
+    )]
     fn event(&mut self, event: AggregatorEvent, now: Instant) {
         let current = self.run.map(|run| run.id);
         match event {
@@ -925,6 +942,15 @@ impl Controller {
                     self.gain.clipped = true;
                     self.gain.last_clip = Some(now);
                 }
+            }
+            AggregatorEvent::LaneStopped { lane } => {
+                self.tracker.reset();
+                self.abort_run();
+                self.want = self.want.max(Want::Coarse);
+                self.cooling = None;
+                self.set_failure(Some(ArrayFailure::DeviceDown {
+                    lane: u32::try_from(lane).unwrap_or(u32::MAX),
+                }));
             }
             AggregatorEvent::Ended => self.stream_ended(),
             AggregatorEvent::Resumed => {
@@ -1144,24 +1170,21 @@ impl Controller {
             self.board.set_cal(run.cal_before);
         }
         self.attempts += 1;
-        match RETRY_DELAYS.get(self.attempts as usize - 1) {
-            Some(delay) => {
-                self.cooling = Some(now + *delay);
-                self.want = self.want.max(run.want.max(Want::Check));
-                if run.source.kind().is_some() && !self.board.phase_ready() {
-                    self.board.set_cal(CalPhase::Waiting);
-                }
+        if let Some(delay) = RETRY_DELAYS.get(self.attempts as usize - 1) {
+            self.cooling = Some(now + *delay);
+            self.want = self.want.max(run.want.max(Want::Check));
+            if run.source.kind().is_some() && !self.board.phase_ready() {
+                self.board.set_cal(CalPhase::Waiting);
             }
-            None => {
-                self.attempts = 0;
-                if run.source.kind().is_some() && !self.board.phase_ready() {
-                    self.board.set_cal(CalPhase::Failed);
-                }
-                if !self.locked() {
-                    self.board.set_sync(SyncState::Searching);
-                }
-                self.schedule_check(now);
+        } else {
+            self.attempts = 0;
+            if run.source.kind().is_some() && !self.board.phase_ready() {
+                self.board.set_cal(CalPhase::Failed);
             }
+            if !self.locked() {
+                self.board.set_sync(SyncState::Searching);
+            }
+            self.schedule_check(now);
         }
     }
 
@@ -1334,7 +1357,7 @@ impl Controller {
             Ok(()) if db > current => self.gain.last_up = Some(now),
             Ok(()) => {}
             Err(error) => {
-                tracing::warn!(node = %self.node, %error, db, "array auto gain step failed")
+                tracing::warn!(node = %self.node, %error, db, "array auto gain step failed");
             }
         }
     }

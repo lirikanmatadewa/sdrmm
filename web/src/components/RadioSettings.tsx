@@ -5,7 +5,6 @@ import { useLevelStore } from "../lib/levels";
 import type { Capabilities, DeviceSet, GainStage } from "../lib/types";
 import { forStream, useDevicePatch } from "../lib/useDevicePatch";
 import { AgcAuto, AutoToggle, agcTip } from "./AgcAuto";
-import { Checkbox } from "./Checkbox";
 import {
   AUTO_FILTER,
   agcDrives,
@@ -25,11 +24,12 @@ import {
   snapToStage,
   spanOf,
   stageSettings,
+  switchReadout,
 } from "./capabilities";
 import { meterTone } from "./dbfs";
 import { isTunable, tuningRange } from "./dial";
 import { ExtraChips } from "./ExtraSettings";
-import { ChipField, Chips, ReadoutChip, SettingChip, ToggleChip } from "./face/Chips";
+import { ChipField, Chips, ReadoutChip, SettingChip, ToggleChip, YesNo } from "./face/Chips";
 import { GainMeter, MeterRow } from "./face/Meter";
 import { useFadeOnChange } from "./face/motion";
 import { RevealRows } from "./face/RevealRows";
@@ -214,7 +214,7 @@ function SettingChips({ active, patch }: { active: DeviceSet; patch: Patch }) {
 
       {isTunable(tuningRange(caps)) && (
         <SettingChip
-          label="Conv"
+          label="Converter"
           value={settings.offset_hz ? `${settings.offset_hz / 1e6} MHz` : "none"}
           quiet={!settings.offset_hz}
           title="Local oscillator of a converter in front of the radio: positive for a downconverter, negative for an upconverter. Frequencies shown are what the antenna sees. Kept for this radio"
@@ -304,23 +304,30 @@ function AgcChip({ active, toggle, patch }: { active: DeviceSet; toggle: boolean
       title="How the radio sets its own gain"
     >
       {() => (
-        <ChipField label="Gain control">
+        <>
           {toggle && (
-            <Checkbox
-              label="Automatic gain"
-              checked={state.on}
-              onChange={(on) => patch({ agc: { ...state, on } })}
-            />
+            <ChipField label="AGC">
+              <YesNo
+                label="Automatic gain"
+                on={state.on}
+                onChange={(on) => patch({ agc: { ...state, on } })}
+              />
+            </ChipField>
           )}
-          <Select
-            className={WIDE}
-            label="AGC mode"
-            value={state.mode ?? ""}
-            disabled={toggle && !state.on}
-            options={modes.map((mode) => ({ value: mode.value, label: mode.label ?? mode.value }))}
-            onChange={(mode) => patch(agcModeDelta(active, mode))}
-          />
-        </ChipField>
+          <ChipField label={toggle ? "Mode" : "Gain control"}>
+            <Select
+              className={WIDE}
+              label="AGC mode"
+              value={state.mode ?? ""}
+              disabled={toggle && !state.on}
+              options={modes.map((mode) => ({
+                value: mode.value,
+                label: mode.label ?? mode.value,
+              }))}
+              onChange={(mode) => patch(agcModeDelta(active, mode))}
+            />
+          </ChipField>
+        </>
       )}
     </SettingChip>
   );
@@ -384,12 +391,12 @@ function FilterControl({
           className="flex items-center gap-1.5"
           title="Let the radio match the filter to the rate"
         >
-          <Checkbox
+          <span className="legend">Auto</span>
+          <YesNo
             label="Automatic filter"
-            checked={auto}
+            on={auto}
             onChange={(on) => onCommit(on ? AUTO_FILTER : manualFilter(hz))}
           />
-          <span className="legend">Auto</span>
         </label>
       )}
       {caps.bandwidths.length > 0 ? (
@@ -742,19 +749,16 @@ function StageRow({
         label={lead}
         port={port}
         meter={
-          <span className="flex items-center">
-            <Checkbox
-              label={control}
-              checked={on}
-              disabled={heldBy !== undefined}
-              onChange={(next) => onCommit(next ? stage.range.max : stage.range.min)}
-            />
-          </span>
+          <YesNo
+            label={control}
+            on={on}
+            disabled={heldBy !== undefined}
+            onChange={(next) => onCommit(next ? stage.range.max : stage.range.min)}
+          />
         }
         readout={
           <>
-            {on ? `+${stage.range.max.toFixed(0)}` : "0"}{" "}
-            <Unit symbol="dB" className="text-ink-faint" />
+            {switchReadout(stage, on)} <Unit symbol={unit} className="text-ink-faint" />
           </>
         }
       />

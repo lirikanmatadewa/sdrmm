@@ -1,4 +1,4 @@
-use sdrmm_wire::{DvFrame, DvFrameKind, DvMode};
+use sdrmm_wire::{DvFrame, DvFrameKind, SiteNaming};
 
 use super::{
     cmce::{self, Cmce, Kind},
@@ -27,7 +27,8 @@ impl Stamp {
             network_id: Some(u32::from(self.mnc)),
             site_id: self.location_area,
             crc_verified: Some(true),
-            ..DvFrame::new(DvMode::Tetra, kind)
+            site_naming: SiteNaming::Cellular,
+            ..DvFrame::new("TETRA", kind)
         }
     }
 }
@@ -50,10 +51,6 @@ impl Upper {
         Self {
             calls: [None; USAGE_MARKERS],
         }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.calls = [None; USAGE_MARKERS];
     }
 
     pub(crate) fn traffic(&self, stamp: Stamp, marker: u8, out: &mut Vec<DvFrame>) {
@@ -104,14 +101,13 @@ impl Upper {
         };
         let mut frame = stamp.frame(kind);
         frame.opcode = Some(pdu.name.to_owned());
-        match call {
-            Some(call) => describe(&mut frame, &call),
-            None => {
-                frame.destination = address.ssi();
-                frame.source = pdu.party;
-                frame.group_call = pdu.group;
-                frame.encrypted = pdu.encrypted;
-            }
+        if let Some(call) = call {
+            describe(&mut frame, &call);
+        } else {
+            frame.destination = address.ssi();
+            frame.source = pdu.party;
+            frame.group_call = pdu.group;
+            frame.encrypted = pdu.encrypted;
         }
         if let Some(payload) = pdu.payload {
             carry(&mut frame, payload);

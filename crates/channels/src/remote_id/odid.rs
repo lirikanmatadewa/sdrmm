@@ -1,16 +1,23 @@
-use sdrmm_wire::{
-    AuthType, EuCategory, EuClassification, HeightReference, OperatorLocationType,
-    RemoteIdLocation, RemoteIdMessage, RemoteIdSystem, UaStatus, UaType, UasIdType,
-};
+use crate::remote_id::AuthType;
+use crate::remote_id::EuCategory;
+use crate::remote_id::EuClassification;
+use crate::remote_id::HeightReference;
+use crate::remote_id::OperatorLocationType;
+use crate::remote_id::RemoteIdLocation;
+use crate::remote_id::RemoteIdMessage;
+use crate::remote_id::RemoteIdSystem;
+use crate::remote_id::UaStatus;
+use crate::remote_id::UaType;
+use crate::remote_id::UasIdType;
 
-use crate::datalink::hex;
+use sdrmm_crypto::hex_string as hex;
 
 pub(crate) const MESSAGE_SIZE: usize = 25;
 pub(crate) const MAX_PACK_MESSAGES: usize = 9;
 pub(crate) const APP_CODE: u8 = 0x0D;
 pub(crate) const SERVICE_UUID: u16 = 0xFFFA;
 const PACK: u8 = 0xF;
-const ID_SIZE: usize = 20;
+pub(crate) const ID_SIZE: usize = 20;
 const TEXT_SIZE: usize = 23;
 const EPOCH_2019: i64 = 1_546_300_800;
 const INVALID_TIMESTAMP: u16 = 0xFFFF;

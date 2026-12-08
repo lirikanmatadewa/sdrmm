@@ -1,7 +1,14 @@
-import { type Node, type Rect, useReactFlow, useStoreApi } from "@xyflow/react";
+import {
+  type Node,
+  type Rect,
+  useReactFlow,
+  useReactFlowStoreApi,
+  type Viewport,
+} from "@xyflow/react";
 import { useCallback } from "react";
-import type { NodeKind, PatchGraph, Position } from "../lib/types";
-import { nodeSize } from "./graph";
+import { uiScale } from "../lib/prefs";
+import type { PatchGraph, Position } from "../lib/types";
+import { type Faced, naturalSize, nodeSize } from "./graph";
 
 const ASSUMED_HEIGHT = 320;
 
@@ -9,12 +16,15 @@ const ASSUMED_HEIGHT = 320;
 /// faces that only carry a readout. The widest of them, NFM with its audio chain, measures 589.
 const ASSUMED_CHANNEL_HEIGHT = 600;
 
-export function dropSize(kind: NodeKind): { w: number; h: number } {
-  const size = nodeSize(kind);
-  if (size.h !== undefined) {
-    return { w: size.w, h: size.h };
+export function dropSize(of: Faced): { w: number; h: number } {
+  const scale = uiScale();
+  const drawn = naturalSize(of, scale);
+  if (drawn.h !== undefined) {
+    return { w: drawn.w, h: drawn.h };
   }
-  return { w: size.w, h: kind === "channel" ? ASSUMED_CHANNEL_HEIGHT : ASSUMED_HEIGHT };
+  const kind = typeof of === "string" ? of : of.kind;
+  const tall = kind === "channel" ? ASSUMED_CHANNEL_HEIGHT : ASSUMED_HEIGHT;
+  return { w: nodeSize(of).w * scale, h: tall * scale };
 }
 
 export interface PlacementRect {
@@ -25,43 +35,114 @@ export interface PlacementRect {
 }
 
 const SCREEN_GAP = 24;
+const VIEW_SLACK = 0.5;
 
-export function useNodePlacement(): (graph: PatchGraph, kind: NodeKind) => Position {
+export function useNodePlacement(): (graph: PatchGraph, of: Faced) => Position {
   const flow = useReactFlow();
-  const store = useStoreApi();
+  const store = useReactFlowStoreApi().viewportStore;
+  const reveal = useReveal();
 
   return useCallback(
-    (graph, kind) => {
+    (graph, of) => {
       const { width, height } = store.getState();
-      const { x, y, zoom } = flow.getViewport();
-      const gap = SCREEN_GAP / zoom;
-      const viewport = {
-        x: -x / zoom,
-        y: -y / zoom,
-        w: width / zoom,
-        h: height / zoom,
-      };
+      const { zoom } = flow.getViewport();
       const rendered = new Map(flow.getNodes().map((node) => [node.id, node]));
       const occupied = graph.nodes.map((node) => nodeRect(node, rendered.get(node.id)));
-      const size = dropSize(kind);
+      const size = dropSize(of);
 
       if (width <= 0 || height <= 0 || zoom <= 0) {
         return dropPosition({ x: 0, y: 0, w: 1200, h: 800 }, size, occupied, SCREEN_GAP);
       }
-      const position = dropPosition(viewport, size, occupied, gap);
-      const face = {
+      const gap = SCREEN_GAP / zoom;
+      const position = dropPosition(onScreen(flow, store), size, occupied, gap);
+      reveal({
         x: position.x - gap,
         y: position.y - gap,
-        width: size.w + 2 * gap,
-        height: size.h + 2 * gap,
-      };
-      if (!encloses(viewport, face)) {
-        void flow.fitBounds(union(viewport, face), { padding: 0 });
-      }
+        w: size.w + 2 * gap,
+        h: size.h + 2 * gap,
+      });
       return position;
+    },
+    [flow, store, reveal],
+  );
+}
+
+/** Zooms out just enough that `face`, in flow coordinates, joins what is on screen. */
+export function useReveal(): (face: PlacementRect) => void {
+  const flow = useReactFlow();
+  const store = useReactFlowStoreApi().viewportStore;
+
+  return useCallback(
+    (face) => {
+      const { width, height } = store.getState();
+      if (width <= 0 || height <= 0 || flow.getViewport().zoom <= 0) {
+        return;
+      }
+      const viewport = onScreen(flow, store);
+      const rect = { x: face.x, y: face.y, width: face.w, height: face.h };
+      if (!encloses(viewport, rect)) {
+        void flow.fitBounds(union(viewport, rect), { padding: 0 });
+      }
     },
     [flow, store],
   );
+}
+
+/** `from`, moved the least that brings `face` back inside a pane narrowed to `width`: a slide
+ * left, or a zoom out about the face's top left when it is wider than the pane. */
+export function uncovered(
+  from: Viewport,
+  face: PlacementRect,
+  width: number,
+  minZoom: number,
+): Viewport {
+  const left = face.x * from.zoom + from.x;
+  const over = left + face.w * from.zoom + SCREEN_GAP - width;
+  if (over <= 0) {
+    return from;
+  }
+  if (left - SCREEN_GAP >= over) {
+    return { ...from, x: from.x - over };
+  }
+  const zoom = Math.max(minZoom, Math.min(from.zoom, (width - 2 * SCREEN_GAP) / face.w));
+  const top = face.y * from.zoom + from.y;
+  return { x: SCREEN_GAP - face.x * zoom, y: top - face.y * zoom, zoom };
+}
+
+export function sameView(a: Viewport, b: Viewport): boolean {
+  return (
+    Math.abs(a.x - b.x) < VIEW_SLACK &&
+    Math.abs(a.y - b.y) < VIEW_SLACK &&
+    Math.abs(a.zoom - b.zoom) < VIEW_SLACK / 1000
+  );
+}
+
+/** The canvas's slide out from under the inspector: an offset on top of the view the operator
+ * left, which stays theirs and is what gets remembered. */
+export class PanelSlide {
+  private held: { home: Viewport; at: Viewport } | null = null;
+
+  /** The operator's own view behind `now`: the one slid from, or `now` once they moved it. */
+  own(now: Viewport): Viewport {
+    return this.held !== null && sameView(now, this.held.at) ? this.held.home : now;
+  }
+
+  /** Where the canvas belongs with `face` inspected in a pane `width` wide. No face, no slide. */
+  settle(now: Viewport, face: PlacementRect | null, width: number, minZoom: number): Viewport {
+    const home = this.own(now);
+    const to = face === null ? home : uncovered(home, face, width, minZoom);
+    this.held = to === home ? null : { home, at: to };
+    return to;
+  }
+}
+
+function onScreen(
+  flow: ReturnType<typeof useReactFlow>,
+  store: ReturnType<typeof useReactFlowStoreApi>["viewportStore"],
+): PlacementRect {
+  const { width, height } = store.getState();
+  const { x, y, zoom } = flow.getViewport();
+  return { x: -x / zoom, y: -y / zoom, w: width / zoom, h: height / zoom };
 }
 
 export function dropPosition(
@@ -142,7 +223,7 @@ function union(viewport: PlacementRect, face: Rect): Rect {
 
 function nodeRect(node: PatchGraph["nodes"][number], rendered: Node | undefined): PlacementRect {
   const measured = measuredSize(rendered);
-  const natural = dropSize(node.kind);
+  const natural = dropSize(node);
   const stored = node.size;
   return {
     x: rendered?.position.x ?? node.position.x,

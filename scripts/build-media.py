@@ -6,6 +6,7 @@ import platform
 import shutil
 import subprocess
 import tarfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -17,6 +18,8 @@ MSYS_MAKE_VERSION = "4.4.1-3"
 MSYS_MAKE_SHA256 = "af0bdba17f06fe037f0194069adaa31a8fe45f1a11381501896aea1fae37bd5d"
 ROOT = Path(__file__).resolve().parents[1]
 LIBRARY_PATH = {"Darwin": "DYLD_LIBRARY_PATH", "Linux": "LD_LIBRARY_PATH"}
+DOWNLOAD_ATTEMPTS = 5
+DOWNLOAD_TIMEOUT = 120
 
 
 def target_name():
@@ -128,6 +131,13 @@ def run(args, cwd, env):
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
+def require_nasm(target, env):
+    if target.split("-", 1)[0] not in ("x86_64", "i686"):
+        return
+    if shutil.which("nasm", path=env.get("PATH")) is None:
+        raise RuntimeError(f"nasm is required to assemble FFmpeg's x86 kernels for {target}")
+
+
 def require_msys_shell(env):
     kernel = subprocess.run(
         [tool("bash", env), "-c", "uname -s"],
@@ -142,10 +152,21 @@ def require_msys_shell(env):
         )
 
 
+def download(url, destination):
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response:
+                destination.write_bytes(response.read())
+                return
+        except OSError as error:
+            if attempt + 1 == DOWNLOAD_ATTEMPTS:
+                raise RuntimeError(f"{url} unreachable after {DOWNLOAD_ATTEMPTS} attempts") from error
+            time.sleep(2**attempt)
+
+
 def unpack(work, archive, url, sha256, name):
     if not archive.exists():
-        with urllib.request.urlopen(url, timeout=60) as response:
-            archive.write_bytes(response.read())
+        download(url, archive)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != sha256:
         raise RuntimeError(f"{name} source checksum mismatch")
     source = work / name
@@ -255,14 +276,13 @@ def configure(source, prefix, fdk, target, env):
         "--enable-swscale",
         "--enable-decoder=aac,aac_latm,ac3,eac3,mp2,mpeg2video,h264,hevc,libfdk_aac",
         "--enable-parser=aac,aac_latm,ac3,mpegaudio,mpegvideo,h264,hevc",
-        "--enable-libfdk-aac",
-        f"--extra-cflags=-I{(fdk / 'include').as_posix()}",
+        "--enable-encoder=mpeg2video,mp2",
+        "--enable-libfdk-aac", f"--extra-cflags=-I{(fdk / 'include').as_posix()}",
         f"--extra-ldflags={library_path_flag(target)}{(fdk / 'lib').as_posix()}",
     ]
     arch = target.split("-", 1)[0]
     args.append(f"--arch={arch}")
-    if not shutil.which("nasm", path=env.get("PATH")):
-        args.append("--disable-x86asm")
+    require_nasm(target, env)
     if "windows-msvc" in target:
         # `lib.exe` rather than `llvm-lib`: configure picks an archiver's flags by asking it who it
         # is, and only the Microsoft banner selects `-out:`. llvm-lib answers with nothing configure

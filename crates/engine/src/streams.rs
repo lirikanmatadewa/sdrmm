@@ -3,21 +3,23 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use sdrmm_channels::{ChannelError, ClickProfile};
+use sdrmm_decoder::ChannelError;
 use sdrmm_device::DeviceError;
 use sdrmm_wire::{
-    AudioProcessing, AudioRoute, ChannelDescriptor, ChannelInfo, ChannelLevel, DeviceSetStatus,
-    HuntSettings, HuntStatus, LaneLevel, PlaybackRequest, PlaybackStatus, ScanSettings,
-    ScannerStatus, ServerEvent, StateScope,
+    AudioFrom, AudioProcessing, AudioRoute, ChannelDescriptor, ChannelInfo, ChannelLevel,
+    DeviceSetStatus, HuntSettings, HuntStatus, LaneLevel, PlaybackRequest, PlaybackStatus,
+    ScanSettings, ScannerStatus, ServerEvent, SpectrumOverlap, StateScope,
 };
 use tokio::sync::broadcast;
 
 use crate::{
-    AudioPacket, DspCommand, Engine, EngineError, IqBlock, PcmBlock, SpectrumSnapshot, SymbolBlock,
-    VideoPacket,
+    AudioPacket, BackgroundSpectrum, DspCommand, Engine, EngineError, IqBlock, OverlapClaim,
+    PcmBlock, SpectrumSnapshot, SymbolBlock, VideoPacket,
     audio_fx::{AudioFxHub, FxSource},
+    ended::Taken,
     hunt, lock_runtime,
     planning::{descriptor_for, plan_center},
+    runtime::{ChannelHost, ScanPaceClaim},
     sample_rate_of, scanner,
 };
 
@@ -92,7 +94,10 @@ impl Engine {
         settings
             .validate()
             .map_err(|reason| EngineError::from(ChannelError::InvalidSettings(reason)))?;
-        self.fx_hub().set(node, settings);
+        if self.fx_hub().set(node, settings) {
+            let stage = self.fx_hub().stage(node);
+            self.voices().attach_fx(node, stage);
+        }
         Ok(())
     }
 
@@ -104,23 +109,90 @@ impl Engine {
         &self,
         route: &AudioRoute,
     ) -> Result<broadcast::Receiver<AudioPacket>, EngineError> {
-        if route.fx.is_empty() {
-            return self.subscribe_audio(route.device_set, route.channel);
+        match (&route.from, &route.fx) {
+            (AudioFrom::Voice { node, .. }, None) => {
+                let stage = self.fx_hub().stage(node);
+                self.voices().subscribe_audio(node, stage)
+            }
+            (
+                AudioFrom::Channel {
+                    device_set,
+                    channel,
+                },
+                None,
+            ) => self.subscribe_audio(*device_set, *channel),
+            (_, Some(_)) => {
+                check_route(route)?;
+                self.fx_hub()
+                    .subscribe_audio(route, || self.fx_source(route))
+            }
         }
-        check_route(route)?;
-        self.fx_hub()
-            .subscribe_audio(route, || self.fx_source(route))
     }
 
     pub fn subscribe_route_pcm(
         &self,
         route: &AudioRoute,
     ) -> Result<broadcast::Receiver<PcmBlock>, EngineError> {
-        if route.fx.is_empty() {
-            return self.subscribe_pcm(route.device_set, route.channel);
+        match (&route.from, &route.fx) {
+            (AudioFrom::Voice { node, .. }, None) => {
+                let stage = self.fx_hub().stage(node);
+                self.voices().subscribe_pcm(node, stage)
+            }
+            (
+                AudioFrom::Channel {
+                    device_set,
+                    channel,
+                },
+                None,
+            ) => self.subscribe_pcm(*device_set, *channel),
+            (_, Some(_)) => {
+                check_route(route)?;
+                self.fx_hub().subscribe_pcm(route, || self.fx_source(route))
+            }
         }
-        check_route(route)?;
-        self.fx_hub().subscribe_pcm(route, || self.fx_source(route))
+    }
+
+    /// Carries one mono 48 kHz frame of the voice `node` speaks to every wire that listens,
+    /// through the node's Audio FX. The chain runs outside the hub's lock.
+    pub fn speak_voice(&self, node: &str, pcm: &[f32]) {
+        let Some(mut fx) = self.voices().take_fx(node) else {
+            self.voices().speak(node, pcm);
+            return;
+        };
+        let mut processed = pcm.to_vec();
+        let kept = fx.run(&mut processed);
+        let mut voices = self.voices();
+        if kept {
+            voices.restore_fx(node, fx);
+        }
+        voices.speak(node, &processed);
+    }
+
+    /// Closes every voice but those of `nodes`, finishing their takes.
+    pub fn retain_voices(&self, nodes: &HashSet<String>) {
+        let ended = self.voices().retain(nodes);
+        if ended.is_empty() {
+            return;
+        }
+        for take in ended {
+            let status = take.finish();
+            self.ended(
+                Taken::Audio {
+                    recorder: status.node,
+                },
+                status.error,
+            );
+        }
+        self.voice_changed();
+        self.emit(ServerEvent::StateChanged {
+            scope: StateScope::Recordings,
+        });
+    }
+
+    pub(crate) fn voices(&self) -> std::sync::MutexGuard<'_, crate::voices::VoiceHub> {
+        self.voices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn fx_hub(&self) -> std::sync::MutexGuard<'_, AudioFxHub> {
@@ -130,8 +202,12 @@ impl Engine {
     }
 
     pub(crate) fn fx_source(&self, route: &AudioRoute) -> Result<FxSource, EngineError> {
+        let Some((ds, ch)) = route.channel_addr() else {
+            return Err(EngineError::Audio(
+                "a voice runs its audio FX where it is spoken".to_owned(),
+            ));
+        };
         let inner = self.lock();
-        let (ds, ch) = (route.device_set, route.channel);
         let state = inner
             .device_sets
             .get(&ds)
@@ -153,8 +229,8 @@ impl Engine {
             .ok_or(EngineError::ChannelNotFound(ch, ds))?;
         Ok(FxSource {
             pcm: handle.sinks.pcm_tx.subscribe(),
-            channels: sdrmm_channels::audio_channels(&info.settings.params),
-            profile: ClickProfile::for_params(&info.settings.params),
+            channels: sdrmm_decoder::audio_channels(&info.settings.params),
+            profile: sdrmm_decoder::click_profile(&info.settings.params),
             capacity: crate::audio::pcm_channel_cap(sample_rate_of(&state.settings)),
         })
     }
@@ -294,6 +370,11 @@ impl Engine {
         crate::channel_types()
     }
 
+    #[must_use]
+    pub fn encoder_types(&self) -> Vec<sdrmm_wire::EncoderDescriptor> {
+        sdrmm_decoder::encoder::encoders()
+    }
+
     pub fn start_scan(
         self: &Arc<Self>,
         ds: u32,
@@ -308,6 +389,10 @@ impl Engine {
 
     pub fn skip_scan(&self, ds: u32, channel: u32) -> Result<ScannerStatus, EngineError> {
         scanner::session::skip(self, ds, channel)
+    }
+
+    pub fn jump_scan(&self, ds: u32, channel: u32, hz: f64) -> Result<ScannerStatus, EngineError> {
+        scanner::session::jump(self, ds, channel, hz)
     }
 
     pub fn start_hunt(
@@ -359,10 +444,39 @@ impl Engine {
             .is_some_and(|state| state.capabilities.hardware_sweep)
     }
 
-    pub(crate) fn scan_sample_rate(&self, ds: u32) -> Option<f64> {
-        let inner = self.lock();
-        let state = inner.device_sets.get(&ds)?;
-        (state.status == DeviceSetStatus::Running).then(|| sample_rate_of(&state.settings))
+    pub(crate) fn scan_lane(&self, ds: u32) -> Option<scanner::ScanLane> {
+        let (runtime, rate, clean_fraction) = {
+            let inner = self.lock();
+            let state = inner.device_sets.get(&ds)?;
+            if state.status != DeviceSetStatus::Running {
+                return None;
+            }
+            (
+                state.runtime.clone(),
+                sample_rate_of(&state.settings),
+                state.capabilities.clean_fraction,
+            )
+        };
+        let in_flight = lock_runtime(&runtime).in_flight_samples();
+        Some(scanner::ScanLane::new(rate, clean_fraction, in_flight))
+    }
+
+    pub(crate) fn claim_scan_pace(
+        &self,
+        ds: u32,
+        stream: u32,
+    ) -> Result<ScanPaceClaim, EngineError> {
+        let (runtime, streams) = {
+            let inner = self.lock();
+            let state = inner
+                .device_sets
+                .get(&ds)
+                .ok_or(EngineError::DeviceSetNotFound(ds))?;
+            (state.runtime.clone(), state.physical_streams())
+        };
+        lock_runtime(&runtime)
+            .claim_scan_pace(stream)
+            .ok_or(EngineError::StreamOutOfRange { stream, streams })
     }
 
     pub(crate) fn scan_reaches(&self, ds: u32, ch: u32, hz: f64) -> Result<bool, EngineError> {
@@ -395,11 +509,12 @@ impl Engine {
         {
             return Ok(false);
         }
-        let channels: Vec<ChannelInfo> = state
+        let mut channels: Vec<ChannelInfo> = state
             .channels
             .iter()
             .map(|c| if c.id == ch { moved.clone() } else { c.clone() })
             .collect();
+        channels.extend(state.scan_edges());
         let mut settled = state.settings.clone();
         if let Some(delta) = plan_center(&state.capabilities, &settled, &channels) {
             settled.merge_from(&delta);
@@ -424,6 +539,28 @@ impl Engine {
         ch: u32,
         frequency_hz: f64,
     ) -> Result<bool, EngineError> {
+        let (tuned, device_rate) = {
+            let inner = self.lock();
+            let state = inner
+                .device_sets
+                .get(&ds)
+                .ok_or(EngineError::DeviceSetNotFound(ds))?;
+            let info = state
+                .channels
+                .iter()
+                .find(|c| c.id == ch)
+                .ok_or(EngineError::ChannelNotFound(ch, ds))?;
+            if info.settings.frequency_hz == frequency_hz {
+                return Ok(false);
+            }
+            let mut settings = info.settings.clone();
+            settings.frequency_hz = frequency_hz;
+            (settings, state.lane_rate(info.stream))
+        };
+        let fresh = ChannelHost::retuned_decoder(&tuned, device_rate).unwrap_or_else(|error| {
+            tracing::warn!(ds, channel = ch, %error, "a retuned decoder failed to build");
+            None
+        });
         {
             let mut inner = self.lock();
             let state = inner
@@ -440,14 +577,20 @@ impl Engine {
             }
             info.settings.frequency_hz = frequency_hz;
             let stream = info.stream;
-            state.send_dsp(
-                stream,
-                DspCommand::RetuneChannel {
-                    id: ch,
-                    frequency_hz,
-                },
-            );
+            let unchanged = info.settings == tuned;
+            let fresh = fresh.filter(|_| unchanged && state.lane_rate(stream) == device_rate);
+            if !state.runtime.sweeping() {
+                state.send_dsp(
+                    stream,
+                    DspCommand::RetuneChannel {
+                        id: ch,
+                        frequency_hz,
+                        fresh,
+                    },
+                );
+            }
             inner.revision += 1;
+            inner.transmitters_follow(ds);
         }
         let moved = self.settle_tuning(ds);
         self.emit(ServerEvent::StateChanged {
@@ -471,6 +614,46 @@ impl Engine {
         };
         lock_runtime(&runtime)
             .subscribe(stream)
+            .ok_or(EngineError::StreamOutOfRange { stream, streams })
+    }
+
+    /// Reads the spectrum for statistics only: it keeps every sample analysed once, but not
+    /// the display's overlapped transforms.
+    pub fn subscribe_spectrum_background(
+        &self,
+        ds: u32,
+        stream: u32,
+    ) -> Result<BackgroundSpectrum, EngineError> {
+        let (runtime, streams) = {
+            let inner = self.lock();
+            let state = inner
+                .device_sets
+                .get(&ds)
+                .ok_or(EngineError::DeviceSetNotFound(ds))?;
+            (state.runtime.clone(), state.physical_streams())
+        };
+        lock_runtime(&runtime)
+            .subscribe_background(stream)
+            .ok_or(EngineError::StreamOutOfRange { stream, streams })
+    }
+
+    /// Asks a lane to overlap its display transforms by `overlap` while the claim lives.
+    pub fn claim_spectrum_overlap(
+        &self,
+        ds: u32,
+        stream: u32,
+        overlap: SpectrumOverlap,
+    ) -> Result<OverlapClaim, EngineError> {
+        let (runtime, streams) = {
+            let inner = self.lock();
+            let state = inner
+                .device_sets
+                .get(&ds)
+                .ok_or(EngineError::DeviceSetNotFound(ds))?;
+            (state.runtime.clone(), state.physical_streams())
+        };
+        lock_runtime(&runtime)
+            .claim_overlap(stream, overlap)
             .ok_or(EngineError::StreamOutOfRange { stream, streams })
     }
 }

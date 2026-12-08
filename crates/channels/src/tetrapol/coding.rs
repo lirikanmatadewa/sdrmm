@@ -1,7 +1,7 @@
 #[cfg(any(test, feature = "synth"))]
 mod encode;
 
-use sdrmm_wire::TetrapolBand;
+use crate::tetrapol::TetrapolBand;
 
 #[cfg(any(test, feature = "synth"))]
 pub(crate) use encode::{encode_data, encode_voice, frame_bits};
@@ -217,7 +217,7 @@ fn disagreements(coded: &[f32], bits: &[u8], start: usize) -> u32 {
 }
 
 fn divisible(bits: &[u8], generator: u32) -> bool {
-    let degree = 31 - generator.leading_zeros();
+    let degree = generator.ilog2();
     let mask = (1u32 << degree) - 1;
     let mut register = 0u32;
     for &bit in bits {

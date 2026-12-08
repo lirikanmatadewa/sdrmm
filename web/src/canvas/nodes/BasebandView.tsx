@@ -1,5 +1,5 @@
-import { Settings2 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Maximize2, Minimize2, X } from "lucide-react";
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../components/BaseControls";
 import {
   addConstellation,
@@ -8,9 +8,12 @@ import {
   clearBasebandGrid,
   createBasebandGrid,
   decayBasebandGrid,
+  EYE_COMPONENTS,
   type EyeComponent,
   eyeScale,
+  foldRate,
   iqScale,
+  planeWidth,
   type SymbolState,
   samplesPerSymbol,
   symbolHistogram,
@@ -18,24 +21,24 @@ import {
   symbolStates,
   Trend,
 } from "../../components/baseband";
-import { ICON_BTN_SM, TAB_BAR, tab } from "../../components/controls";
+import { ICON_BTN_SM_FAINT, TAB_BAR, tab } from "../../components/controls";
+import { Chips, ChoiceChip, NumberChip, ToggleChip } from "../../components/face/Chips";
 import { Readout, Readouts } from "../../components/face/Readouts";
 import { Icon } from "../../components/Icon";
-import { NumberField } from "../../components/NumberField";
-import { Popover } from "../../components/Popover";
 import { colormapLut } from "../../components/persistence";
-import { Segmented } from "../../components/Segmented";
-import { SettingsPanel, SettingsSection } from "../../components/SettingsPanel";
-import { Switch } from "../../components/Switch";
 import { dequantize } from "../../components/spectrumTraces";
 import { FULL_VIEW } from "../../components/spectrumView";
 import type { Palette } from "../../gl/colormap";
+import { createDrawLoop, type DrawLoop } from "../../gl/drawLoop";
 import type { IqFrame, SpectrumFrame, SymbolFrame } from "../../lib/frame";
 import { SPECTRUM_SIGNAL_MARGIN_DB } from "../../lib/limits";
 import { iqHub, symbolHub } from "../../lib/portTaps";
+import { isBoolean, oneOf, within } from "../../lib/remembered";
 import { spectrumHub } from "../../lib/spectrum";
 import { token } from "../../lib/tokens";
-import { measurements } from "./basebandMeasure";
+import { Inspect, InspectSection } from "../inspector";
+import { useNodeRemembered } from "../useNodeRemembered";
+import { type Measurement, measurements } from "./basebandMeasure";
 import { drawPlot, GridBitmap, PLOT_FONT, prepareCanvas } from "./scopePlot";
 import {
   drawGraticule,
@@ -74,22 +77,39 @@ const SYMBOL_VIEWS: readonly BasebandView[] = ["states", "quality", "drift"];
 const SCATTER_PAD = 12;
 const PLOT_INSET: PlotInset = { top: 10, bottom: 4 };
 
-const PORT = "baseband";
+const IS_EYE = oneOf(EYE_COMPONENTS);
+const IS_SYMBOL_RATE = within(MIN_SYMBOL_RATE, Number.MAX_SAFE_INTEGER);
 
-export function BasebandView({ node, colormap }: { node: string; colormap: Palette }) {
+const PORT = "baseband";
+const NO_EYE = "Many carriers, no single eye";
+
+export function BasebandView({
+  node,
+  colormap,
+  view,
+  onView,
+  onClose,
+  expanded = false,
+  onExpand,
+}: {
+  node: string;
+  colormap: Palette;
+  view: BasebandView;
+  onView: (view: BasebandView) => void;
+  onClose?: () => void;
+  expanded?: boolean;
+  onExpand?: () => void;
+}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [frame, setFrame] = useState<IqFrame | null>(() => iqHub.latest(node, PORT));
   const frameRef = useRef<IqFrame | null>(frame);
-  const [view, setView] = useState<BasebandView>("spectrum");
-  const [eyeComponent, setEyeComponent] = useState<EyeComponent>("frequency");
-  const [symbolRate, setSymbolRate] = useState(4800);
-  const [decimate, setDecimate] = useState(true);
+  const [eyeComponent, setEyeComponent] = useNodeRemembered(node, "eye", "frequency", IS_EYE);
+  const [symbolRate, setSymbolRate] = useNodeRemembered(node, "symbolRate", 4800, IS_SYMBOL_RATE);
+  const [decimate, setDecimate] = useNodeRemembered(node, "decimate", true, isBoolean);
 
   const [symbols, setSymbols] = useState<SymbolFrame | null>(() => symbolHub.latest(node, PORT));
   const symbolsRef = useRef<SymbolFrame | null>(symbols);
-  const merRef = useRef(new Trend(TREND_POINTS));
-  const marginRef = useRef(new Trend(TREND_POINTS));
-  const driftRef = useRef(new Trend(TREND_POINTS));
+  const [trends] = useState(newTrends);
 
   const insetRef = useRef<PlotInset>(PLOT_INSET);
   const gridRef = useRef<BasebandGrid | null>(null);
@@ -97,9 +117,15 @@ export function BasebandView({ node, colormap }: { node: string; colormap: Palet
   const bitmapRef = useRef<GridBitmap | null>(null);
   const spectrumRef = useRef<SpectrumFrame | null>(null);
   const dbRef = useRef<Float32Array | null>(null);
-  const settingsRef = useRef({ view, eyeComponent, symbolRate, decimate });
+  const railRef = useRef<Float32Array | null>(null);
+  const fold = foldRate(symbols, symbolRate);
+  const shown = shownView(view, symbols);
+  const settingsRef = useRef({ view: shown, eyeComponent, symbolRate, fold, decimate });
+  const colormapRef = useRef(colormap);
+  const loopRef = useRef<DrawLoop | null>(null);
   useLayoutEffect(() => {
-    settingsRef.current = { view, eyeComponent, symbolRate, decimate };
+    settingsRef.current = { view: shown, eyeComponent, symbolRate, fold, decimate };
+    colormapRef.current = colormap;
   });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the clear is the effect
@@ -109,173 +135,284 @@ export function BasebandView({ node, colormap }: { node: string; colormap: Palet
       clearBasebandGrid(grid);
       bitmapRef.current?.invalidate();
     }
+    loopRef.current?.invalidate();
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the settings are what the clear reacts to
-  }, [view, eyeComponent, symbolRate, decimate]);
+  }, [shown, eyeComponent, symbolRate, fold, decimate]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the recolour is the effect
+  useEffect(() => {
+    bitmapRef.current?.invalidate();
+    loopRef.current?.invalidate();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- a new colormap is what the recolour reacts to
+  }, [colormap]);
 
   useEffect(() => {
-    let seen = 0;
+    const blocks = { seen: 0 };
     return iqHub.subscribe(node, PORT, (burst) => {
       frameRef.current = burst;
       const {
         view: mode,
         eyeComponent: rail,
         symbolRate: rate,
+        fold: eyeRate,
         decimate: sparse,
       } = settingsRef.current;
       if (SCATTER_VIEWS.includes(mode)) {
-        const grid = gridRef.current ?? createBasebandGrid(GRID, GRID);
-        gridRef.current = grid;
-        decayBasebandGrid(grid);
-        bitmapRef.current?.invalidate();
-        const period = samplesPerSymbol(burst.sampleRate, rate);
+        const grid = decayedGrid(gridRef, bitmapRef);
         if (mode === "constellation") {
           if (symbolsRef.current === null) {
-            const step = sparse ? Math.round(period) : 1;
-            scaleRef.current = iqScale(burst.samples);
-            addConstellation(
-              grid,
-              burst.samples,
-              scaleRef.current,
-              step,
-              sparse ? symbolPhase(burst.samples, period) : 0,
-            );
+            scaleRef.current = addIqConstellation(grid, burst, rate, sparse);
           }
-        } else {
-          addEye(grid, burst.samples, period, rail, eyeScale(burst.samples, rail));
+        } else if (eyeRate !== null) {
+          const eyePeriod = samplesPerSymbol(burst.sampleRate, eyeRate);
+          addEye(grid, burst.samples, eyePeriod, rail, eyeScale(burst.samples, rail));
         }
       }
-      seen += 1;
-      if (seen === 1 || seen % 10 === 0) {
+      loopRef.current?.invalidate();
+      blocks.seen += 1;
+      if (blocks.seen === 1 || blocks.seen % 10 === 0) {
         setFrame(burst);
       }
     });
   }, [node]);
 
   useEffect(() => {
-    let seen = 0;
-    merRef.current.clear();
-    marginRef.current.clear();
-    driftRef.current.clear();
+    const blocks = { seen: 0 };
+    clearTrends(trends);
     return symbolHub.subscribe(node, PORT, (block) => {
       symbolsRef.current = block;
-      merRef.current.push(block.merDb);
-      marginRef.current.push(block.margin);
-      driftRef.current.push(block.freqErrorHz);
+      recordTrends(trends, block);
       const { view: mode } = settingsRef.current;
       if (mode === "constellation") {
-        const grid = gridRef.current ?? createBasebandGrid(GRID, GRID);
-        gridRef.current = grid;
-        decayBasebandGrid(grid);
-        bitmapRef.current?.invalidate();
+        const grid = decayedGrid(gridRef, bitmapRef);
         scaleRef.current = referenceScale(block);
         addConstellation(grid, paired(block), scaleRef.current);
       }
-      seen += 1;
-      if (seen === 1 || seen % 4 === 0) {
+      loopRef.current?.invalidate();
+      blocks.seen += 1;
+      if (blocks.seen === 1 || blocks.seen % 4 === 0) {
         setSymbols(block);
       }
     });
-  }, [node]);
+  }, [node, trends]);
 
-  const showsSpectrum = view === "spectrum";
+  useSpectrumRows(node, shown === "spectrum", spectrumRef, loopRef);
+
   useEffect(() => {
-    if (!showsSpectrum) {
+    const canvas = canvasRef.current;
+    if (canvas === null) {
+      return;
+    }
+    const scatter: Scatter = { grid: null, scale: 1 };
+    const loop = createDrawLoop(canvas, () => {
+      scatter.grid = gridRef.current;
+      scatter.scale = scaleRef.current;
+      draw(
+        canvas,
+        frameRef.current,
+        symbolsRef.current,
+        settingsRef.current,
+        scatter,
+        bitmapRef,
+        colormapRef.current,
+        spectrumRef,
+        dbRef,
+        railRef,
+        trends,
+        insetRef.current,
+      );
+      return false;
+    });
+    loopRef.current = loop;
+    return () => {
+      loop.dispose();
+      loopRef.current = null;
+    };
+  }, [trends]);
+
+  const nyquist = frame === null ? Number.POSITIVE_INFINITY : frame.sampleRate / 2;
+  const period = frame === null || fold === null ? null : samplesPerSymbol(frame.sampleRate, fold);
+
+  const pickView = (name: BasebandView): void => {
+    if (name === shown && onClose !== undefined) {
+      onClose();
+      return;
+    }
+    onView(name);
+  };
+  const hint = waiting(shown, frame, symbols);
+  const rows = measurements(shown, frame, symbols, period);
+
+  return (
+    <div className="@container flex h-full min-h-0 flex-col overflow-hidden">
+      <ChartHeader
+        shown={shown}
+        symbols={symbols !== null}
+        onPick={pickView}
+        expanded={expanded}
+        onExpand={onExpand}
+        onClose={onClose}
+      />
+      <ViewOptions
+        node={node}
+        view={shown}
+        symbols={symbols !== null}
+        eyeComponent={eyeComponent}
+        onEyeComponent={setEyeComponent}
+        decimate={decimate}
+        onDecimate={setDecimate}
+        symbolRate={symbolRate}
+        onSymbolRate={setSymbolRate}
+        nyquist={nyquist}
+      />
+      <ChartPlot
+        canvas={canvasRef}
+        hint={hint}
+        rows={rows}
+        title={shown === "eye" && fold === null ? NO_EYE : undefined}
+      />
+    </div>
+  );
+}
+
+function decayedGrid(
+  gridRef: RefObject<BasebandGrid | null>,
+  bitmapRef: RefObject<GridBitmap | null>,
+): BasebandGrid {
+  const grid = gridRef.current ?? createBasebandGrid(GRID, GRID);
+  gridRef.current = grid;
+  decayBasebandGrid(grid);
+  bitmapRef.current?.invalidate();
+  return grid;
+}
+
+/** Plots raw IQ, one point per symbol when `sparse`, and returns the scale it used. */
+function addIqConstellation(
+  grid: BasebandGrid,
+  burst: IqFrame,
+  symbolRate: number,
+  sparse: boolean,
+): number {
+  const period = samplesPerSymbol(burst.sampleRate, symbolRate);
+  const scale = iqScale(burst.samples);
+  const step = sparse ? Math.round(period) : 1;
+  const phase = sparse ? symbolPhase(burst.samples, period) : 0;
+  addConstellation(grid, burst.samples, scale, step, phase);
+  return scale;
+}
+
+function ChartHeader({
+  shown,
+  symbols,
+  onPick,
+  expanded,
+  onExpand,
+  onClose,
+}: {
+  shown: BasebandView;
+  symbols: boolean;
+  onPick: (view: BasebandView) => void;
+  expanded: boolean;
+  onExpand?: () => void;
+  onClose?: () => void;
+}) {
+  return (
+    <div data-plot-chrome className={`${TAB_BAR} shrink-0 pr-1`}>
+      <div role="group" aria-label="Baseband view" className="flex min-w-0 flex-wrap items-stretch">
+        {SIGNAL_VIEWS.map((name) => (
+          <ViewTab key={name} name={name} active={shown === name} onPick={onPick} />
+        ))}
+        {symbols && (
+          <>
+            <span aria-hidden className="mx-1 my-2 w-px bg-line" />
+            {SYMBOL_VIEWS.map((name) => (
+              <ViewTab key={name} name={name} active={shown === name} onPick={onPick} />
+            ))}
+          </>
+        )}
+      </div>
+      {onExpand !== undefined && (
+        <Button
+          type="button"
+          aria-label={expanded ? "Leave full screen" : "Show full screen"}
+          aria-pressed={expanded}
+          title={expanded ? "Back to the panel" : "Fill the window with this chart"}
+          className={`${ICON_BTN_SM_FAINT} ml-auto self-center`}
+          onClick={onExpand}
+        >
+          <Icon glyph={expanded ? Minimize2 : Maximize2} size={12} />
+        </Button>
+      )}
+      {onClose !== undefined && (
+        <Button
+          type="button"
+          aria-label="Close chart"
+          title="Close chart"
+          className={`${ICON_BTN_SM_FAINT} self-center ${onExpand === undefined ? "ml-auto" : ""}`}
+          onClick={onClose}
+        >
+          <Icon glyph={X} size={12} />
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function ChartPlot({
+  canvas,
+  hint,
+  rows,
+  title,
+}: {
+  canvas: RefObject<HTMLCanvasElement | null>;
+  hint: string | null;
+  rows: readonly Measurement[];
+  title?: string;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="relative min-h-0 min-w-0 flex-1 bg-plot-bg" title={title}>
+        <canvas ref={canvas} className="absolute inset-0 h-full w-full" />
+        {hint !== null && (
+          <span className="legend font-mono text-2xs pointer-events-none absolute inset-0 flex items-center justify-center text-plot-ink-dim">
+            {hint}
+          </span>
+        )}
+      </div>
+      {rows.length > 0 && (
+        <Readouts ruled={false} columns="fit" className="shrink-0 border-t border-line bg-panel">
+          {rows.map((row) => (
+            <Readout key={row.label} label={row.label} title={row.hint}>
+              {row.value}
+            </Readout>
+          ))}
+        </Readouts>
+      )}
+    </div>
+  );
+}
+
+/** Keeps `latest` on the port's newest spectrum row while `active`, redrawing on each. */
+export function useSpectrumRows(
+  node: string,
+  active: boolean,
+  latest: RefObject<SpectrumFrame | null>,
+  loop: RefObject<DrawLoop | null>,
+): void {
+  useEffect(() => {
+    if (!active) {
       return;
     }
     return spectrumHub.subscribe(
       node,
       PORT,
       (row) => {
-        spectrumRef.current = row;
+        latest.current = row;
+        loop.current?.invalidate();
       },
       { bins: SPECTRUM_BINS },
     );
-  }, [node, showsSpectrum]);
-
-  useEffect(() => {
-    let raf = 0;
-    const loop = () => {
-      draw(
-        canvasRef.current,
-        frameRef.current,
-        symbolsRef.current,
-        settingsRef.current,
-        { grid: gridRef.current, scale: scaleRef.current },
-        bitmapRef,
-        colormap,
-        spectrumRef,
-        dbRef,
-        { mer: merRef.current, margin: marginRef.current, drift: driftRef.current },
-        insetRef.current,
-      );
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [colormap]);
-
-  const nyquist = frame === null ? Number.POSITIVE_INFINITY : frame.sampleRate / 2;
-  const period = frame === null ? 0 : samplesPerSymbol(frame.sampleRate, symbolRate);
-
-  const shown = symbols === null && SYMBOL_VIEWS.includes(view) ? "spectrum" : view;
-  const hint = waiting(shown, frame, symbols);
-  const rows = measurements(shown, frame, symbols, period);
-
-  return (
-    <div className="@container flex h-full min-h-0 flex-col overflow-hidden">
-      <div data-plot-chrome className={`${TAB_BAR} shrink-0 pr-1`}>
-        <div
-          role="group"
-          aria-label="Baseband view"
-          className="flex min-w-0 flex-wrap items-stretch"
-        >
-          {SIGNAL_VIEWS.map((name) => (
-            <ViewTab key={name} name={name} active={shown === name} onPick={setView} />
-          ))}
-          {symbols !== null && (
-            <>
-              <span aria-hidden className="mx-1 my-2 w-px bg-line" />
-              {SYMBOL_VIEWS.map((name) => (
-                <ViewTab key={name} name={name} active={shown === name} onPick={setView} />
-              ))}
-            </>
-          )}
-        </div>
-        <span className="ml-auto flex items-center">
-          <ViewOptions
-            view={shown}
-            symbols={symbols !== null}
-            eyeComponent={eyeComponent}
-            onEyeComponent={setEyeComponent}
-            decimate={decimate}
-            onDecimate={setDecimate}
-            symbolRate={symbolRate}
-            onSymbolRate={setSymbolRate}
-            nyquist={nyquist}
-          />
-        </span>
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="relative min-h-0 min-w-0 flex-1 bg-plot-bg">
-          <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
-          {hint !== null && (
-            <span className="legend font-mono text-2xs pointer-events-none absolute inset-0 flex items-center justify-center text-plot-ink-dim">
-              {hint}
-            </span>
-          )}
-        </div>
-        {rows.length > 0 && (
-          <Readouts ruled={false} columns="fit" className="shrink-0 border-t border-line bg-panel">
-            {rows.map((row) => (
-              <Readout key={row.label} label={row.label} title={row.hint}>
-                {row.value}
-              </Readout>
-            ))}
-          </Readouts>
-        )}
-      </div>
-    </div>
-  );
+  }, [node, active, latest, loop]);
 }
 
 function ViewTab({
@@ -300,6 +437,7 @@ function ViewTab({
 }
 
 function ViewOptions({
+  node,
   view,
   symbols,
   eyeComponent,
@@ -310,6 +448,7 @@ function ViewOptions({
   onSymbolRate,
   nyquist,
 }: {
+  node: string;
   view: BasebandView;
   symbols: boolean;
   eyeComponent: EyeComponent;
@@ -321,60 +460,53 @@ function ViewOptions({
   nyquist: number;
 }) {
   const needsRate =
-    view === "eye" || (!symbols && (view === "levels" || (view === "constellation" && decimate)));
+    !symbols && (view === "eye" || view === "levels" || (view === "constellation" && decimate));
   const decimates = view === "constellation" && !symbols;
   if (view !== "eye" && !decimates && !needsRate) {
     return null;
   }
   return (
-    <Popover
-      label={<Icon glyph={Settings2} size={12} />}
-      title="View settings"
-      triggerClass={ICON_BTN_SM}
-      width="w-64"
-      padded={false}
-    >
-      {() => (
-        <SettingsPanel>
+    <Inspect node={node}>
+      <InspectSection label="View">
+        <Chips inset="none">
           {view === "eye" && (
-            <SettingsSection name="Trace">
-              <Segmented
-                label="Eye trace"
-                value={eyeComponent}
-                options={EYE_OPTIONS}
-                onChange={onEyeComponent}
-                fill
-              />
-            </SettingsSection>
+            <ChoiceChip
+              label="Trace"
+              title="Eye trace"
+              value={eyeComponent}
+              options={EYE_OPTIONS}
+              onChange={onEyeComponent}
+            />
           )}
           {decimates && (
-            <SettingsSection
-              name="Symbols only"
-              hint="Plot one point per symbol instead of every sample"
-              aside={<Switch label="Symbols only" checked={decimate} onChange={onDecimate} />}
+            <ToggleChip
+              label="Symbols only"
+              title="Plot one point per symbol instead of every sample"
+              on={decimate}
+              onChange={onDecimate}
             />
           )}
           {needsRate && (
-            <SettingsSection
-              name="Symbol rate"
-              aside={
-                <NumberField
-                  label="Symbol rate"
-                  className="w-24"
-                  value={symbolRate}
-                  min={MIN_SYMBOL_RATE}
-                  max={nyquist}
-                  step={100}
-                  onCommit={onSymbolRate}
-                  unit="Bd"
-                />
-              }
+            <NumberChip
+              label="Symbol rate"
+              title="Symbol rate"
+              value={symbolRate}
+              unit="Bd"
+              min={MIN_SYMBOL_RATE}
+              max={nyquist}
+              step={100}
+              onCommit={onSymbolRate}
             />
           )}
-        </SettingsPanel>
-      )}
-    </Popover>
+        </Chips>
+      </InspectSection>
+    </Inspect>
   );
+}
+
+/** The view drawn: a remembered symbol view falls back to the spectrum while no symbols come. */
+export function shownView(view: BasebandView, symbols: SymbolFrame | null): BasebandView {
+  return symbols === null && SYMBOL_VIEWS.includes(view) ? "spectrum" : view;
 }
 
 export function waiting(
@@ -397,8 +529,28 @@ interface Trends {
   drift: Trend;
 }
 
+function newTrends(): Trends {
+  return {
+    mer: new Trend(TREND_POINTS),
+    margin: new Trend(TREND_POINTS),
+    drift: new Trend(TREND_POINTS),
+  };
+}
+
+function clearTrends(trends: Trends): void {
+  trends.mer.clear();
+  trends.margin.clear();
+  trends.drift.clear();
+}
+
+function recordTrends(trends: Trends, block: SymbolFrame): void {
+  trends.mer.push(block.merDb);
+  trends.margin.push(block.margin);
+  trends.drift.push(block.freqErrorHz);
+}
+
 export function paired(block: SymbolFrame): Float32Array {
-  if (block.plane === "complex") {
+  if (planeWidth(block) === 2) {
     return block.symbols;
   }
   const out = new Float32Array(block.symbols.length * 2);
@@ -410,7 +562,7 @@ export function paired(block: SymbolFrame): Float32Array {
 
 export function referenceScale(block: SymbolFrame): number {
   let peak = 0;
-  if (block.plane === "complex") {
+  if (planeWidth(block) === 2) {
     for (let i = 0; i + 1 < block.reference.length; i += 2) {
       peak = Math.max(peak, Math.hypot(block.reference[i] ?? 0, block.reference[i + 1] ?? 0));
     }
@@ -423,7 +575,7 @@ export function referenceScale(block: SymbolFrame): number {
 }
 
 function draw(
-  canvas: HTMLCanvasElement | null,
+  canvas: HTMLCanvasElement,
   frame: IqFrame | null,
   block: SymbolFrame | null,
   settings: { view: BasebandView; eyeComponent: EyeComponent; symbolRate: number },
@@ -432,12 +584,10 @@ function draw(
   colormap: Palette,
   spectrumRef: { current: SpectrumFrame | null },
   dbRef: { current: Float32Array | null },
+  railRef: { current: Float32Array | null },
   trends: Trends,
   inset: PlotInset,
 ): void {
-  if (canvas === null) {
-    return;
-  }
   const view = settings.view;
   if (view === "quality") {
     drawTrend(
@@ -463,11 +613,16 @@ function draw(
     return;
   }
   if (view === "states") {
-    drawStates(canvas, block === null ? [] : statesOf(block), block?.plane !== "complex", inset);
+    drawStates(
+      canvas,
+      block === null ? [] : statesOf(block),
+      block === null || planeWidth(block) === 1,
+      inset,
+    );
     return;
   }
   if (view === "levels") {
-    drawLevels(canvas, frame, block, settings, inset);
+    drawLevels(canvas, frame, block, settings, railRef, inset);
     return;
   }
   if (view === "spectrum") {
@@ -503,15 +658,15 @@ function drawLevels(
   frame: IqFrame | null,
   block: SymbolFrame | null,
   settings: { symbolRate: number },
+  railRef: { current: Float32Array | null },
   inset: PlotInset,
 ): void {
   if (block !== null) {
     const scale = referenceScale(block);
-    const stride = block.plane === "complex" ? 2 : 1;
     drawHistogram(
       canvas,
-      symbolHistogram(block.symbols, stride, scale),
-      [...block.reference],
+      symbolHistogram(block.symbols, planeWidth(block), scale),
+      block.reference,
       scale,
       inset,
     );
@@ -521,9 +676,17 @@ function drawLevels(
     return;
   }
   const period = samplesPerSymbol(frame.sampleRate, settings.symbolRate);
-  const rail = discriminator(frame.samples, period, symbolPhase(frame.samples, period));
-  drawHistogram(canvas, symbolHistogram(rail, 1, 1), [], 1, inset);
+  const rail = discriminator(
+    frame.samples,
+    period,
+    symbolPhase(frame.samples, period),
+    railRef.current,
+  );
+  railRef.current = rail;
+  drawHistogram(canvas, symbolHistogram(rail, 1, 1), NO_REFERENCE, 1, inset);
 }
+
+const NO_REFERENCE = new Float32Array(0);
 
 const stateCache = new WeakMap<SymbolFrame, SymbolState[]>();
 
@@ -537,18 +700,27 @@ function statesOf(block: SymbolFrame): SymbolState[] {
   return states;
 }
 
-export function discriminator(samples: Float32Array, period: number, offset: number): Float32Array {
+export function discriminator(
+  samples: Float32Array,
+  period: number,
+  offset: number,
+  scratch: Float32Array | null = null,
+): Float32Array {
   const count = samples.length >> 1;
   const step = Math.max(1, Math.round(period));
-  const out: number[] = [];
-  for (let i = Math.max(1, offset); i < count; i += step) {
+  const start = Math.max(1, offset);
+  const taps = start >= count ? 0 : Math.ceil((count - start) / step);
+  const out = scratch !== null && scratch.length >= taps ? scratch : new Float32Array(taps);
+  let tap = 0;
+  for (let i = start; i < count; i += step) {
     const re = samples[i * 2] ?? 0;
     const im = samples[i * 2 + 1] ?? 0;
     const pr = samples[i * 2 - 2] ?? 0;
     const pi = samples[i * 2 - 1] ?? 0;
-    out.push(Math.atan2(im * pr - re * pi, re * pr + im * pi) / Math.PI);
+    out[tap] = Math.atan2(im * pr - re * pi, re * pr + im * pi) / Math.PI;
+    tap += 1;
   }
-  return Float32Array.from(out);
+  return out.length === taps ? out : out.subarray(0, taps);
 }
 
 interface Scatter {
@@ -640,4 +812,15 @@ function recolour(grid: BasebandGrid, colormap: Palette, out: Uint8ClampedArray)
     out[at + 2] = lut[entry + 2] ?? 0;
     out[at + 3] = Math.min(255, Math.round(40 + value * 215));
   }
+}
+
+/** The view tabs alone, for a closed chart: picking one opens it on that view. */
+export function BasebandTabs({ onPick }: { onPick: (view: BasebandView) => void }) {
+  return (
+    <div role="group" aria-label="Baseband view" className={`${TAB_BAR} shrink-0 pr-1`}>
+      {SIGNAL_VIEWS.map((name) => (
+        <ViewTab key={name} name={name} active={false} onPick={onPick} />
+      ))}
+    </div>
+  );
 }

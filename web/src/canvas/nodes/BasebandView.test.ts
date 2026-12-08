@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { SymbolFrame } from "../../lib/frame";
-import { discriminator, paired, referenceScale, tickLabel, waiting } from "./BasebandView";
+import {
+  discriminator,
+  paired,
+  referenceScale,
+  shownView,
+  tickLabel,
+  waiting,
+} from "./BasebandView";
 
 function block(over: Partial<SymbolFrame> = {}): SymbolFrame {
   return {
@@ -25,6 +32,11 @@ describe("paired", () => {
     expect(paired(cloud)).toBe(cloud.symbols);
   });
 
+  it("leaves a carrier cloud as its pairs too", () => {
+    const cloud = block({ plane: "carriers", symbols: Float32Array.from([0.7, -0.7]) });
+    expect(paired(cloud)).toBe(cloud.symbols);
+  });
+
   it("lays a level rail along the real axis so it plots as a line", () => {
     expect(Array.from(paired(block()))).toEqual([1, 0, -1, 0, 3, 0, -3, 0]);
   });
@@ -38,6 +50,13 @@ describe("referenceScale", () => {
   it("measures a complex reference by its radius", () => {
     const scale = referenceScale(
       block({ plane: "complex", reference: Float32Array.from([3, 4, -3, -4]) }),
+    );
+    expect(scale).toBeCloseTo(5 * 1.4);
+  });
+
+  it("measures a carrier reference by its radius too", () => {
+    const scale = referenceScale(
+      block({ plane: "carriers", reference: Float32Array.from([3, 4, -3, -4]) }),
     );
     expect(scale).toBeCloseTo(5 * 1.4);
   });
@@ -70,6 +89,22 @@ describe("waiting", () => {
   });
 });
 
+describe("shownView", () => {
+  it("falls back to the spectrum for a symbol view while no symbols come", () => {
+    expect(shownView("quality", null)).toBe("spectrum");
+    expect(shownView("drift", null)).toBe("spectrum");
+    expect(shownView("states", null)).toBe("spectrum");
+  });
+
+  it("keeps a symbol view once symbols arrive", () => {
+    expect(shownView("drift", block())).toBe("drift");
+  });
+
+  it("keeps a signal view without symbols", () => {
+    expect(shownView("eye", null)).toBe("eye");
+  });
+});
+
 describe("discriminator", () => {
   it("reads a steady rotation as a steady level", () => {
     const count = 64;
@@ -98,5 +133,26 @@ describe("tickLabel", () => {
     expect(tickLabel(0.3536)).toBe("0.35");
     expect(tickLabel(-1234)).toBe("-1200");
     expect(tickLabel(0.5)).toBe("0.5");
+  });
+});
+
+describe("discriminator reuse", () => {
+  it("fills a scratch rail instead of allocating one per frame", () => {
+    const wave = new Float32Array(64 * 2);
+    for (let i = 0; i < 64; i++) {
+      const phase = (Math.PI / 4) * i;
+      wave[i * 2] = Math.cos(phase);
+      wave[i * 2 + 1] = Math.sin(phase);
+    }
+    const first = discriminator(wave, 4, 1);
+    const again = discriminator(wave, 4, 1, first);
+    expect(again).toBe(first);
+    expect([...again]).toEqual([...first]);
+  });
+
+  it("grows past a scratch rail that is too short", () => {
+    const wave = new Float32Array(64 * 2);
+    const rail = discriminator(wave, 4, 1, new Float32Array(2));
+    expect(rail).toHaveLength(16);
   });
 });

@@ -1,4 +1,4 @@
-use sdrmm_wire::WmbusFormat;
+use crate::wmbus::WmbusFormat;
 
 use super::coding::crc_holds;
 
@@ -31,7 +31,10 @@ pub(super) fn raw_len(format: WmbusFormat, length: u8) -> Option<usize> {
             let data = usize::from(length - FORMAT_A_MIN_L);
             Some(FIRST_BLOCK + data + CRC * data.div_ceil(BLOCK))
         }
-        WmbusFormat::B if length >= FORMAT_B_MIN_L => Some(usize::from(length) + 1),
+        WmbusFormat::B if length >= FORMAT_B_MIN_L => {
+            let total = usize::from(length) + 1;
+            (total <= FORMAT_B_THIRD || total > FORMAT_B_THIRD + CRC).then_some(total)
+        }
         _ => None,
     }
 }
@@ -126,7 +129,7 @@ mod tests {
         assert_eq!(raw_len(WmbusFormat::A, 78), Some(raw.len()));
         let unpacked = unpack(WmbusFormat::A, &raw).unwrap();
         assert_eq!(unpacked.as_slice(), payload.as_slice());
-        let mut broken = raw.clone();
+        let mut broken = raw;
         broken[40] ^= 0x10;
         assert_eq!(unpack(WmbusFormat::A, &broken), None);
     }
@@ -142,7 +145,7 @@ mod tests {
         assert_eq!(raw.len(), 150);
         let unpacked = unpack(WmbusFormat::B, &raw).unwrap();
         assert_eq!(unpacked.as_slice(), payload.as_slice());
-        let mut broken = raw.clone();
+        let mut broken = raw;
         broken[140] ^= 1;
         assert_eq!(unpack(WmbusFormat::B, &broken), None);
         assert_eq!(raw_len(WmbusFormat::B, 11), None);

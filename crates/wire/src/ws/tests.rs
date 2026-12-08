@@ -50,16 +50,24 @@ fn server_events_round_trip() {
         },
         ServerEvent::ProcessorUpdate {
             node: "df".to_owned(),
-            reading: Box::new(ProcessorReading::empty("df").expect("df reading")),
+            reading: Box::new(ProcessorReading {
+                type_id: "df".to_owned(),
+                reading: serde_json::to_value(crate::DfReading::default()).expect("df reading"),
+            }),
+            status: Box::default(),
+            view: Box::default(),
         },
         ServerEvent::ProcessorUpdate {
             node: "radar".to_owned(),
-            reading: Box::new(ProcessorReading::empty("passive_radar").expect("radar reading")),
+            reading: Box::new(ProcessorReading {
+                type_id: "passive_radar".to_owned(),
+                reading: serde_json::to_value(crate::RadarUpdate::reserved())
+                    .expect("radar reading"),
+            }),
+            status: Box::default(),
+            view: Box::default(),
         },
-        ServerEvent::DfFusionUpdate {
-            node: "tri".to_owned(),
-            state: Box::new(DfFusionState::default()),
-        },
+        ServerEvent::fusion_update("tri".to_owned(), DfFusionState::default()),
         ServerEvent::SurveyUpdate {
             node: "survey".to_owned(),
             update: Box::new(survey_update()),
@@ -160,6 +168,30 @@ fn a_pose_arrives_in_the_documented_shape() {
 }
 
 #[test]
+fn a_clock_exchange_keeps_its_stamps() {
+    let asked = ClientCommand::SyncClock {
+        sent_us: 1_790_000_000_123_456,
+    };
+    assert_eq!(
+        round_trip(&asked),
+        json!({"type": "SyncClock", "data": {"sent_us": 1_790_000_000_123_456_i64}})
+    );
+    let answered = ServerEvent::ClockSync(ClockReply {
+        sent_us: 1_790_000_000_123_456,
+        received_us: 1_790_003_600_123_999,
+        replied_us: 1_790_003_600_124_001,
+    });
+    assert_eq!(
+        round_trip(&answered),
+        json!({"type": "ClockSync", "data": {
+            "sent_us": 1_790_000_000_123_456_i64,
+            "received_us": 1_790_003_600_123_999_i64,
+            "replied_us": 1_790_003_600_124_001_i64
+        }})
+    );
+}
+
+#[test]
 fn a_surface_subscription_may_name_its_fit() {
     let fitted: ClientCommand = serde_json::from_value(json!({
         "type": "SubscribeSurface",
@@ -211,6 +243,8 @@ fn socket_constants_match_the_contract() {
     assert_eq!(WS_SUBPROTOCOL, "sdrmm");
     assert_eq!(WS_BEARER_PROTOCOL_PREFIX, "sdrmm.bearer.");
     assert_eq!(WS_CLOSE_REVOKED, 4003);
+    assert_eq!(WEBTRANSPORT_PATH, "/api/wt");
+    assert_eq!(WEBTRANSPORT_LENGTH_BYTES, 4);
 }
 
 #[test]

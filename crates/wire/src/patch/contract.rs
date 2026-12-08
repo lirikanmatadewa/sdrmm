@@ -4,6 +4,7 @@ use utoipa::ToSchema;
 use crate::{
     control::ControlVerb,
     decode::{Capability, EventKind, KindSet},
+    device::{Direction, RadioUse},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
@@ -18,6 +19,7 @@ pub enum PortType {
     Position,
     Array,
     Bearing,
+    Transmit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
@@ -56,6 +58,7 @@ impl PortType {
         Self::Position,
         Self::Array,
         Self::Bearing,
+        Self::Transmit,
     ];
 
     #[must_use]
@@ -70,6 +73,7 @@ impl PortType {
             Self::Position => "position",
             Self::Array => "array",
             Self::Bearing => "bearing",
+            Self::Transmit => "transmit",
         }
     }
 
@@ -85,6 +89,7 @@ impl PortType {
             Self::Position => "Position",
             Self::Array => "Array",
             Self::Bearing => "Bearing",
+            Self::Transmit => "Transmit",
         }
     }
 
@@ -100,17 +105,23 @@ impl PortType {
             Self::Position => Hue::Accent,
             Self::Array => Hue::Indigo,
             Self::Bearing => Hue::Teal,
+            Self::Transmit => Hue::Pink,
         }
     }
 
     #[must_use]
     pub const fn note(self) -> Option<&'static str> {
         match self {
-            Self::Iq => Some("Decoders on a lane retune it unless the lane is locked"),
+            Self::Iq => Some("One radio lane, retuned by its decoders unless locked"),
             Self::Bearing => Some("A live bearing that steers an array"),
             Self::Audio => Some("Live audio"),
             Self::Events => Some("Decoded events. Calls and transmissions bring their clip"),
-            Self::Baseband | Self::Video | Self::Control | Self::Position | Self::Array => None,
+            Self::Baseband => Some("One channel, filtered and decimated"),
+            Self::Video => Some("Decoded video frames and pictures"),
+            Self::Control => Some("Commands that retune a decoder, point a rotator or run a radio"),
+            Self::Position => Some("A live fix and the heading it comes with"),
+            Self::Array => Some("One lane per antenna element"),
+            Self::Transmit => Some("What a radio puts on the air"),
         }
     }
 
@@ -137,18 +148,45 @@ impl IqOrigin {
     pub const ALL: &'static [Self] = &[Self::Radio, Self::Synthetic, Self::Derived];
 }
 
+/// Where audio comes from: a channel the engine runs, or a voice the server carries into the
+/// patch (a microphone, a voice chat). Every audio input takes both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOrigin {
+    Channel,
+    Voice,
+}
+
+impl AudioOrigin {
+    pub const ALL: &'static [Self] = &[Self::Channel, Self::Voice];
+}
+
+/// Where baseband comes from: a channel a radio runs, or an encoder running on its own clock.
+/// Every baseband input takes both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BasebandOrigin {
+    Channel,
+    Encoder,
+}
+
+impl BasebandOrigin {
+    pub const ALL: &'static [Self] = &[Self::Channel, Self::Encoder];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Payload {
     Iq { origins: Vec<IqOrigin> },
-    Baseband,
-    Audio,
+    Baseband { origins: Vec<BasebandOrigin> },
+    Audio { origins: Vec<AudioOrigin> },
     Events { kinds: KindSet },
     Video,
     Control { verbs: Vec<ControlVerb> },
     Position,
     Array,
     Bearing,
+    Transmit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,12 +201,16 @@ impl Accept {
     pub fn kinds(self) -> KindSet {
         match self {
             Self::Any => KindSet::all(),
-            Self::Caps(caps) => EventKind::ALL
-                .iter()
-                .copied()
-                .filter(|kind| caps.iter().all(|cap| kind.has(*cap)))
-                .collect(),
-            Self::Kinds(kinds) => kinds.iter().copied().collect(),
+            Self::Caps(caps) => {
+                let catalog = crate::decode::catalog();
+                catalog
+                    .all()
+                    .iter()
+                    .filter(|kind| caps.iter().all(|cap| catalog.has(kind, *cap)))
+                    .cloned()
+                    .collect()
+            }
+            Self::Kinds(kinds) => kinds.iter().cloned().collect(),
         }
     }
 }
@@ -177,6 +219,20 @@ impl Payload {
     #[must_use]
     pub fn iq(origins: &[IqOrigin]) -> Self {
         Self::Iq {
+            origins: origins.to_vec(),
+        }
+    }
+
+    #[must_use]
+    pub fn baseband(origins: &[BasebandOrigin]) -> Self {
+        Self::Baseband {
+            origins: origins.to_vec(),
+        }
+    }
+
+    #[must_use]
+    pub fn audio(origins: &[AudioOrigin]) -> Self {
+        Self::Audio {
             origins: origins.to_vec(),
         }
     }
@@ -199,21 +255,40 @@ impl Payload {
     pub const fn port_type(&self) -> PortType {
         match self {
             Self::Iq { .. } => PortType::Iq,
-            Self::Baseband => PortType::Baseband,
-            Self::Audio => PortType::Audio,
+            Self::Baseband { .. } => PortType::Baseband,
+            Self::Audio { .. } => PortType::Audio,
             Self::Events { .. } => PortType::Events,
             Self::Video => PortType::Video,
             Self::Control { .. } => PortType::Control,
             Self::Position => PortType::Position,
             Self::Array => PortType::Array,
             Self::Bearing => PortType::Bearing,
+            Self::Transmit => PortType::Transmit,
+        }
+    }
+
+    /// A stream the source node makes itself, carried under its id: a voice, or an encoder's
+    /// baseband.
+    #[must_use]
+    pub fn self_made(&self) -> bool {
+        match self {
+            Self::Audio { origins } => {
+                !origins.is_empty() && origins.iter().all(|origin| *origin == AudioOrigin::Voice)
+            }
+            Self::Baseband { origins } => {
+                !origins.is_empty()
+                    && origins
+                        .iter()
+                        .all(|origin| *origin == BasebandOrigin::Encoder)
+            }
+            _ => false,
         }
     }
 
     #[must_use]
     pub fn kinds(&self) -> KindSet {
         match self {
-            Self::Events { kinds } => *kinds,
+            Self::Events { kinds } => kinds.clone(),
             _ => KindSet::EMPTY,
         }
     }
@@ -224,8 +299,14 @@ impl Payload {
             (Self::Iq { origins }, Self::Iq { origins: offered }) => {
                 offered.iter().all(|origin| origins.contains(origin))
             }
+            (Self::Audio { origins }, Self::Audio { origins: offered }) => {
+                offered.iter().all(|origin| origins.contains(origin))
+            }
+            (Self::Baseband { origins }, Self::Baseband { origins: offered }) => {
+                offered.iter().all(|origin| origins.contains(origin))
+            }
             (Self::Events { kinds }, Self::Events { kinds: offered }) => {
-                offered.is_empty() || !kinds.intersection(*offered).is_empty()
+                offered.is_empty() || !kinds.intersection(offered).is_empty()
             }
             (Self::Control { verbs }, Self::Control { verbs: offered }) => {
                 offered.iter().any(|verb| verbs.contains(verb))
@@ -241,17 +322,18 @@ impl Payload {
                 [IqOrigin::Radio] => Some("a radio lane".to_owned()),
                 _ => None,
             },
-            Self::Events { kinds } => kinds_noun(*kinds),
+            Self::Events { kinds } => kinds_noun(kinds),
             Self::Control { verbs } => match verbs.as_slice() {
                 [verb] => Some(verb.noun().to_owned()),
                 _ => None,
             },
-            Self::Baseband
-            | Self::Audio
+            Self::Baseband { .. }
+            | Self::Audio { .. }
             | Self::Video
             | Self::Position
             | Self::Array
-            | Self::Bearing => None,
+            | Self::Bearing
+            | Self::Transmit => None,
         }
     }
 }
@@ -266,17 +348,17 @@ const CAP_NOUNS: &[(Capability, &str)] = &[
     (Capability::Voice, "voice"),
 ];
 
-fn kinds_noun(kinds: KindSet) -> Option<String> {
-    if kinds == KindSet::all() {
+fn kinds_noun(kinds: &KindSet) -> Option<String> {
+    if *kinds == KindSet::all() {
         return None;
     }
     if let Some((_, noun)) = CAP_NOUNS
         .iter()
-        .find(|(cap, _)| KindSet::with_cap(*cap) == kinds)
+        .find(|(cap, _)| KindSet::with_cap(*cap) == *kinds)
     {
         return Some((*noun).to_owned());
     }
-    let names: Vec<&str> = kinds.iter().map(EventKind::name).collect();
+    let names: Vec<String> = kinds.iter().map(EventKind::name).collect();
     Some(names.join(", "))
 }
 
@@ -313,6 +395,17 @@ pub enum PortRepeat {
     PerLane,
 }
 
+impl PortRepeat {
+    #[must_use]
+    pub const fn limit(self) -> u32 {
+        match self {
+            Self::Once => 1,
+            Self::PerRxStream => super::MAX_STREAMS,
+            Self::PerLane => crate::array::MAX_ARRAY_LANES,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PortSpec {
     pub name: String,
@@ -338,8 +431,15 @@ pub struct PortSpec {
     pub takes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The radio uses a Device offers this port in. Empty: every use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<RadioUse>,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if takes a reference"
+)]
 fn is_once(repeat: &PortRepeat) -> bool {
     *repeat == PortRepeat::Once
 }
@@ -372,6 +472,7 @@ fn port(name: &str, direction: PortDirection, payload: Payload, multi: Multi) ->
         keeps: Vec::new(),
         group: None,
         note: None,
+        uses: Vec::new(),
     }
 }
 
@@ -461,6 +562,20 @@ impl PortSpec {
         Self { repeat, ..self }
     }
 
+    /// Offers this port only while the radio does `side`.
+    #[must_use]
+    pub fn on_side(self, side: Direction) -> Self {
+        Self {
+            uses: RadioUse::doing(side),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn offered_in(&self, radio_use: RadioUse) -> bool {
+        self.uses.is_empty() || self.uses.contains(&radio_use)
+    }
+
     #[must_use]
     pub fn carrying(self, payload: Payload) -> Self {
         Self {
@@ -484,9 +599,10 @@ pub enum Refusal {
     Direct,
     Group,
     Takes { node: String, what: String },
+    RadioFull { held: usize },
 }
 
-pub const REFUSALS: [(&str, &str); 8] = [
+pub const REFUSALS: [(&str, &str); 9] = [
     ("one_wire", "That input takes one wire"),
     ("lanes_only", "Only radio lanes share an input"),
     ("one_target", "That output drives one node"),
@@ -495,6 +611,7 @@ pub const REFUSALS: [(&str, &str); 8] = [
     ("direct", "Wire it straight from the source"),
     ("group", "Takes one source"),
     ("takes", "{node} takes {what}"),
+    ("radio_full", "That radio holds {held} channels"),
 ];
 
 impl Refusal {
@@ -509,6 +626,7 @@ impl Refusal {
             Self::Direct => "direct",
             Self::Group => "group",
             Self::Takes { .. } => "takes",
+            Self::RadioFull { .. } => "radio_full",
         }
     }
 
@@ -521,6 +639,7 @@ impl Refusal {
         match self {
             Self::LaneTaken { holder } => template.replace("{holder}", holder),
             Self::Takes { node, what } => template.replace("{node}", node).replace("{what}", what),
+            Self::RadioFull { held } => template.replace("{held}", &held.to_string()),
             Self::OneWire
             | Self::LanesOnly
             | Self::OneTarget

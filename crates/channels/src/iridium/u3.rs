@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::rs::{bytes_of_bits, checksum_16, first_39, rs6_correct, rs8_correct, symbols6};
-use crate::datalink::hex;
+use sdrmm_crypto::hex_string as hex;
 
 pub fn parse_u3(payload_bits: &[u8]) -> Value {
     if payload_bits.len() < 312 {
@@ -43,7 +43,7 @@ pub fn parse_u3(payload_bits: &[u8]) -> Value {
         let group = |bits: &[u8], n: usize| -> Vec<u64> {
             bits.chunks(n)
                 .filter(|c| c.len() == n)
-                .map(|c| c.iter().fold(0u64, |a, &b| (a << 1) | b as u64))
+                .map(|c| c.iter().fold(0u64, |a, &b| (a << 1) | u64::from(b)))
                 .collect()
         };
         match subformat {

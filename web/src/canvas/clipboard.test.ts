@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_EDGES, MAX_NODES } from "../lib/limits";
 import type { PatchGraph, PatchNode } from "../lib/types";
-import { copyNodes, pasteIds, pasteNodes, pasteRefusal, pasteRuns } from "./clipboard";
+import {
+  CLIPBOARD_FORMAT,
+  clipboardText,
+  copyNodes,
+  parseClipboard,
+  pasteIds,
+  pasteNodes,
+  pasteRefusal,
+  pasteRuns,
+} from "./clipboard";
 
 function node(id: string, body: Partial<PatchNode> & Pick<PatchNode, "kind">): PatchNode {
   return { id, position: { x: 100, y: 200 }, ...body } as PatchNode;
@@ -10,7 +19,7 @@ function node(id: string, body: Partial<PatchNode> & Pick<PatchNode, "kind">): P
 const graph: PatchGraph = {
   nodes: [
     node("dev", { kind: "device", data: { device: { backend: "rtlsdr", serial: "7" } } }),
-    node("ch", { kind: "channel", data: { channel_type: "nfm" }, label: "Tower" }),
+    node("ch", { kind: "channel", data: { channel_type: "voice" }, label: "Tower" }),
     node("spk", { kind: "speaker" }),
   ],
   edges: [
@@ -18,6 +27,33 @@ const graph: PatchGraph = {
     { from: { node: "ch", port: "audio" }, to: { node: "spk", port: "audio" } },
   ],
 };
+
+describe("parseClipboard", () => {
+  it("reads back what another window copied", () => {
+    const copied = copyNodes(graph, ["dev", "ch"]);
+    expect(copied).not.toBeNull();
+    if (copied !== null) {
+      expect(parseClipboard(clipboardText(copied))).toEqual(copied);
+    }
+  });
+
+  it("ignores text that is not copied nodes", () => {
+    expect(parseClipboard("hello")).toBeNull();
+    expect(parseClipboard(JSON.stringify({ nodes: graph.nodes, edges: [] }))).toBeNull();
+    expect(
+      parseClipboard(JSON.stringify({ format: CLIPBOARD_FORMAT, nodes: [{ id: "a" }], edges: [] })),
+    ).toBeNull();
+  });
+
+  it("ignores a wire to a node it does not carry", () => {
+    const text = JSON.stringify({
+      format: CLIPBOARD_FORMAT,
+      nodes: [graph.nodes[1]],
+      edges: graph.edges,
+    });
+    expect(parseClipboard(text)).toBeNull();
+  });
+});
 
 describe("copyNodes", () => {
   it("takes the named nodes and only the wires with both ends among them", () => {
@@ -47,7 +83,7 @@ describe("pasteNodes", () => {
     expect(pasted.nodes[3]).toEqual({
       id: "ch2",
       kind: "channel",
-      data: { channel_type: "nfm" },
+      data: { channel_type: "voice" },
       label: "Tower",
       position: { x: 132, y: 232 },
     });
@@ -179,14 +215,14 @@ describe("pasteRuns", () => {
   it("applies a paste that brings wires or a node that runs unwired", () => {
     expect(pasteRuns({ nodes: graph.nodes, edges: graph.edges ?? [] })).toBe(true);
     expect(pasteRuns({ nodes: [node("spk", { kind: "speaker" })], edges: [] })).toBe(false);
-    expect(pasteRuns({ nodes: [node("gen", { kind: "signal_gen" })], edges: [] })).toBe(true);
-    expect(pasteRuns({ nodes: [node("take", { kind: "recording", data: {} })], edges: [] })).toBe(
-      true,
-    );
+    expect(pasteRuns({ nodes: [node("gen", { kind: "device" })], edges: [] })).toBe(true);
   });
 
   it("gives every radio-opening copy its own radio", () => {
-    const gen = node("gen", { kind: "signal_gen", data: { running: false } } as never);
+    const gen = node("gen", {
+      kind: "device",
+      data: { device: { backend: "virtual", key: "gen-gen" }, stopped: true },
+    } as never);
     const pasted = pasteNodes(
       { nodes: [gen], edges: [] },
       { nodes: [gen], edges: [] },
@@ -197,6 +233,6 @@ describe("pasteRuns", () => {
       ["gen2"],
     );
     expect(pasted.nodes[1]).toMatchObject({ id: "gen2", data: {} });
-    expect(pasted.nodes[1]).not.toHaveProperty("data.running");
+    expect(pasted.nodes[1]).not.toHaveProperty("data.device");
   });
 });

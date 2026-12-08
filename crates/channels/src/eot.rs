@@ -1,121 +1,48 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+use sdrmm_wire::{KindSpec, SettingField};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 pub(crate) mod frame;
 
 use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{BitSync, Decimator, FmDemod, Nco, RealDecimator, SyncDetector, design_lowpass};
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EotMessage,
-    EotParams, EotReport, EventKind,
+use sdrmm_dsp::SyncDetector;
+use sdrmm_modem::cpm::Mapping;
+use sdrmm_modem::ffsk::{FfskDemod, FfskTones};
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
+
+use frame::{Decoded, HEAD, HEAD_BLOCK_BITS, HEAD_COPIES, Heard, REAR, REAR_BITS};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
 };
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
-use frame::{Decoded, HEAD, HEAD_BLOCK_BITS, HEAD_COPIES, REAR, REAR_BITS};
-
 const RATE: f64 = 48_000.0;
-pub(crate) const BAUD: f64 = 1_200.0;
-pub(crate) const MARK_HZ: f64 = 1_200.0;
-pub(crate) const SPACE_HZ: f64 = 1_800.0;
+pub(crate) const TONES: FfskTones = FfskTones::CCIR_1200;
 pub(crate) const DEVIATION_HZ: f64 = 3_000.0;
 const CHANNEL_TAPS: usize = 65;
-const AUDIO_DECIMATION: usize = 4;
-const AUDIO_RATE: f64 = RATE / AUDIO_DECIMATION as f64;
-const AUDIO_TAPS: usize = 31;
-const AUDIO_CUTOFF_HZ: f64 = 2_600.0;
-const CLIP: f32 = 1.2;
-const TONE_TAPS: usize = 31;
-const TONE_CUTOFF_HZ: f64 = 1_000.0;
-const SAMPLES_PER_BIT: usize = (AUDIO_RATE / BAUD) as usize;
 const REAR_TOLERANCE: u32 = 2;
 const HEAD_TOLERANCE: u32 = 3;
 const DEDUP_SAMPLES: u64 = 2 * RATE as u64;
 const REPEAT_BITS: u64 = 144;
 const HISTORY_BITS: usize = 256;
-const MIN_BANDWIDTH_HZ: f64 = 6_000.0;
 
 static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescriptor {
     type_id: "eot".to_owned(),
     name: "End-of-Train".to_owned(),
     summary: "Railroad EOT telemetry and HOT commands".to_owned(),
-    family: DecoderFamily::Utility,
+    family: DecoderFamily::UTILITY,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: 12_500.0,
     input_rate_hz: RATE,
     has_audio: false,
-    emits: vec![EventKind::Eot],
+    emits: vec![EventKind::named("eot")],
     ..ChannelDescriptor::default()
 });
-
-struct Demod {
-    fm: FmDemod,
-    audio: RealDecimator,
-    mixer: Nco,
-    tone: Decimator,
-    discriminator: FmDemod,
-    matched: RealDecimator,
-    sync: BitSync,
-    discriminated: Vec<f32>,
-    decimated: Vec<f32>,
-    mixed: Vec<Complex<f32>>,
-    filtered: Vec<Complex<f32>>,
-    frequency: Vec<f32>,
-    smoothed: Vec<f32>,
-}
-
-impl Demod {
-    fn new() -> Self {
-        let centre = (MARK_HZ + SPACE_HZ) / 2.0;
-        Self {
-            fm: FmDemod::new(RATE, DEVIATION_HZ),
-            audio: RealDecimator::new(
-                &design_lowpass(AUDIO_TAPS, AUDIO_CUTOFF_HZ / RATE),
-                AUDIO_DECIMATION,
-            ),
-            mixer: Nco::new(-centre as f32, AUDIO_RATE as f32),
-            tone: Decimator::new(&design_lowpass(TONE_TAPS, TONE_CUTOFF_HZ / AUDIO_RATE), 1),
-            discriminator: FmDemod::new(AUDIO_RATE, (SPACE_HZ - MARK_HZ) / 2.0),
-            matched: RealDecimator::new(&[1.0 / SAMPLES_PER_BIT as f32; SAMPLES_PER_BIT], 1),
-            sync: BitSync::new(AUDIO_RATE, BAUD),
-            discriminated: Vec::new(),
-            decimated: Vec::new(),
-            mixed: Vec::new(),
-            filtered: Vec::new(),
-            frequency: Vec::new(),
-            smoothed: Vec::new(),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.audio.reset();
-        self.tone.reset();
-        self.matched.reset();
-        self.sync.reset();
-    }
-
-    fn symbols(&mut self, iq: &[Complex<f32>], out: &mut Vec<f32>) {
-        self.fm.process(iq, &mut self.discriminated);
-        self.discriminated
-            .iter_mut()
-            .for_each(|sample| *sample = sample.clamp(-CLIP, CLIP));
-        self.audio.process(&self.discriminated, &mut self.decimated);
-        self.mixed.clear();
-        let mixer = &mut self.mixer;
-        self.mixed.extend(
-            self.decimated
-                .iter()
-                .map(|&sample| Complex::new(sample, 0.0) * mixer.next_sample()),
-        );
-        self.tone.process(&self.mixed, &mut self.filtered);
-        self.discriminator
-            .process(&self.filtered, &mut self.frequency);
-        self.matched.process(&self.frequency, &mut self.smoothed);
-        out.clear();
-        for &sample in &self.smoothed {
-            if let Some(symbol) = self.sync.push_soft(sample) {
-                out.push(-symbol);
-            }
-        }
-    }
-}
 
 enum Frame {
     Search,
@@ -169,50 +96,23 @@ impl Syncs {
             None
         }
     }
-
-    fn reset(&mut self) {
-        self.rear.reset();
-        self.rear_inverted.reset();
-        self.head.reset();
-        self.head_inverted.reset();
-    }
 }
 
 pub struct EotChannel {
-    demod: Demod,
+    demod: FfskDemod,
     syncs: Syncs,
     frame: Frame,
     symbols: Vec<f32>,
-    rejected: u32,
     clock: u64,
     bit_clock: u64,
     history: [f32; HISTORY_BITS],
     repeats: [Option<(u64, f32)>; 2],
     last: Option<(u64, u32, EotReport)>,
+    mapping: Mapping,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&EotParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Eot(params) => Ok(params),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "eot channel got {} params",
-            other.type_id()
-        ))),
-    }
-}
-
-fn check_params(params: &EotParams) -> Result<(), ChannelError> {
-    if params.bandwidth_hz.is_finite()
-        && params.bandwidth_hz >= MIN_BANDWIDTH_HZ
-        && params.bandwidth_hz < RATE
-    {
-        Ok(())
-    } else {
-        Err(ChannelError::InvalidSettings(format!(
-            "eot bandwidth must be in [{MIN_BANDWIDTH_HZ}, {RATE}) Hz, got {}",
-            params.bandwidth_hz
-        )))
-    }
+fn params(settings: &ChannelSettings) -> Result<EotParams, ChannelError> {
+    sdrmm_decoder::settings_within(settings, eot_form)
 }
 
 pub(crate) fn occupied_band(params: &EotParams) -> (f64, f64) {
@@ -220,13 +120,8 @@ pub(crate) fn occupied_band(params: &EotParams) -> (f64, f64) {
     (-half, half)
 }
 
-pub(crate) fn channel_filter(params: &EotParams) -> Result<ChannelFilter, ChannelError> {
-    check_params(params)?;
-    let half = params.bandwidth_hz / 2.0;
-    Ok(ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(CHANNEL_TAPS, half / RATE),
-        1,
-    )))
+pub(crate) fn channel_filter(params: &EotParams) -> FilterSpec {
+    FilterSpec::lowpass(CHANNEL_TAPS, params.bandwidth_hz / 2.0)
 }
 
 impl EotChannel {
@@ -272,20 +167,20 @@ impl EotChannel {
         });
         let summed: [f32; HEAD_BLOCK_BITS] =
             std::array::from_fn(|k| soft.iter().map(|copy| copy[k]).sum());
-        let copies = std::array::from_fn(|copy| frame::hard(HEAD, &soft[copy]));
-        frame::head(frame::hard(HEAD, &summed), &copies)
+        let copies = std::array::from_fn(|copy| Heard::of(HEAD, &soft[copy]).word());
+        frame::head(&Heard::of(HEAD, &summed), &copies)
     }
 
     fn paired(&self, start: u64, other: u64, polarity: f32) -> Option<Decoded> {
         let one: [f32; REAR_BITS] = self.copy(start, polarity);
         let two: [f32; REAR_BITS] = self.copy(other, polarity);
         let summed: [f32; REAR_BITS] = std::array::from_fn(|k| one[k] + two[k]);
-        frame::rear(frame::hard(REAR, &summed))
+        frame::rear(&Heard::of(REAR, &summed))
     }
 
     fn finish_rear(&mut self, start: u64, polarity: f32, out: &mut ChannelOutputs) {
         let alone: [f32; REAR_BITS] = self.copy(start, polarity);
-        let decoded = frame::rear(frame::hard(REAR, &alone)).or_else(|| {
+        let decoded = frame::rear(&Heard::of(REAR, &alone)).or_else(|| {
             start
                 .checked_sub(REPEAT_BITS)
                 .and_then(|earlier| self.paired(start, earlier, polarity))
@@ -315,7 +210,7 @@ impl EotChannel {
 
     fn emit(&mut self, decoded: Option<Decoded>, out: &mut ChannelOutputs) {
         let Some(decoded) = decoded else {
-            self.rejected = self.rejected.saturating_add(1);
+            out.reject(1);
             return;
         };
         let clock = self.clock;
@@ -328,67 +223,106 @@ impl EotChannel {
         if repeat {
             return;
         }
-        out.events.push(DecoderEvent::Eot(EotMessage {
+        out.events.push(DecoderEvent::of(&EotMessage {
             unit_address: decoded.unit_address,
             report: decoded.report,
             errors_corrected: decoded.errors,
         }));
     }
-
-    fn reset(&mut self) {
-        self.demod.reset();
-        self.syncs.reset();
-        self.frame = Frame::Search;
-        self.repeats = [None; 2];
-        self.last = None;
-    }
 }
 
-impl ChannelRx for EotChannel {
+impl NativeChannel for EotChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
-        check_params(params(&settings)?)?;
+        params(&settings)?;
         frame::prepare();
         Ok(Self {
-            demod: Demod::new(),
+            demod: FfskDemod::new(RATE, DEVIATION_HZ, TONES).holding(ctx.largest_block),
             syncs: Syncs::new(),
             frame: Frame::Search,
-            symbols: Vec::new(),
-            rejected: 0,
+            symbols: ctx.block(),
             clock: 0,
             bit_clock: 0,
             history: [0.0; HISTORY_BITS],
             repeats: [None; 2],
             last: None,
+            mapping: Mapping::natural(2),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
-        check_params(params(&settings)?)
-    }
-
-    fn retuned(&mut self) {
-        self.reset();
+impl Channel for EotChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
+        params(&settings).map(drop)
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
         let mut symbols = std::mem::take(&mut self.symbols);
         self.demod.symbols(iq, &mut symbols);
+        out.symbols
+            .levels(&symbols, &[], &self.mapping, TONES.baud, 0.0);
         self.clock += iq.len() as u64;
         for &symbol in &symbols {
             self.symbol(symbol, out);
         }
         self.symbols = symbols;
     }
-
-    fn rejected(&self) -> u32 {
-        self.rejected
-    }
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 pub(crate) mod tests;
+
+const EOT_CHANNELS: &[HzRange] = &[
+    HzRange::spot_khz(452_937.5, 6.25),
+    HzRange::spot_khz(457_937.5, 6.25),
+    HzRange::spot_khz(450_262.5, 6.25),
+    HzRange::spot_khz(477_700.0, 6.25),
+];
+
+fn eot_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "End-of-Train (FFSK over FM)",
+            &[Modulation::Fm, Modulation::Fsk2],
+            HzRange::new(6_000.0, 20_000.0),
+            "1200 baud tones inside an FM channel on a railroad telemetry frequency",
+        )
+        .symbol_rate(HzRange::about(1_200.0, 0.06))
+        .deviation(HzRange::new(1_500.0, 5_000.0))
+        .on(EOT_CHANNELS),
+    ]
+}
+
+fn eot_trial() -> sdrmm_wire::SignalTrial {
+    sdrmm_wire::SignalTrial::proven_by(EventKind::named("eot"))
+}
+
+pub(crate) fn eot_decoder() -> Native<EotParams> {
+    let decoder = Native::new::<EotChannel>(occupied_band)
+        .filter(|params| Ok(channel_filter(params)))
+        .signatures(eot_signatures)
+        .trial(eot_trial)
+        .form(eot_form)
+        .kinds(eot_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn eot_form() -> Vec<SettingField> {
+    vec![SettingField::bandwidth(&[12_500.0, 25_000.0])]
+}
+
+fn eot_kinds() -> Vec<KindSpec> {
+    vec![crate::eot::eot_kind()]
+}

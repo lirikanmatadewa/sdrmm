@@ -1,9 +1,7 @@
-#![allow(clippy::expect_used)]
-mod frame_fixtures;
-
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -12,36 +10,28 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use notify::{Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher};
-use num_complex::Complex;
+pub(crate) use xtask_release::dist::release_features;
+pub(crate) use xtask_release::media::{ensure_target, media_dir, media_env};
+pub(crate) use xtask_release::proc::{run, run_with_env, utf8};
+pub(crate) use xtask_release::web::{PNPM, ensure_web_deps};
 
 mod architecture;
 mod bandplan;
-mod ber;
-mod broadcast_fixtures;
-mod bundle;
-mod bundled;
-mod capture;
-mod compare;
-mod denoise_model;
-mod excerpt;
-mod icons;
-mod ident_matrix;
+mod comments;
+mod generators;
 mod ios;
 mod licenses;
-mod linkage;
 mod mobile;
-mod nixhash;
-mod replay;
-mod resolved_fixtures;
 #[cfg(test)]
 mod site;
+mod size;
+mod sources;
 mod units;
-mod wires;
 
 #[derive(Parser)]
-#[command(name = "xtask", about = "SDR-- workspace tasks")]
+#[command(name = "xtask", about = "SDRmm workspace tasks")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -49,94 +39,91 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Regenerates every file generated from the wire types
     Codegen,
+    /// Regenerates the third-party notices
     Licenses,
+    /// Runs the server and the Vite dev server
     Dev {
+        /// Restarts the server when Rust sources change
         #[arg(long)]
         watch: bool,
     },
+    /// Runs the static gates
     Check,
-    Test,
+    /// Runs the workspace, web and site tests
+    Test {
+        #[command(subcommand)]
+        step: Option<TestStep>,
+    },
+    /// Runs the performance gates
     Perf,
+    /// Runs the channel tests under `ASan` and `UBSan` on nightly
     Sanitize,
+    /// Fuzzes the targets in fuzz/ on nightly
     Fuzz {
+        /// One fuzz target; without it every target runs
         #[arg(long)]
         target: Option<String>,
+        /// Fuzzing time per target
         #[arg(long, default_value_t = 60)]
         seconds: u64,
+        /// Parallel fuzz workers
         #[arg(long, default_value_t = 1)]
         jobs: u8,
+        /// Minimizes the corpus instead of fuzzing
         #[arg(long)]
         minimize: bool,
     },
+    /// Checks dependencies against the advisory database
     Audit,
-    Smoke,
-    Screenshots,
-    Fixtures,
-    BroadcastFixtures {
+    /// `--prebuilt DIR` runs what `test archive` packed into DIR instead of building it.
+    Smoke {
         #[arg(long)]
-        out: PathBuf,
+        prebuilt: Option<PathBuf>,
     },
-    Excerpt(excerpt::Excerpt),
-    Replay(replay::Replay),
-    NetCapture(capture::NetCapture),
+    /// Captures the UI screenshots into assets/ and the docs
+    Screenshots,
+    /// Regenerates the band plans from the regulators' publications
     Bandplan {
+        /// Never downloads; fails when a source is not cached yet
         #[arg(long)]
         offline: bool,
     },
-    Ber {
-        entry: String,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        full: bool,
-    },
-    DenoiseModel,
-    Icons,
-    IdentMatrix,
-    NixHash,
-    Dist {
-        #[arg(long)]
-        target: Option<String>,
-    },
-    SourceDist,
+    /// Lints the desktop app; `--bundles` packages it, `--run` starts it.
     Desktop {
+        /// Target triple; the host by default
         #[arg(long)]
         target: Option<String>,
-        #[arg(long)]
+        /// Installer formats to build, such as `app,dmg`
+        #[arg(long, conflicts_with = "run")]
         bundles: Option<String>,
-    },
-    BundledConfig {
+        /// Starts the desktop app
         #[arg(long)]
-        target: Option<String>,
-        #[arg(long)]
-        out: PathBuf,
-    },
-    LinkCheck {
-        path: PathBuf,
-        #[arg(long = "external")]
-        external: Vec<String>,
+        run: bool,
     },
     #[command(flatten)]
     Release(xtask_release::Cmd),
+    /// Builds and checks the phone core library
     Mobile(mobile::Mobile),
+    /// Builds, tests and ships the iOS app
     Ios {
         #[command(subcommand)]
         action: ios::IosAction,
     },
-    Compare {
-        #[command(subcommand)]
-        suite: compare::Compare,
-    },
+    /// Fixtures, captures, comparisons and the other tools that build the decoders run in
+    /// `xtask-gen`, so this binary stays small enough to build in seconds.
+    #[command(external_subcommand)]
+    Gen(Vec<String>),
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    match cli().cmd {
         Cmd::Codegen => codegen(&root()),
         Cmd::Licenses => licenses::run(&root(), PNPM),
         Cmd::Dev { watch } => dev(&root(), watch),
         Cmd::Check => check(&root()),
-        Cmd::Test => test(&root()),
+        Cmd::Test { step } => test(&root(), step.as_ref()),
         Cmd::Perf => perf(&root()),
         Cmd::Sanitize => sanitize(&root()),
         Cmd::Fuzz {
@@ -146,101 +133,59 @@ fn main() -> Result<()> {
             minimize,
         } => fuzz(&root(), target.as_deref(), seconds, jobs, minimize),
         Cmd::Audit => audit(&root()),
-        Cmd::Smoke => smoke(&root()),
+        Cmd::Smoke { prebuilt } => smoke(&root(), prebuilt.as_deref()),
         Cmd::Screenshots => screenshots(&root()),
-        Cmd::Fixtures => fixtures(&root()),
-        Cmd::BroadcastFixtures { out } => broadcast_fixtures::run(&out),
-        Cmd::Excerpt(args) => excerpt::run(&root(), &args),
-        Cmd::Replay(args) => replay::run(&args),
-        Cmd::NetCapture(args) => capture::run(&args),
-        Cmd::Compare { suite } => compare::run(&root(), &suite),
         Cmd::Bandplan { offline } => bandplan::run(&root(), offline),
-        Cmd::Ber { entry, out, full } => ber::run(&root(), &entry, out.as_deref(), full),
-        Cmd::DenoiseModel => denoise_model::run(&root()),
-        Cmd::Icons => icons::icons(&root()),
-        Cmd::IdentMatrix => ident_matrix::run(&root()),
-        Cmd::NixHash => nixhash::run(&root()),
-        Cmd::Dist { target } => dist(&root(), target.as_deref()),
-        Cmd::SourceDist => source_dist(&root()),
-        Cmd::Desktop { target, bundles } => desktop(&root(), target.as_deref(), bundles.as_deref()),
-        Cmd::BundledConfig { target, out } => {
-            bundled::write_desktop_config(&root(), target.as_deref(), &out)
-        }
-        Cmd::LinkCheck { path, external } => linkage::check(&path, &external),
+        Cmd::Desktop {
+            target,
+            bundles,
+            run,
+        } => desktop(&root(), target.as_deref(), bundles.as_deref(), run),
         Cmd::Release(cmd) => xtask_release::run(&root(), &cmd),
         Cmd::Mobile(args) => mobile::run(&root(), &args),
         Cmd::Ios { action } => ios::run(&root(), &action),
+        Cmd::Gen(args) => generators::run(&root(), &args),
     }
 }
 
-#[cfg(windows)]
-const PNPM: &str = "pnpm.cmd";
-#[cfg(not(windows))]
-const PNPM: &str = "pnpm";
+/// The generator commands live in `xtask-gen`, out of clap's sight here, so the help names them.
+fn command() -> clap::Command {
+    let generators = xtask_release::GEN_COMMANDS.join(", ");
+    Cli::command().after_help(format!("Generators: {generators}"))
+}
 
+fn cli() -> Cli {
+    Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|error| error.exit())
+}
+
+#[expect(clippy::expect_used)]
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask has a parent")
-        .to_path_buf()
+    xtask_release::root().expect("workspace root")
 }
 
 fn codegen(root: &Path) -> Result<()> {
-    std::fs::write(
-        root.join("web/src/generated/frame-fixtures.json"),
-        serde_json::to_string_pretty(&frame_fixtures::frames())?,
-    )
-    .context("write binary frame fixtures")?;
-    std::fs::write(
-        root.join("web/src/generated/catalog-fixture.json"),
-        serde_json::to_string_pretty(&sdrmm_wire::PatchCatalog::build())?,
-    )
-    .context("write catalog test fixture")?;
-    resolved_fixtures::write(root)?;
-    std::fs::write(
-        root.join("web/src/generated/labels.json"),
-        serde_json::to_string_pretty(&sdrmm_wire::labels::generated()?)?,
-    )
-    .context("write labels")?;
-    std::fs::write(
-        root.join("web/src/generated/limits.json"),
-        sdrmm_wire::limits::generated()?,
-    )
-    .context("write limits")?;
-    std::fs::write(
-        root.join("docs/src/wires.md"),
-        wires::page(&sdrmm_wire::PatchCatalog::build()),
-    )
-    .context("write the wires page")?;
-    let frames = root.join("web/src/generated/frame.ts");
-    std::fs::write(&frames, sdrmm_wire::typescript_frames()).context("write binary frame codec")?;
-    let spec = sdrmm_server::openapi()
-        .to_pretty_json()
-        .context("serialize OpenAPI")?;
-    let openapi_path = root.join("openapi.json");
-    std::fs::write(&openapi_path, format!("{spec}\n")).context("write openapi.json")?;
-    println!("wrote {}", openapi_path.display());
+    generators::run(root, &["codegen"])?;
+    openapi_typescript(root)
+}
 
-    let out = root.join("web/src/generated/schema.d.ts");
-    std::fs::create_dir_all(out.parent().expect("schema has a parent"))
-        .context("create generated dir")?;
+const OPENAPI: &str = "openapi.json";
+const SCHEMA: &str = "web/src/generated/schema.d.ts";
 
+fn openapi_typescript(root: &Path) -> Result<()> {
     run(
         PNPM,
         &[
             "--dir",
-            "web",
+            "codegen",
             "exec",
             "openapi-typescript",
-            openapi_path.to_str().expect("utf8 path"),
+            utf8(&root.join(OPENAPI))?,
             "-o",
-            out.to_str().expect("utf8 path"),
+            utf8(&root.join(SCHEMA))?,
             "--alphabetize",
         ],
         root,
-    )?;
-    println!("wrote {}", out.display());
-    Ok(())
+    )
 }
 
 fn dev(root: &Path, watch: bool) -> Result<()> {
@@ -419,10 +364,10 @@ impl InterruptHandler {
         let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
         action.sa_sigaction = preserve_dev_supervisor as *const () as libc::sighandler_t;
         action.sa_flags = libc::SA_RESTART;
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
 
         let mut previous = unsafe { std::mem::zeroed::<libc::sigaction>() };
-        if unsafe { libc::sigaction(libc::SIGINT, &action, &mut previous) } != 0 {
+        if unsafe { libc::sigaction(libc::SIGINT, &raw const action, &raw mut previous) } != 0 {
             return Err(std::io::Error::last_os_error()).context("install Ctrl-C handler");
         }
         Ok(Self(previous))
@@ -432,7 +377,7 @@ impl InterruptHandler {
 #[cfg(unix)]
 impl Drop for InterruptHandler {
     fn drop(&mut self) {
-        unsafe { libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut()) };
+        unsafe { libc::sigaction(libc::SIGINT, &raw const self.0, std::ptr::null_mut()) };
     }
 }
 
@@ -493,7 +438,7 @@ mod dev_tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "runs only as the child of interrupt_handler_keeps_supervisor_alive"]
     fn interrupt_handler_helper() {
         if std::env::var_os(HELPER_ENV).is_none() {
             return;
@@ -556,6 +501,26 @@ mod dev_command_tests {
     }
 
     #[test]
+    fn a_prebuilt_smoke_server_runs_against_the_media_it_unpacked() {
+        let root = tempfile::tempdir().expect("root");
+        let root = root.path();
+        let archive = root.join("archive");
+        let triple = xtask_release::media::host_triple().expect("host triple");
+        let packed = archive.join(MEDIA_DIR).join(&triple);
+        std::fs::create_dir_all(packed.join("lib")).expect("media dir");
+        std::fs::write(packed.join("sdrmm-build.txt"), "").expect("build stamp");
+        std::fs::create_dir_all(archive.join(RECORDINGS_DIR)).expect("recordings");
+        std::fs::write(archive.join(server_binary()), "").expect("server");
+
+        let server = unpack_smoke(root, &archive, &root.join("scratch")).expect("unpack");
+        let env = smoke_env(root, Some(&server)).expect("env");
+
+        let media = root.join(".media").join(triple);
+        assert!(env.contains(&("FFMPEG_DIR", media.to_string_lossy().into_owned())));
+        assert!(env.contains(&("E2E_SERVER", server.to_string_lossy().into_owned())));
+    }
+
+    #[test]
     fn backend_change_filter_accepts_only_watched_build_inputs() {
         let root = Path::new("/workspace");
         for path in [
@@ -591,30 +556,38 @@ mod dev_command_tests {
 fn check(root: &Path) -> Result<()> {
     architecture::check(root)?;
     units::check(root)?;
-    bundle::check_resources(root)?;
-    nixhash::check(root)?;
     check_toolchain_pins(root)?;
+    check_plugin_sdk_tag(root)?;
+    check_fuzz_patch(root)?;
+    comments::check(root)?;
+    size::check(root)?;
     check_windows_rs_alignment(root)?;
     check_baked_in_fixtures(root)?;
-    mobile::check(root)?;
     ios::check(root)?;
     xtask_release::changeset::check(root)?;
     run("cargo", &["fmt", "--all", "--", "--check"], root)?;
 
     ensure_web_deps(root)?;
     run(PNPM, &["--dir", "web", "exec", "biome", "ci", "."], root)?;
-    run(
-        PNPM,
-        &["--dir", "web", "exec", "oxlint", "--type-aware"],
-        root,
-    )?;
-    run(PNPM, &["--dir", "web", "exec", "tsgo", "--noEmit"], root)?;
+    run(PNPM, &["--dir", "web", "lint"], root)?;
+    run(PNPM, &["--dir", "web", "typecheck"], root)?;
     run(PNPM, &["--dir", "site", "exec", "biome", "ci", "."], root)?;
     run(PNPM, &["--dir", "site", "typecheck"], root)?;
 
     run(
         "cargo",
-        &["clippy", "--all-targets", "--", "-D", "warnings"],
+        &[
+            "clippy",
+            "--workspace",
+            "--exclude",
+            "sdrmm-desktop",
+            "--all-targets",
+            "--features",
+            generators::ALL_FEATURES,
+            "--",
+            "-D",
+            "warnings",
+        ],
         root,
     )?;
     run(
@@ -622,6 +595,12 @@ fn check(root: &Path) -> Result<()> {
         &["check", "-p", "sdrmm", "--no-default-features"],
         root,
     )?;
+    run(
+        "cargo",
+        &["check", "-p", "sdrmm", "--features", "dvsi"],
+        root,
+    )?;
+    check_fuzz_targets(root)?;
     run(
         "cargo",
         &[
@@ -635,21 +614,11 @@ fn check(root: &Path) -> Result<()> {
         root,
     )?;
 
-    web_build(root)?;
+    check_web_bundle(root)?;
 
-    codegen(root)?;
-    run(
-        "git",
-        &[
-            "diff",
-            "--exit-code",
-            "--",
-            "openapi.json",
-            "web/src/generated",
-        ],
-        root,
-    )
-    .context("codegen drift: regenerate with `cargo xtask codegen` and commit")?;
+    openapi_typescript(root)?;
+    run("git", &["diff", "--exit-code", "--", SCHEMA], root)
+        .context("codegen drift: regenerate with `cargo xtask codegen` and commit")?;
 
     licenses::run(root, PNPM)?;
     run(
@@ -660,12 +629,55 @@ fn check(root: &Path) -> Result<()> {
             "--",
             licenses::NOTICES_JSON,
             licenses::NOTICES_MARKDOWN,
+            licenses::MOBILE_NOTICES_JSON,
+            licenses::ANDROID_NOTICES,
         ],
         root,
     )
     .context("notices drift: regenerate with `cargo xtask licenses` and commit")?;
     println!("check: all gates green");
     Ok(())
+}
+
+/// The fuzz crate sits outside the workspace, so nothing else compiles it before the nightly
+/// fuzz jobs. It shares the workspace target dir to reuse the dependencies built above.
+fn check_fuzz_targets(root: &Path) -> Result<()> {
+    let target = target_dir(root);
+    run(
+        "cargo",
+        &[
+            "clippy",
+            "--manifest-path",
+            "fuzz/Cargo.toml",
+            "--target-dir",
+            utf8(&target)?,
+            "--bins",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        root,
+    )
+}
+
+/// Bundles the UI outside `web/dist`: the server's build script watches that directory, so
+/// rewriting it would rebuild the server on the next cargo command. `tsc` already ran.
+fn check_web_bundle(root: &Path) -> Result<()> {
+    let out = target_dir(root).join("web-check");
+    run(
+        PNPM,
+        &[
+            "--dir",
+            "web",
+            "exec",
+            "vite",
+            "build",
+            "--outDir",
+            utf8(&out)?,
+            "--emptyOutDir",
+        ],
+        root,
+    )
 }
 
 fn check_toolchain_pins(root: &Path) -> Result<()> {
@@ -683,7 +695,11 @@ fn check_toolchain_pins(root: &Path) -> Result<()> {
         "Dockerfile".to_string(),
         pin(&dockerfile, "pnpm@", "\n", "Dockerfile", "pnpm pin")?,
     )];
-    for rel in ["web/package.json", "site/package.json"] {
+    for rel in [
+        "web/package.json",
+        "site/package.json",
+        "codegen/package.json",
+    ] {
         pnpm.push((
             rel.to_string(),
             pin(
@@ -722,7 +738,368 @@ fn check_toolchain_pins(root: &Path) -> Result<()> {
     node.push((workers.to_string(), file(workers)?.trim().to_string()));
 
     agree("pnpm", &pnpm)?;
-    agree("the Node major", &node)
+    agree("the Node major", &node)?;
+    check_container_features(&dockerfile)?;
+    check_ndk_pin(root)?;
+    check_cef_pin(root)
+}
+
+/// The container image ships the release backends, so its `FEATURES` default is the release list.
+fn check_container_features(dockerfile: &str) -> Result<()> {
+    let features = slice_between(dockerfile, "ARG FEATURES=", "\n")
+        .context("Dockerfile declares no `ARG FEATURES=`")?;
+    let release = release_features();
+    let pins = [
+        ("release_features()".to_string(), release[2].clone()),
+        ("Dockerfile".to_string(), features.to_string()),
+    ];
+    agree("the release features", &pins)
+}
+
+const PLUGIN_DOCS: &str = "docs/develop/plugins.md";
+const PLUGIN_ABI: &str = "crates/wire/src/plugin.rs";
+
+/// The plugin quick start builds against a tagged SDK and the host loads one ABI, so the tag
+/// must build the ABI of the newest release. An ABI no release has yet is not held to it, so
+/// the change that bumps the ABI can land before its release.
+fn check_plugin_sdk_tag(root: &Path) -> Result<()> {
+    let docs = std::fs::read_to_string(root.join(PLUGIN_DOCS))
+        .with_context(|| format!("read {PLUGIN_DOCS}"))?;
+    let pins: Vec<(String, String)> = sdk_tags(&docs)
+        .into_iter()
+        .map(|tag| (PLUGIN_DOCS.to_owned(), tag.to_owned()))
+        .collect();
+    ensure!(!pins.is_empty(), "{PLUGIN_DOCS} names no SDK tag");
+    agree("the plugin SDK tag", &pins)?;
+    let pinned = &pins[0].1;
+    let newest = newest_release(root)?;
+    let (built, loaded) = (abi_at(root, pinned)?, abi_at(root, &newest)?);
+    ensure!(
+        built == loaded,
+        "{PLUGIN_DOCS} builds plugins against {pinned}, whose SDK has ABI {built}, but {newest} \
+         loads ABI {loaded} only. Point it at {newest}."
+    );
+    Ok(())
+}
+
+fn sdk_tags(docs: &str) -> Vec<&str> {
+    ["--tag ", "sdrmm_tag=", "tag = \""]
+        .into_iter()
+        .flat_map(|marker| docs.split(marker).skip(1))
+        .filter_map(|rest| {
+            rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+                .next()
+        })
+        .filter(|tag| is_release_tag(tag))
+        .collect()
+}
+
+fn is_release_tag(tag: &str) -> bool {
+    tag.strip_prefix('v').is_some_and(|version| {
+        version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+fn newest_release(root: &Path) -> Result<String> {
+    git(root, &["tag", "--list", "v*", "--sort=-v:refname"])?
+        .lines()
+        .find(|tag| is_release_tag(tag))
+        .map(str::to_owned)
+        .context("no release tag: fetch them with `git fetch --tags`")
+}
+
+fn abi_at(root: &Path, tag: &str) -> Result<u32> {
+    let spec = format!("{tag}:{PLUGIN_ABI}");
+    let source = git(root, &["show", spec.as_str()])?;
+    abi_version(&source).with_context(|| format!("{PLUGIN_ABI} at {tag} declares no ABI_VERSION"))
+}
+
+fn abi_version(source: &str) -> Option<u32> {
+    slice_between(source, "ABI_VERSION: u32 = ", ";")?
+        .parse()
+        .ok()
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .with_context(|| format!("git {}", args.join(" ")))?;
+    ensure!(
+        out.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    String::from_utf8(out.stdout).context("git output is not UTF-8")
+}
+
+#[cfg(test)]
+mod plugin_tag_tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn release(dir: &Path, tag: &str, abi: u32) {
+        let source = dir.join(PLUGIN_ABI);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(source, format!("pub const ABI_VERSION: u32 = {abi};\n")).unwrap();
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "--quiet", "-m", tag]);
+        git_in(dir, &["tag", tag]);
+    }
+
+    fn docs(dir: &Path, tag: &str) {
+        let docs = dir.join(PLUGIN_DOCS);
+        std::fs::create_dir_all(docs.parent().unwrap()).unwrap();
+        let text = format!(
+            "cargo generate --tag {tag} crates/plugin-example --define sdrmm_tag={tag}\n\
+             `sdrmm-plugin = {{ git = \"x\", tag = \"{tag}\" }}`\n"
+        );
+        std::fs::write(docs, text).unwrap();
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "--quiet"]);
+        release(dir.path(), "v1.9.0", 1);
+        release(dir.path(), "v1.10.0", 5);
+        dir
+    }
+
+    #[test]
+    fn docs_that_build_the_newest_release_abi_pass() {
+        let dir = repo();
+        docs(dir.path(), "v1.10.0");
+        check_plugin_sdk_tag(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn docs_that_build_an_older_abi_fail() {
+        let dir = repo();
+        docs(dir.path(), "v1.9.0");
+        let error = check_plugin_sdk_tag(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("ABI 1"), "{error}");
+        assert!(error.contains("v1.10.0"), "{error}");
+    }
+
+    #[test]
+    fn tags_come_from_cargo_generate_and_the_dependency_line() {
+        let text = "--tag v2.5.1 x --define sdrmm_tag=v2.5.1\ntag = \"v2.5.1\" }\n--tag <name>\n";
+        assert_eq!(sdk_tags(text), ["v2.5.1", "v2.5.1", "v2.5.1"]);
+    }
+
+    #[test]
+    fn only_plain_versions_are_releases() {
+        assert!(is_release_tag("v2.5.1"));
+        assert!(!is_release_tag("v2.5.1-rc.1"));
+        assert!(!is_release_tag("v"));
+        assert!(!is_release_tag("ios-1.0"));
+    }
+
+    #[test]
+    fn the_abi_is_read_from_the_wire_constant() {
+        assert_eq!(abi_version("pub const ABI_VERSION: u32 = 5;\n"), Some(5));
+        assert_eq!(abi_version("pub const OTHER: u32 = 5;\n"), None);
+    }
+}
+
+const FUZZ_MANIFEST: &str = "fuzz/Cargo.toml";
+
+/// The fuzz crate is a workspace of its own, so the root's `[patch]` does not reach it. It
+/// carries the same rustfft fork, or the fuzzers exercise an FFT the product does not ship.
+fn check_fuzz_patch(root: &Path) -> Result<()> {
+    let mut pins = Vec::new();
+    for rel in ["Cargo.toml", FUZZ_MANIFEST] {
+        let manifest =
+            std::fs::read_to_string(root.join(rel)).with_context(|| format!("read {rel}"))?;
+        let patch =
+            rustfft_patch(&manifest).with_context(|| format!("{rel} patches no rustfft"))?;
+        pins.push((rel.to_owned(), patch.to_owned()));
+    }
+    agree("the rustfft fork", &pins)
+}
+
+fn rustfft_patch(manifest: &str) -> Option<&str> {
+    manifest
+        .split_once("[patch.crates-io]")?
+        .1
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("rustfft "))
+}
+
+#[cfg(test)]
+mod fuzz_patch_tests {
+    use super::*;
+
+    #[test]
+    fn the_fuzz_crate_builds_the_shipped_rustfft() {
+        check_fuzz_patch(&root()).unwrap();
+    }
+
+    #[test]
+    fn the_patch_is_read_from_the_patch_table() {
+        let manifest = "[workspace.dependencies]\nrustfft = \"6\"\n\n[patch.crates-io]\n\
+                        rustfft = { git = \"x\", rev = \"a\" }\n";
+        assert_eq!(
+            rustfft_patch(manifest),
+            Some("rustfft = { git = \"x\", rev = \"a\" }")
+        );
+        assert_eq!(rustfft_patch("rustfft = \"6\"\n"), None);
+    }
+}
+
+const NIX_PACKAGE: &str = "packaging/nix/package.nix";
+
+/// Nix pins the CEF archive by hash, so a `cef` bump in Cargo.lock has to bring it along.
+fn check_cef_pin(root: &Path) -> Result<()> {
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).context("read Cargo.lock")?;
+    let nix = std::fs::read_to_string(root.join(NIX_PACKAGE))
+        .with_context(|| format!("read {NIX_PACKAGE}"))?;
+    let pinned = slice_between(&nix, "cefVersion = \"", "\"")
+        .with_context(|| format!("{NIX_PACKAGE} declares no cefVersion"))?;
+    agree(
+        "the CEF build",
+        &[
+            (
+                "Cargo.lock".to_owned(),
+                xtask_release::desktop::cef_version(&lock)?.to_owned(),
+            ),
+            (NIX_PACKAGE.to_owned(), pinned.to_owned()),
+        ],
+    )
+}
+
+const ANDROID_PROPERTIES: &str = "apps/android/gradle.properties";
+const NDK_PACKAGE_PIN: &str = "xtask/src/mobile.rs";
+const NDK_DOCS_PIN: &str = "docs/develop/phone-apps.md";
+
+fn check_ndk_pin(root: &Path) -> Result<()> {
+    let read = |rel: &str| -> Result<String> {
+        std::fs::read_to_string(root.join(rel)).with_context(|| format!("read {rel}"))
+    };
+    let declared = slice_between(&read(ANDROID_PROPERTIES)?, "sdrmm.ndkVersion=", "\n")
+        .map(str::to_owned)
+        .with_context(|| format!("{ANDROID_PROPERTIES} declares no sdrmm.ndkVersion"))?;
+    let package = slice_between(&read(NDK_PACKAGE_PIN)?, "NDK_PACKAGE: &str = \"ndk;", "\"")
+        .map(str::to_owned)
+        .with_context(|| format!("{NDK_PACKAGE_PIN} declares no NDK_PACKAGE"))?;
+
+    let mut pins = vec![
+        (ANDROID_PROPERTIES.to_owned(), declared),
+        (NDK_PACKAGE_PIN.to_owned(), package),
+    ];
+    let docs = read(NDK_DOCS_PIN)?;
+    let documented = ndk_revisions(&docs);
+    ensure!(
+        !documented.is_empty(),
+        "{NDK_DOCS_PIN} names no NDK revision, so nobody can set up a phone build"
+    );
+    pins.extend(
+        documented
+            .into_iter()
+            .map(|revision| (NDK_DOCS_PIN.to_owned(), revision)),
+    );
+    agree("the Android NDK revision", &pins)
+}
+
+fn ndk_revisions(text: &str) -> Vec<String> {
+    ["ndk;", "ndk/"]
+        .iter()
+        .flat_map(|marker| text.split(marker).skip(1))
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+        })
+        .filter(|revision| !revision.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod ndk_pin_tests {
+    use super::*;
+
+    fn tree(properties: &str, package: &str, docs: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, body) in [
+            (
+                ANDROID_PROPERTIES,
+                format!("sdrmm.ndkVersion={properties}\n"),
+            ),
+            (
+                NDK_PACKAGE_PIN,
+                format!("pub(crate) const NDK_PACKAGE: &str = \"ndk;{package}\";\n"),
+            ),
+            (NDK_DOCS_PIN, format!("sdkmanager \"ndk;{docs}\"\n")),
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_tree_pins_one_ndk_revision() {
+        check_ndk_pin(&root()).unwrap();
+    }
+
+    #[test]
+    fn the_tree_agrees_on_pnpm_and_the_node_major() {
+        check_toolchain_pins(&root()).unwrap();
+    }
+
+    #[test]
+    fn a_container_on_the_release_backends_passes() {
+        check_container_features(&format!("ARG FEATURES={}\n", release_features()[2])).unwrap();
+    }
+
+    #[test]
+    fn a_container_that_drops_a_release_backend_fails() {
+        let error = check_container_features("ARG FEATURES=soapy\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("the release features"), "{error}");
+        assert!(error.contains("Dockerfile"), "{error}");
+    }
+
+    #[test]
+    fn revisions_come_from_sdkmanager_names_and_paths() {
+        let text = "sdkmanager \"ndk;30.0.1\"\nANDROID_NDK_HOME=$HOME/ndk/30.0.1\nndk/notes\n";
+        assert_eq!(ndk_revisions(text), ["30.0.1", "30.0.1"]);
+    }
+
+    #[test]
+    fn a_revision_that_drifted_in_the_docs_fails() {
+        let dir = tree("30.0.1", "30.0.1", "29.0.1");
+        let error = check_ndk_pin(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("the Android NDK revision"), "{error}");
+        assert!(error.contains(NDK_DOCS_PIN), "{error}");
+    }
+
+    #[test]
+    fn a_revision_that_drifted_in_the_build_tooling_fails() {
+        let dir = tree("30.0.1", "28.0.1", "30.0.1");
+        let error = check_ndk_pin(dir.path()).unwrap_err().to_string();
+        assert!(error.contains(NDK_PACKAGE_PIN), "{error}");
+    }
 }
 
 fn check_windows_rs_alignment(root: &Path) -> Result<()> {
@@ -761,52 +1138,228 @@ fn locked_package<'a>(lock: &'a str, package: &str) -> Option<&'a str> {
 }
 
 fn check_baked_in_fixtures(root: &Path) -> Result<()> {
+    let tracked = tracked_files(root)?;
     let mut sources = Vec::new();
     for dir in ["crates", "apps", "xtask"] {
-        sources.extend(rust_sources(&root.join(dir))?);
+        sources.extend(sources::files(&root.join(dir), &["rs"])?);
     }
     for source in sources {
         let text = std::fs::read_to_string(&source)
             .with_context(|| format!("read {}", source.display()))?;
-        for stem in text
-            .split("include_bytes!(\"")
-            .skip(1)
-            .filter_map(|rest| rest.split_once('"').map(|(path, _)| path))
-            .filter_map(|path| path.rsplit_once("fixtures/").map(|(_, stem)| stem))
-        {
-            let rel = format!("fixtures/{stem}");
-            let tracked = Command::new("git")
-                .args(["ls-files", "--error-unmatch", "--", &rel])
-                .current_dir(root)
-                .output()
-                .context("git ls-files")?
-                .status
-                .success();
-            ensure!(
-                tracked,
-                "{} bakes in {rel}, which git does not track: the build only works where that \
-                 file was generated. Commit it with `git add -f {rel}` (and say why in \
-                 fixtures/README.md), or point the test at a fixture it generates itself.",
-                source.display()
-            );
+        for baked in baked_includes(&text) {
+            if let Some(rel) = untracked_bakes(root, &source, &baked, &tracked)?.first() {
+                bail!(
+                    "{} bakes in {rel}, which git does not track: the build only works where \
+                     that file was generated. Commit it with `git add -f {rel}` (and say why in \
+                     fixtures/README.md), or point the test at a fixture it generates itself.",
+                    source.display()
+                );
+            }
         }
     }
     Ok(())
 }
 
-fn rust_sources(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let path = entry
-            .with_context(|| format!("read {}", dir.display()))?
-            .path();
-        if path.is_dir() {
-            out.extend(rust_sources(&path)?);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
+fn tracked_files(root: &Path) -> Result<HashSet<String>> {
+    let out = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(root)
+        .output()
+        .context("git ls-files")?;
+    ensure!(
+        out.status.success(),
+        "git ls-files failed with {}",
+        out.status
+    );
+    Ok(out
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+/// A fixture a source bakes in: one literal path, or a `concat!` whose first literal names the
+/// directory and whose last literal, when it ends the call, names the file suffix.
+#[derive(Debug, PartialEq, Eq)]
+enum Baked<'a> {
+    File(&'a str),
+    Pattern { prefix: &'a str, suffix: &'a str },
+}
+
+impl Baked<'_> {
+    fn path(&self) -> &str {
+        match self {
+            Self::File(path) | Self::Pattern { prefix: path, .. } => path,
         }
     }
-    Ok(out)
+}
+
+fn baked_includes(text: &str) -> Vec<Baked<'_>> {
+    ["include_bytes!(", "include_str!("]
+        .into_iter()
+        .flat_map(|call| text.split(call).skip(1))
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            if let Some(args) = rest.strip_prefix("concat!(") {
+                concat_pattern(args)
+            } else {
+                string_literal(rest).map(Baked::File)
+            }
+        })
+        .filter(|baked| baked.path().contains("fixtures/"))
+        .collect()
+}
+
+fn concat_pattern(args: &str) -> Option<Baked<'_>> {
+    let args: Vec<&str> = args
+        .split_once(')')?
+        .0
+        .split(',')
+        .map(str::trim)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let prefix = string_literal(args.first().copied()?)?;
+    let suffix = if let [_, .., last] = args.as_slice() {
+        string_literal(last).unwrap_or_default()
+    } else {
+        ""
+    };
+    Some(Baked::Pattern { prefix, suffix })
+}
+
+fn string_literal(text: &str) -> Option<&str> {
+    Some(text.strip_prefix('"')?.split_once('"')?.0)
+}
+
+/// The root-relative paths `baked` reaches that git does not track. A pattern reaches every
+/// file in its directory that matches it, so a capture whose name `concat!` builds is caught.
+fn untracked_bakes(
+    root: &Path,
+    source: &Path,
+    baked: &Baked<'_>,
+    tracked: &HashSet<String>,
+) -> Result<Vec<String>> {
+    let (prefix, suffix) = match baked {
+        Baked::File(path) => {
+            let rel = baked_path(root, source, path);
+            if tracked.contains(&rel) {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![rel]);
+        }
+        Baked::Pattern { prefix, suffix } => (*prefix, *suffix),
+    };
+    let (dir, stem) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+    let dir_rel = baked_path(root, source, dir);
+    let entries = match std::fs::read_dir(root.join(&dir_rel)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {dir_rel}")),
+    };
+    let mut untracked = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {dir_rel}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{dir_rel}/{name}");
+        if name.starts_with(stem)
+            && name.ends_with(suffix)
+            && entry.path().is_file()
+            && !tracked.contains(&rel)
+        {
+            untracked.push(rel);
+        }
+    }
+    untracked.sort();
+    Ok(untracked)
+}
+
+/// Where an `include_bytes!` path from `source` lands, relative to `root`, so a fixture
+/// beside its test is checked where it lives and not under the root `fixtures/`.
+fn baked_path(root: &Path, source: &Path, included: &str) -> String {
+    let mut parts: Vec<String> = source
+        .parent()
+        .and_then(|dir| dir.strip_prefix(root).ok())
+        .map_or_default(|dir| {
+            dir.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        });
+    for part in included.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name.to_owned()),
+        }
+    }
+    parts.join("/")
+}
+
+#[cfg(test)]
+mod baked_tests {
+    use super::*;
+
+    #[test]
+    fn baked_path_resolves_from_the_source() {
+        let root = Path::new("/repo");
+        let source = root.join("crates/dsp/src/audio/speech/tests.rs");
+        assert_eq!(
+            baked_path(root, &source, "fixtures/tiny.bin"),
+            "crates/dsp/src/audio/speech/fixtures/tiny.bin"
+        );
+        assert_eq!(
+            baked_path(root, &source, "../../../../../fixtures/dab/a.bin"),
+            "fixtures/dab/a.bin"
+        );
+    }
+
+    #[test]
+    fn baked_includes_read_both_macros_and_concat_built_names() {
+        let text = "include_str!(\"../fixtures/a.txt\")\n\
+                    include_bytes!(\n    \"../fixtures/b.bin\"\n)\n\
+                    include_bytes!(concat!(\n    \"../fixtures/ism/\",\n\
+                    $stem,\n    \".sigmf-data\"\n))\n\
+                    include_bytes!(concat!(env!(\"OUT_DIR\"), \"/fixtures/x.gz\"))\n\
+                    include_str!(\"data.json\")";
+        assert_eq!(
+            baked_includes(text),
+            vec![
+                Baked::File("../fixtures/b.bin"),
+                Baked::Pattern {
+                    prefix: "../fixtures/ism/",
+                    suffix: ".sigmf-data",
+                },
+                Baked::File("../fixtures/a.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_untracked_capture_a_concat_path_reaches_is_caught() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let captures = root.join("fixtures/ism");
+        std::fs::create_dir_all(&captures)?;
+        for name in ["a.sigmf-data", "b.sigmf-data", "README.md"] {
+            std::fs::write(captures.join(name), "")?;
+        }
+        let tracked = HashSet::from(["fixtures/ism/a.sigmf-data".to_owned()]);
+        let source = root.join("crates/x/src/tests.rs");
+        let pattern = Baked::Pattern {
+            prefix: "../../../fixtures/ism/",
+            suffix: ".sigmf-data",
+        };
+        assert_eq!(
+            untracked_bakes(root, &source, &pattern, &tracked)?,
+            vec!["fixtures/ism/b.sigmf-data"]
+        );
+        let committed = Baked::File("../../../fixtures/ism/a.sigmf-data");
+        let listed = untracked_bakes(root, &source, &committed, &tracked)?;
+        assert!(listed.is_empty());
+        Ok(())
+    }
 }
 
 fn slice_between<'a>(haystack: &'a str, open: &str, close: &str) -> Option<&'a str> {
@@ -825,388 +1378,61 @@ fn agree(what: &str, pins: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
-/// Tests, smoke runs and screenshots must not reach whatever SoapySDR a developer has
+/// Tests, smoke runs and screenshots must not reach whatever `SoapySDR` a developer has
 /// installed, so they are pointed at a library that cannot exist and find none.
 const NO_SOAPY_RUNTIME: (&str, &str) = ("SDRMM_SOAPY_LIBRARY", "/nonexistent/libSoapySDR");
 const NO_SOAPY_TARGET: &str = "target/no-soapy";
 
-fn release_features() -> [String; 3] {
-    [
-        "--no-default-features".to_string(),
-        "--features".to_string(),
-        "soapy,sdrplay,rtlsdr,hackrf,airspy,airspyhf,funcube,espsdr,ad936x,net-client,gpu-fft"
-            .to_string(),
-    ]
-}
-
-fn web_build(root: &Path) -> Result<()> {
-    ensure_web_deps(root)?;
-    run(PNPM, &["--dir", "web", "build"], root)
-}
-
-fn assert_web_dist(root: &Path) -> Result<()> {
-    let index = root.join("web/dist/index.html");
-    ensure!(
-        index.exists(),
-        "{} is missing after the web build: the artifact would embed an empty UI",
-        index.display()
-    );
-    Ok(())
-}
-
-fn dist(root: &Path, target: Option<&str>) -> Result<()> {
-    web_build(root)?;
-    assert_web_dist(root)?;
+fn desktop(root: &Path, target: Option<&str>, bundles: Option<&str>, run: bool) -> Result<()> {
+    if run {
+        return xtask_release::desktop::run(root);
+    }
+    if let Some(bundles) = bundles {
+        return xtask_release::desktop::package(root, target, bundles);
+    }
     ensure_target(root, target)?;
-
-    let features = release_features();
-    let mut args = vec![
-        "build",
-        "--release",
-        "--locked",
-        "-p",
-        "sdrmm",
-        &features[0],
-        &features[1],
-        &features[2],
-    ];
-    if let Some(triple) = target {
-        args.push("--target");
-        args.push(triple);
-    }
-    run_against_media(&args, root, media_dir(root, target)?.as_deref())?;
-
-    let triple = match target {
-        Some(triple) => triple.to_string(),
-        None => host_triple()?,
-    };
-    let windows = triple.contains("windows");
-    let exe = if windows { "sdrmm.exe" } else { "sdrmm" };
-    let built = match target {
-        Some(triple) => root.join("target").join(triple).join("release").join(exe),
-        None => root.join("target").join("release").join(exe),
-    };
-
-    let out = root.join("dist");
-    let name = format!("sdrmm-{}-{triple}", env!("CARGO_PKG_VERSION"));
-    let staged = out.join(&name);
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)
-            .with_context(|| format!("cannot clear {}", staged.display()))?;
-    }
-    std::fs::create_dir_all(&staged)
-        .with_context(|| format!("cannot create {}", staged.display()))?;
-
-    std::fs::copy(&built, staged.join(exe))
-        .with_context(|| format!("cannot stage {}", built.display()))?;
-    bundled::stage(&bundled::libraries(root, target)?, &staged)?;
-    for doc in ["README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"] {
-        std::fs::copy(root.join(doc), staged.join(doc))
-            .with_context(|| format!("cannot stage {doc}"))?;
-    }
-
-    if triple.contains("linux") {
-        run(
-            "strip",
-            &[staged.join(exe).to_str().expect("utf8 path")],
-            root,
-        )?;
-    }
-
-    let archive = archive(root, &out, &name, windows)?;
-    println!("dist: {}", archive.display());
-    Ok(())
-}
-
-fn source_dist(root: &Path) -> Result<()> {
-    web_build(root)?;
-    assert_web_dist(root)?;
-
-    let out = root.join("dist");
-    let name = format!("sdrmm-{}-src", env!("CARGO_PKG_VERSION"));
-    let staged = out.join(&name);
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)
-            .with_context(|| format!("cannot clear {}", staged.display()))?;
-    }
-    std::fs::create_dir_all(&staged)
-        .with_context(|| format!("cannot create {}", staged.display()))?;
-
-    let tar = out.join(format!("{name}.tar"));
-    run(
-        "git",
-        &[
-            "archive",
-            "--format=tar",
-            "--output",
-            tar.to_str().expect("utf8 path"),
-            "HEAD",
-        ],
-        root,
-    )?;
-    run(
-        "tar",
-        &[
-            "-xf",
-            tar.to_str().expect("utf8 path"),
-            "-C",
-            staged.to_str().expect("utf8 path"),
-        ],
-        root,
-    )?;
-    std::fs::remove_file(&tar).with_context(|| format!("cannot clear {}", tar.display()))?;
-
-    // The stamped manifests and the built UI are what the commit cannot carry: one names the
-    // release, the other is embedded by `crates/server` at compile time.
-    for manifest in ["Cargo.toml", "Cargo.lock"] {
-        std::fs::copy(root.join(manifest), staged.join(manifest))
-            .with_context(|| format!("cannot stage {manifest}"))?;
-    }
-    copy_tree(&root.join("web/dist"), &staged.join("web/dist"))?;
-
-    let archive = archive(root, &out, &name, false)?;
-    println!("source dist: {}", archive.display());
-    Ok(())
-}
-
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("cannot create {}", to.display()))?;
-    for entry in
-        std::fs::read_dir(from).with_context(|| format!("cannot read {}", from.display()))?
-    {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)
-                .with_context(|| format!("cannot copy {}", entry.path().display()))?;
-        }
-    }
-    Ok(())
-}
-
-fn archive(root: &Path, out: &Path, name: &str, windows: bool) -> Result<PathBuf> {
-    let ext = if windows { "zip" } else { "tar.gz" };
-    let path = out.join(format!("{name}.{ext}"));
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).with_context(|| format!("replace {}", path.display())),
-    }
-
-    if windows {
-        run(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
-                     [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}', \
-                     [System.IO.Compression.CompressionLevel]::Optimal, $true)",
-                    out.join(name).display(),
-                    path.display()
-                ),
-            ],
-            root,
-        )?;
-    } else {
-        run_with_env(
-            "tar",
-            &[
-                "-C",
-                out.to_str().expect("utf8 path"),
-                "-czf",
-                path.to_str().expect("utf8 path"),
-                name,
-            ],
-            root,
-            &[("COPYFILE_DISABLE", "1")],
-        )?;
-    }
-    Ok(path)
-}
-
-fn ensure_target(root: &Path, target: Option<&str>) -> Result<()> {
-    let Some(triple) = target else {
-        return Ok(());
-    };
-    if triple == host_triple()? {
-        return Ok(());
-    }
-    run("rustup", &["target", "add", triple], root)
-}
-
-fn host_triple() -> Result<String> {
-    let out = Command::new("rustc")
-        .arg("-vV")
-        .output()
-        .context("failed to spawn `rustc`")?;
-    ensure!(out.status.success(), "`rustc -vV` failed");
-    let stdout = String::from_utf8(out.stdout).context("`rustc -vV` printed non-utf8")?;
-    stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .map(str::to_string)
-        .context("`rustc -vV` printed no host line")
-}
-
-// Every codec build lands in its own `.media/<triple>`, so a cross build has to be pointed at the
-// tree for the target rather than the one the host happens to have.
-fn media_dir(root: &Path, target: Option<&str>) -> Result<Option<PathBuf>> {
-    let triple = target.map(str::to_owned).map_or_else(host_triple, Ok)?;
-    let dir = root.join(".media").join(triple);
-    Ok(dir.join("sdrmm-build.txt").is_file().then_some(dir))
-}
-
-const WINDOWS_LIBCLANG_RELOAD_ATTEMPTS: usize = 3;
-
-fn run_against_media(args: &[&str], cwd: &Path, media: Option<&Path>) -> Result<()> {
-    let attempts = if cfg!(windows) {
-        WINDOWS_LIBCLANG_RELOAD_ATTEMPTS
-    } else {
-        1
-    };
-    retry(attempts, || match media {
-        Some(dir) => {
-            let env = media_env(dir);
-            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            run_with_env("cargo", args, cwd, &env)
-        }
-        None => run("cargo", args, cwd),
-    })
-}
-
-const LIBRARY_PATH_VAR: Option<&str> = if cfg!(target_os = "linux") {
-    Some("LD_LIBRARY_PATH")
-} else if cfg!(target_os = "macos") {
-    Some("DYLD_LIBRARY_PATH")
-} else {
-    None
-};
-
-fn media_env(dir: &Path) -> Vec<(&'static str, String)> {
-    let mut env = vec![("FFMPEG_DIR", dir.to_string_lossy().into_owned())];
-    if let Some(var) = LIBRARY_PATH_VAR {
-        env.push((var, library_path(var, dir)));
-    }
-    env
-}
-
-fn library_path(var: &str, media: &Path) -> String {
-    let lib = media.join("lib").to_string_lossy().into_owned();
-    match std::env::var(var) {
-        Ok(existing) if !existing.is_empty() => format!("{lib}:{existing}"),
-        _ => lib,
-    }
-}
-
-fn retry(attempts: usize, mut run: impl FnMut() -> Result<()>) -> Result<()> {
-    let mut outcome = run();
-    for attempt in 2..=attempts {
-        if outcome.is_ok() {
-            break;
-        }
-        println!("retrying after ffmpeg-sys build script crash ({attempt}/{attempts})");
-        outcome = run();
-    }
-    outcome
-}
-
-#[cfg(test)]
-mod retry_tests {
-    use super::*;
-
-    #[test]
-    fn retries_until_success() {
-        let mut calls = 0;
-        let outcome = retry(3, || {
-            calls += 1;
-            if calls < 3 { bail!("crash") } else { Ok(()) }
-        });
-        assert!(outcome.is_ok());
-        assert_eq!(calls, 3);
-    }
-
-    #[test]
-    fn gives_up_after_attempts() {
-        let mut calls = 0;
-        let outcome = retry(2, || {
-            calls += 1;
-            bail!("crash")
-        });
-        assert!(outcome.is_err());
-        assert_eq!(calls, 2);
-    }
-}
-
-fn desktop(root: &Path, target: Option<&str>, bundles: Option<&str>) -> Result<()> {
-    ensure_target(root, target)?;
-    let features = release_features();
+    let cef = xtask_release::desktop::cef_path(root);
     let media = media_dir(root, target)?;
+    let mut env = vec![("CEF_PATH", utf8(&cef)?.to_owned())];
+    desktop_cargo(
+        root,
+        &["clippy", "--all-targets"],
+        target,
+        media.as_deref(),
+        &env,
+    )?;
+    let triple = target.map_or_else(xtask_release::media::host_triple, |t| Ok(t.to_owned()))?;
+    let media_lib: Vec<PathBuf> = media.iter().map(|dir| dir.join("lib")).collect();
+    env.extend(xtask_release::desktop::cef_loader_path(
+        root, &triple, &media_lib,
+    )?);
+    desktop_cargo(root, &["test"], target, media.as_deref(), &env)
+}
 
-    let Some(bundles) = bundles else {
-        let mut args = vec![
-            "clippy",
-            "-p",
-            "sdrmm-desktop",
-            "--all-targets",
-            &features[0],
-            &features[1],
-            &features[2],
-        ];
-        if let Some(triple) = target {
-            args.push("--target");
-            args.push(triple);
-        }
-        args.extend(["--", "-D", "warnings"]);
-        return run_against_media(&args, root, media.as_deref());
-    };
-
-    web_build(root)?;
-    assert_web_dist(root)?;
-    bundle::check_resources(root)?;
-
-    let installed = Command::new("cargo")
-        .args(["tauri", "--version"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    ensure!(
-        installed,
-        "the Tauri CLI is missing: `cargo install --locked tauri-cli`"
-    );
-    let bundled_config = bundled::desktop_config_for(root, target)?;
-    let unsigned = std::env::var_os("TAURI_SIGNING_PRIVATE_KEY").is_none();
-    if unsigned {
-        println!(
-            "note: TAURI_SIGNING_PRIVATE_KEY is unset: bundling unsigned, so these installers \
-             cannot be served to the updater."
-        );
-    }
-    let mut args = vec![
-        "tauri",
-        "build",
-        "--config",
-        &bundled_config,
-        "--bundles",
-        bundles,
-        "--",
+fn desktop_cargo(
+    root: &Path,
+    step: &[&str],
+    target: Option<&str>,
+    media: Option<&Path>,
+    env: &[(&str, String)],
+) -> Result<()> {
+    let features = release_features();
+    let mut args = step.to_vec();
+    args.extend([
+        "-p",
+        "sdrmm-desktop",
         &features[0],
         &features[1],
         &features[2],
-    ];
+    ]);
     if let Some(triple) = target {
-        args.insert(2, "--target");
-        args.insert(3, triple);
+        args.extend(["--target", triple]);
     }
-    if unsigned {
-        args.insert(2, "--no-sign");
+    if step[0] == "clippy" {
+        args.extend(["--", "-D", "warnings"]);
     }
-    run_against_media(&args, &root.join("apps/desktop"), media.as_deref())
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    xtask_release::media::run_against_media_with(&args, root, media, &env)
 }
 
 fn perf(root: &Path) -> Result<()> {
@@ -1218,7 +1444,8 @@ fn perf(root: &Path) -> Result<()> {
             "sdrmm-dsp",
             "--release",
             "--test",
-            "performance",
+            "integration",
+            "performance::",
         ],
         root,
     )?;
@@ -1230,7 +1457,8 @@ fn perf(root: &Path) -> Result<()> {
             "sdrmm-channels",
             "--release",
             "--test",
-            "channel_perf",
+            "integration",
+            "channel_perf::",
             "--",
             "--include-ignored",
             "--skip",
@@ -1279,30 +1507,276 @@ mod perf_tests {
     }
 }
 
-fn test(root: &Path) -> Result<()> {
+/// CI splits the run so one runner builds and the others each run a slice of what it built.
+#[derive(Subcommand)]
+enum TestStep {
+    /// Build every test, synthesize the fixtures and pack both into DIR.
+    Archive { dir: PathBuf },
+    /// Run one slice, such as `slice:2/4`, of what `archive` packed into DIR.
+    Shard {
+        dir: PathBuf,
+        #[arg(long)]
+        partition: String,
+    },
+    /// Run the web and site tests only.
+    Web,
+}
+
+const TEST_ARCHIVE: &str = "tests.tar.zst";
+/// Names the directory of prebuilt example plugins to the plugin tests.
+const EXAMPLE_PLUGINS: &str = "SDRMM_EXAMPLE_PLUGINS";
+const EXAMPLE_PLUGINS_DIR: &str = "example-plugins";
+const MEDIA_DIR: &str = "media";
+const RECORDINGS_DIR: &str = "recordings";
+/// The desktop app links Chromium, which only `cargo xtask desktop` fetches and tests against.
+const TEST_TARGETS: [&str; 8] = [
+    "--workspace",
+    "--exclude",
+    "sdrmm-desktop",
+    "--features",
+    generators::ALL_FEATURES,
+    "--lib",
+    "--bins",
+    "--tests",
+];
+
+/// Runs every workspace crate under nextest, which schedules all test binaries into one pool
+/// rather than running them one at a time. The synthesized `SigMF` pairs come first because they
+/// are never committed, so the tests that read them off disk have nothing to read until the
+/// generator has run. The generator is built in the same cargo run as the tests: on its own,
+/// cargo would resolve its features apart from theirs and compile the workspace twice. Benches
+/// stay out rather than arriving with `--all-targets`: a `harness = false` target cannot answer
+/// `--list`, and `cargo xtask check` clippies them.
+fn test(root: &Path, step: Option<&TestStep>) -> Result<()> {
+    match step {
+        None => {
+            build_tests(root)?;
+            with_env(&generator(root), &["fixtures"], root, &test_env(root)?)?;
+            let plugins = target_dir(root).join(EXAMPLE_PLUGINS_DIR);
+            build_example_plugins(root, &plugins)?;
+            nextest(root, &TEST_TARGETS, &plugins)?;
+            web_tests(root)
+        }
+        Some(TestStep::Archive { dir }) => archive_tests(root, dir),
+        Some(TestStep::Shard { dir, partition }) => shard_tests(root, dir, partition),
+        Some(TestStep::Web) => web_tests(root),
+    }
+}
+
+fn test_env(root: &Path) -> Result<Vec<(&'static str, String)>> {
+    let mut env = media_dir(root, None)?.map_or_default(|dir| media_env(&dir));
+    env.push((NO_SOAPY_RUNTIME.0, NO_SOAPY_RUNTIME.1.to_owned()));
+    Ok(env)
+}
+
+fn with_env(
+    program: &str,
+    args: &[&str],
+    root: &Path,
+    env: &[(&'static str, String)],
+) -> Result<()> {
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    run_with_env(program, args, root, &env)
+}
+
+fn build_tests(root: &Path) -> Result<()> {
     ensure_tool("nextest", "cargo-nextest")?;
-    // The synthesized SigMF pairs are never committed, so the tests that read them off disk have
-    // nothing to read until the generator has run.
-    fixtures(root)?;
-    // `cargo test` runs one test binary at a time; nextest schedules all of them into a single
-    // pool, which is worth minutes here because most of the 48 binaries hold only a few tests.
-    // Benches are excluded rather than covered by `--all-targets`: `harness = false` targets do
-    // not answer `--list`. `cargo xtask check` still clippies them.
-    let media = media_dir(root, None)?
-        .map(|dir| media_env(&dir))
-        .unwrap_or_default();
-    let mut env: Vec<(&str, &str)> = media.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    env.push(NO_SOAPY_RUNTIME);
-    run_with_env(
+    let mut args = vec!["build"];
+    args.extend(TEST_TARGETS);
+    with_env("cargo", &args, root, &test_env(root)?)
+}
+
+fn target_dir(root: &Path) -> PathBuf {
+    let configured = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    resolve_target_dir(root, configured)
+}
+
+/// Cargo runs in the workspace root, so a relative `CARGO_TARGET_DIR` is read from there.
+fn resolve_target_dir(root: &Path, configured: Option<PathBuf>) -> PathBuf {
+    match configured {
+        Some(dir) if dir.is_absolute() => dir,
+        Some(dir) => root.join(dir),
+        None => root.join("target"),
+    }
+}
+
+#[cfg(test)]
+mod target_dir_tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_target_dir_is_read_from_the_workspace_root() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            resolve_target_dir(root, Some(PathBuf::from("tgt"))),
+            PathBuf::from("/repo/tgt")
+        );
+        assert_eq!(
+            resolve_target_dir(root, Some(PathBuf::from("/elsewhere"))),
+            PathBuf::from("/elsewhere")
+        );
+        assert_eq!(
+            resolve_target_dir(root, None),
+            PathBuf::from("/repo/target")
+        );
+    }
+}
+
+fn generator(root: &Path) -> String {
+    target_dir(root)
+        .join("debug")
+        .join(format!("xtask-gen{}", std::env::consts::EXE_SUFFIX))
+        .display()
+        .to_string()
+}
+
+fn nextest(root: &Path, extra: &[&str], plugins: &Path) -> Result<()> {
+    let mut args = vec!["nextest", "run"];
+    args.extend(extra);
+    let mut env = test_env(root)?;
+    env.push((EXAMPLE_PLUGINS, utf8(plugins)?.to_owned()));
+    with_env("cargo", &args, root, &env)
+}
+
+/// Builds the WASM example plugin and copies it, with the device example `build_tests` linked,
+/// into `out`. Every test process loads these rather than running cargo on its own.
+fn build_example_plugins(root: &Path, out: &Path) -> Result<()> {
+    let wasm = "wasm32-unknown-unknown";
+    run(
         "cargo",
-        &["nextest", "run", "--lib", "--bins", "--tests"],
+        &[
+            "build",
+            "-p",
+            "sdrmm-plugin-example",
+            "--target",
+            wasm,
+            "--release",
+        ],
         root,
-        &env,
     )?;
+    let target = target_dir(root);
+    place(
+        &target.join(wasm).join("release/sdrmm_plugin_example.wasm"),
+        &out.join("wasm"),
+    )?;
+    let device = format!(
+        "{}sdrmm_device_plugin_example.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    );
+    place(&target.join("debug").join(device), &out.join("device"))
+}
+
+fn place(file: &Path, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let name = file.file_name().context("artifact without a name")?;
+    std::fs::copy(file, dir.join(name)).with_context(|| format!("copy {}", file.display()))?;
+    Ok(())
+}
+
+/// Packs beside the tests all that the shards and the smoke run would otherwise compile: xtask,
+/// the server with the web UI inside, the media libraries, the example plugins and the fixtures.
+fn archive_tests(root: &Path, dir: &Path) -> Result<()> {
+    ensure_web_deps(root)?;
+    run(PNPM, &["--dir", "web", "build"], root)?;
+    build_tests(root)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    build_example_plugins(root, &dir.join(EXAMPLE_PLUGINS_DIR))?;
+    pack_runtime(root, dir)?;
+    for (command, out) in [
+        ("fixtures", "fixtures"),
+        ("broadcast-fixtures", RECORDINGS_DIR),
+    ] {
+        with_env(
+            &generator(root),
+            &[command, "--out", utf8(&dir.join(out))?],
+            root,
+            &test_env(root)?,
+        )?;
+    }
+    let mut args = vec!["nextest", "archive", "--archive-file"];
+    let file = dir.join(TEST_ARCHIVE);
+    args.push(utf8(&file)?);
+    args.extend(TEST_TARGETS);
+    with_env("cargo", &args, root, &test_env(root)?)
+}
+
+fn pack_runtime(root: &Path, dir: &Path) -> Result<()> {
+    let built = target_dir(root).join("debug");
+    place(&built.join(xtask_binary()), dir)?;
+    place(&built.join(server_binary()), dir)?;
+    if let Some(media) = media_dir(root, None)? {
+        let name = media
+            .file_name()
+            .context("media directory without a name")?;
+        copy_tree(&media, &dir.join(MEDIA_DIR).join(name))?;
+    }
+    Ok(())
+}
+
+/// The workspace test build relinks xtask, so the running binary's own path may already be gone.
+fn xtask_binary() -> String {
+    format!("xtask{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn server_binary() -> String {
+    format!("sdrmm{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Puts the media libraries `archive` packed where `media_dir` looks for them.
+fn restore_media(root: &Path, dir: &Path) -> Result<()> {
+    let packed = dir.join(MEDIA_DIR);
+    if packed.is_dir() {
+        copy_tree(&packed, &root.join(".media"))?;
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("create {}", to.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let path = entry.context("read directory entry")?.path();
+        let target = to.join(path.file_name().context("entry without a name")?);
+        if path.is_dir() {
+            copy_tree(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).with_context(|| format!("copy {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn shard_tests(root: &Path, dir: &Path, partition: &str) -> Result<()> {
+    ensure_tool("nextest", "cargo-nextest")?;
+    restore_media(root, dir)?;
+    let fixtures = root.join("fixtures");
+    for entry in std::fs::read_dir(dir.join("fixtures"))
+        .with_context(|| format!("read {}", dir.display()))?
+    {
+        let from = entry.context("read archived fixture")?.path();
+        let name = from.file_name().context("fixture without a name")?;
+        std::fs::copy(&from, fixtures.join(name))
+            .with_context(|| format!("restore {}", from.display()))?;
+    }
+    let file = dir.join(TEST_ARCHIVE);
+    nextest(
+        root,
+        &[
+            "--archive-file",
+            utf8(&file)?,
+            "--workspace-remap",
+            utf8(root)?,
+            "--partition",
+            partition,
+        ],
+        &root.join(dir).join(EXAMPLE_PLUGINS_DIR),
+    )
+}
+
+fn web_tests(root: &Path) -> Result<()> {
     ensure_web_deps(root)?;
     run(PNPM, &["--dir", "web", "test"], root)?;
-    run(PNPM, &["--dir", "site", "test"], root)?;
-    Ok(())
+    run(PNPM, &["--dir", "site", "test"], root)
 }
 
 fn ensure_tool(subcommand: &str, crate_name: &str) -> Result<()> {
@@ -1351,8 +1825,8 @@ fn clang_runtime_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-// Rust links its own AddressSanitizer runtime through `-Zsanitizer`, but has no flag for
-// UndefinedBehaviorSanitizer, and `-nodefaultlibs` keeps clang from adding one at link time.
+/// Rust links its own `AddressSanitizer` runtime through `-Zsanitizer`, but has no flag for
+/// `UndefinedBehaviorSanitizer`, and `-nodefaultlibs` keeps clang from adding one at link time.
 fn ubsan_runtime(dir: &Path, target: &str) -> Result<PathBuf> {
     let arch = target.split('-').next().unwrap_or_default();
     let names = if cfg!(target_os = "macos") {
@@ -1377,8 +1851,15 @@ fn ubsan_runtime(dir: &Path, target: &str) -> Result<PathBuf> {
         })
 }
 
+/// The wall-clock gates read this and stop holding the decoders to real time, because
+/// instrumentation costs several times the runtime. Every other assertion still runs.
 const SANITIZED_CFG: &str = "--cfg=sanitized";
 const NIGHTLY: &str = "+nightly";
+
+/// The version-mismatch guard is off because Apple's clang emits a check that only its own
+/// runtime answers, and the sanitized build links Rust's.
+const ADDRESS_SANITIZER_CFLAGS: &str =
+    "-fsanitize=address -mllvm -asan-guard-against-version-mismatch=0 -fno-omit-frame-pointer -g";
 
 fn encoded_rustflags(flags: &[String]) -> String {
     flags.join("\u{1f}")
@@ -1398,10 +1879,7 @@ fn sanitize(root: &Path) -> Result<()> {
         "--lib",
     ];
 
-    // Instrumentation costs several times the runtime, so the wall-clock gates read this and
-    // stop holding the decoders to real time; every other assertion still runs.
     let address = encoded_rustflags(&["-Zsanitizer=address".to_owned(), SANITIZED_CFG.to_owned()]);
-    // Apple's clang emits a version check its own runtime answers; the Rust runtime does not.
     run_with_env(
         "cargo",
         &args,
@@ -1409,11 +1887,7 @@ fn sanitize(root: &Path) -> Result<()> {
         &[
             ("CARGO_TARGET_DIR", "target/sanitize-address"),
             ("CC", "clang"),
-            (
-                "CFLAGS",
-                "-fsanitize=address -mllvm -asan-guard-against-version-mismatch=0 \
-                 -fno-omit-frame-pointer -g",
-            ),
+            ("CFLAGS", ADDRESS_SANITIZER_CFLAGS),
             ("CARGO_ENCODED_RUSTFLAGS", &address),
         ],
     )?;
@@ -1439,7 +1913,18 @@ fn sanitize(root: &Path) -> Result<()> {
     )
 }
 
-const FUZZ_TARGETS: [&str; 3] = ["channel_chain", "channel_settings", "dv_voice"];
+const FUZZ_TARGETS: [&str; 9] = [
+    "channel_chain",
+    "channel_settings",
+    "cps_image",
+    "dv_voice",
+    "iqlink_header",
+    "media_bitstream",
+    "net_radio_proto",
+    "recorder_import",
+    "workspace_import",
+];
+const FUZZ_MEMORY_MB: u32 = 8_192;
 
 fn fuzz_targets(target: Option<&str>) -> Result<Vec<&str>> {
     let Some(name) = target else {
@@ -1453,32 +1938,54 @@ fn fuzz_targets(target: Option<&str>) -> Result<Vec<&str>> {
     Ok(vec![name])
 }
 
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_targets_are_the_bins_of_the_fuzz_crate() {
+        let path = root().join("fuzz/Cargo.toml");
+        let manifest = std::fs::read_to_string(path).expect("fuzz manifest");
+        let bins: Vec<&str> = manifest
+            .split("[[bin]]")
+            .skip(1)
+            .filter_map(|bin| slice_between(bin, "name = \"", "\""))
+            .collect();
+        assert_eq!(bins, FUZZ_TARGETS);
+    }
+}
+
+/// Fuzzes on the host triple: cargo-fuzz otherwise defaults to the triple its own binary was
+/// built for, and the prebuilt one is a musl static build that no sanitizer can link against.
+/// The memory budget is split across workers because each holds its own copy of the corpus and
+/// of the target's state, so the runner's memory caps it rather than any one input. The targets
+/// link the media libraries, so they run in the tests' environment.
 fn fuzz(root: &Path, target: Option<&str>, seconds: u64, jobs: u8, minimize: bool) -> Result<()> {
     ensure_tool("fuzz", "cargo-fuzz")?;
-    // cargo-fuzz defaults to the triple its own binary was built for, and the prebuilt one is a
-    // musl static build: a target no sanitizer can link against. The host is what we fuzz.
+    generators::run(root, &["fuzz-seeds"])?;
     let host = host_target()?;
     let budget = format!("-max_total_time={seconds}");
     let workers = jobs.to_string();
-    // Each worker holds its own copy of the corpus and the target's own state, so the runner's
-    // memory is what caps this rather than any one input.
-    let rss = format!("-rss_limit_mb={}", 8_192 / u32::from(jobs.max(1)));
+    let rss = format!("-rss_limit_mb={}", FUZZ_MEMORY_MB / u32::from(jobs.max(1)));
+    let env = test_env(root)?;
     for name in fuzz_targets(target)? {
         if minimize {
-            run(
+            with_env(
                 "cargo",
                 &[NIGHTLY, "fuzz", "cmin", "--target", &host, name],
                 root,
+                &env,
             )?;
             continue;
         }
-        run(
+        with_env(
             "cargo",
             &[
                 NIGHTLY, "fuzz", "run", "--target", &host, "--jobs", &workers, name, "--", &budget,
                 &rss,
             ],
             root,
+            &env,
         )?;
     }
     Ok(())
@@ -1489,21 +1996,47 @@ fn audit(root: &Path) -> Result<()> {
     run("cargo", &["deny", "check", "advisories"], root)
 }
 
-// Playwright starts the server with `cargo run -p sdrmm` under a fixed webServer timeout, and that
-// binary pulls in the hardware and GPU features nothing else in the gate builds: a cold cache
-// turns the launch into a full rebuild and the timeout fires before the port opens.
+/// Playwright starts the server with `cargo run -p sdrmm` under a fixed webServer timeout, and
+/// that binary pulls in the hardware and GPU features nothing else in the gate builds: a cold
+/// cache turns the launch into a full rebuild and the timeout fires before the port opens.
 fn build_smoke_server(root: &Path) -> Result<()> {
     run("cargo", &["build", "-p", "sdrmm"], root)
 }
 
-fn smoke(root: &Path) -> Result<()> {
+fn smoke(root: &Path, prebuilt: Option<&Path>) -> Result<()> {
     ensure_web_deps(root)?;
-    run_with_env(
+    let scratch = root.join("web/.e2e-tmp");
+    if scratch.exists() {
+        std::fs::remove_dir_all(&scratch)
+            .with_context(|| format!("remove {}", scratch.display()))?;
+    }
+    let recordings = scratch.join(RECORDINGS_DIR);
+    let server = if let Some(dir) = prebuilt {
+        Some(unpack_smoke(root, &root.join(dir), &recordings)?)
+    } else {
+        build_smoke(root, &recordings)?;
+        None
+    };
+    with_env(
         PNPM,
-        &["--dir", "web", "build"],
+        &["--dir", "web", "exec", "playwright", "test"],
         root,
-        &[("VITE_ENABLE_SYNTHETIC_DEVICES", "true")],
-    )?;
+        &smoke_env(root, server.as_deref())?,
+    )
+}
+
+/// Read only once `unpack_smoke` has restored the media libraries, or the server cannot load them.
+fn smoke_env(root: &Path, server: Option<&Path>) -> Result<Vec<(&'static str, String)>> {
+    let mut env = test_env(root)?;
+    env.push(("E2E_PREBUILT", "1".to_owned()));
+    if let Some(server) = server {
+        env.push(("E2E_SERVER", utf8(server)?.to_owned()));
+    }
+    Ok(env)
+}
+
+fn build_smoke(root: &Path, recordings: &Path) -> Result<()> {
+    run(PNPM, &["--dir", "web", "build"], root)?;
     run(
         "cargo",
         &[
@@ -1516,18 +2049,27 @@ fn smoke(root: &Path) -> Result<()> {
         ],
         root,
     )?;
-    let scratch = root.join("web/.e2e-tmp");
-    if scratch.exists() {
-        std::fs::remove_dir_all(&scratch)
-            .with_context(|| format!("remove {}", scratch.display()))?;
-    }
-    broadcast_fixtures::run(&scratch.join("recordings"))?;
-    run_with_env(
-        PNPM,
-        &["--dir", "web", "exec", "playwright", "test"],
-        root,
-        &[NO_SOAPY_RUNTIME, ("E2E_PREBUILT", "1")],
-    )?;
+    generators::run(root, &["broadcast-fixtures", "--out", utf8(recordings)?])
+}
+
+fn unpack_smoke(root: &Path, dir: &Path, recordings: &Path) -> Result<PathBuf> {
+    restore_media(root, dir)?;
+    copy_tree(&dir.join(RECORDINGS_DIR), recordings)?;
+    let server = dir.join(server_binary());
+    make_executable(&server)?;
+    Ok(server)
+}
+
+/// A downloaded artifact loses its file modes.
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("make {} executable", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -1535,7 +2077,9 @@ fn screenshots(root: &Path) -> Result<()> {
     ensure_web_deps(root)?;
     build_smoke_server(root)?;
     let out = root.join("assets/screenshots");
+    let docs_out = root.join("site/public/docs/screens");
     std::fs::create_dir_all(&out).context("create screenshot directory")?;
+    std::fs::create_dir_all(&docs_out).context("create docs screenshot directory")?;
     run_with_env(
         PNPM,
         &[
@@ -1550,112 +2094,17 @@ fn screenshots(root: &Path) -> Result<()> {
         root,
         &[NO_SOAPY_RUNTIME],
     )?;
-    println!("wrote {}", out.display());
-    Ok(())
-}
-
-fn fixtures(root: &Path) -> Result<()> {
-    const CENTER_HZ: f64 = 100_000_000.0;
-
-    let dir = root.join("fixtures");
-    std::fs::create_dir_all(&dir).context("create fixtures dir")?;
-
-    const BAND_RATE: f64 = 2_400_000.0;
-    let samples = sdrmm_device_virtual::render(BAND_RATE, BAND_RATE as usize);
-    write_fixture(
-        &dir,
-        "siggen_2m4_1s",
-        &samples,
-        BAND_RATE,
-        CENTER_HZ,
-        "Signal Generator (virtual)",
-        "1 s of the virtual test band: the record/replay fixture",
-    )?;
-
-    for recipe in sdrmm_channels::synth::decoder_fixtures::RECIPES {
-        write_fixture(
-            &dir,
-            recipe.stem,
-            &(recipe.iq)(),
-            recipe.rate,
-            CENTER_HZ,
-            "SDR-- reference modulator",
-            recipe.note,
-        )?;
-    }
-    Ok(())
-}
-
-fn write_fixture(
-    dir: &Path,
-    stem_name: &str,
-    iq: &[Complex<f32>],
-    rate: f64,
-    center_hz: f64,
-    hw: &str,
-    note: &str,
-) -> Result<()> {
-    let stem = dir.join(stem_name);
-    for path in [
-        sdrmm_recorder::meta_path(&stem),
-        sdrmm_recorder::data_path(&stem),
-    ] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).with_context(|| format!("replace {}", path.display())),
+    for entry in std::fs::read_dir(&out).context("read screenshot directory")? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if name.ends_with("-dark.png") {
+            std::fs::copy(&path, docs_out.join(name))
+                .with_context(|| format!("copy {} into docs screens", path.display()))?;
         }
     }
-    let mut writer = sdrmm_recorder::SigmfWriter::create(&stem, rate, center_hz, hw)
-        .with_context(|| format!("create fixture {stem_name}"))?;
-    writer
-        .write_block(iq)
-        .with_context(|| format!("write fixture {stem_name}"))?;
-    writer
-        .finalize()
-        .with_context(|| format!("finalize fixture {stem_name}"))?;
-
-    let reader = sdrmm_recorder::SigmfReader::open(&stem)
-        .with_context(|| format!("re-open fixture {stem_name}"))?;
-    ensure!(
-        reader.total_samples() == iq.len() as u64,
-        "fixture {stem_name} readback: {} samples on disk, {} rendered",
-        reader.total_samples(),
-        iq.len()
-    );
-    println!(
-        "{stem_name}: {} samples, {:.2} s @ {}: {note}",
-        iq.len(),
-        iq.len() as f64 / rate,
-        sdrmm_wire::units::sample_rate(rate),
-    );
-    Ok(())
-}
-
-fn ensure_web_deps(root: &Path) -> Result<()> {
-    for dir in ["web", "site"] {
-        if !root.join(dir).join("node_modules").is_dir() {
-            run(PNPM, &["--dir", dir, "install", "--frozen-lockfile"], root)?;
-        }
-    }
-    Ok(())
-}
-
-fn run(program: &str, args: &[&str], cwd: &Path) -> Result<()> {
-    run_with_env(program, args, cwd, &[])
-}
-
-fn run_with_env(program: &str, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Result<()> {
-    println!("$ {program} {}", args.join(" "));
-    let status = Command::new(program)
-        .args(args)
-        .envs(env.iter().copied())
-        .current_dir(cwd)
-        .status()
-        .with_context(|| format!("failed to spawn `{program}` (is it installed?)"))?;
-    if !status.success() {
-        bail!("`{program} {}` failed with {status}", args.join(" "));
-    }
+    println!("wrote {} and {}", out.display(), docs_out.display());
     Ok(())
 }
 

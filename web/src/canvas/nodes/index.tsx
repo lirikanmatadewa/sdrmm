@@ -1,141 +1,128 @@
 import type { Node, NodeProps } from "@xyflow/react";
-import type { ComponentType, CSSProperties } from "react";
+import {
+  type ComponentType,
+  type CSSProperties,
+  type LazyExoticComponent,
+  lazy,
+  Suspense,
+} from "react";
+import { rem } from "../../lib/prefs";
 import type { NodeKind, PatchNode } from "../../lib/types";
 import type { FlowData } from "../Canvas";
-import { nodeSize } from "../graph";
-import { ArrayFace } from "./ArrayFace";
-import { AudioFxFace } from "./AudioFxFace";
-import { BasebandScopeFace } from "./BasebandScopeFace";
-import { BeamformerFace } from "./BeamformerFace";
-import { ChannelFace } from "./ChannelFace";
-import { CorrelatorFace } from "./CorrelatorFace";
-import { DecoderLogFace } from "./DecoderLogFace";
-import { DeviceFace } from "./DeviceFace";
-import { DfFace } from "./DfFace";
-import { DmrTrunkFace } from "./DmrTrunkFace";
-import { EventFilterFace } from "./EventFilterFace";
-import { EventOutputFace } from "./EventOutputFace";
-import { ExportFace } from "./ExportFace";
-import { GpsFace } from "./GpsFace";
-import { HuntFace } from "./HuntFace";
-import { MapFace } from "./MapFace";
-import { NetworkExportFace } from "./NetworkExportFace";
+import { nodeMinSize, nodeSize } from "../graph";
+import { FaceErrorBoundary } from "./FaceErrorBoundary";
 import { CanvasSurface } from "./NodeShell";
-import { PolarimeterFace } from "./PolarimeterFace";
-import { PropagationFace } from "./PropagationFace";
-import { RadarFace } from "./RadarFace";
-import { ReadoutFace } from "./ReadoutFace";
-import { AudioRecorderFace, BasebandRecorderFace, RecorderFace } from "./RecorderFaces";
-import { RecordingFace } from "./RecordingFace";
-import { RotatorFace } from "./RotatorFace";
-import { SatelliteFace } from "./SatelliteFace";
-import { ScannerFace } from "./ScannerFace";
-import { ScopeFace } from "./ScopeFace";
-import { SignalGenFace } from "./SignalGenFace";
-import { SignalMapFace } from "./SignalMapFace";
-import { SpatialSpectrumFace } from "./SpatialSpectrumFace";
-import { SpeakerFace } from "./SpeakerFace";
-import { SpectrumMonitorFace } from "./SpectrumMonitorFace";
-import { StitchFace } from "./StitchFace";
-import { TimeMachineFace } from "./TimeMachineFace";
-import { TriangulationFace } from "./TriangulationFace";
-import { VideoFace } from "./VideoFace";
 
 type Face = ComponentType<{ node: PatchNode }>;
+
+/// A lazy component that a failed import replaces with a fresh one, so a retry fetches again:
+/// React keeps a rejected lazy rejected for good.
+export function retryingLazy(load: () => Promise<Face>): () => LazyExoticComponent<Face> {
+  let current: LazyExoticComponent<Face>;
+  const fresh = (): LazyExoticComponent<Face> =>
+    lazy(() =>
+      load().then(
+        (face) => ({ default: face }),
+        (error: unknown) => {
+          current = fresh();
+          throw error;
+        },
+      ),
+    );
+  current = fresh();
+  return () => current;
+}
+
+/// A face whose code loads the first time a node of its kind is drawn, so startup carries none.
+function lazyFace<K extends string>(load: () => Promise<Record<K, Face>>, name: K): Face {
+  const loaded = retryingLazy(() => load().then((module) => module[name]));
+  return function LazyFace({ node }: { node: PatchNode }) {
+    const Loaded = loaded();
+    return (
+      <Suspense fallback={null}>
+        <Loaded node={node} />
+      </Suspense>
+    );
+  };
+}
 
 function mount(Face: Face) {
   return function FaceNode({ data }: NodeProps<Node<FlowData>>) {
     return (
       <CanvasSurface>
-        <Face node={data.node} />
+        <FaceErrorBoundary node={data.node}>
+          <Face node={data.node} />
+        </FaceErrorBoundary>
       </CanvasSurface>
     );
   };
 }
 
-export const NODE_TYPES: Record<NodeKind, ComponentType<NodeProps<Node<FlowData>>>> = {
-  device: mount(DeviceFace),
-  recording: mount(RecordingFace),
-  signal_gen: mount(SignalGenFace),
-  gps: mount(GpsFace),
-  channel: mount(ChannelFace),
-  event_output: mount(EventOutputFace),
-  scope: mount(ScopeFace),
-  baseband_scope: mount(BasebandScopeFace),
-  speaker: mount(SpeakerFace),
-  map: mount(MapFace),
-  signal_map: mount(SignalMapFace),
-  propagation: mount(PropagationFace),
-  readout: mount(ReadoutFace),
-  decoder_log: mount(DecoderLogFace),
-  dmr_trunk: mount(DmrTrunkFace),
-  spectrum_monitor: mount(SpectrumMonitorFace),
-  event_filter: mount(EventFilterFace),
-  audio_fx: mount(AudioFxFace),
-  video: mount(VideoFace),
-  recorder: mount(RecorderFace),
-  audio_recorder: mount(AudioRecorderFace),
-  baseband_recorder: mount(BasebandRecorderFace),
-  time_machine: mount(TimeMachineFace),
-  network_export: mount(NetworkExportFace),
-  export: mount(ExportFace),
-  scanner: mount(ScannerFace),
-  hunt: mount(HuntFace),
-  satellite: mount(SatelliteFace),
-  rotator: mount(RotatorFace),
-  triangulation: mount(TriangulationFace),
-  array: mount(ArrayFace),
-  df: mount(DfFace),
-  beamformer: mount(BeamformerFace),
-  passive_radar: mount(RadarFace),
-  stitch: mount(StitchFace),
-  spatial_spectrum: mount(SpatialSpectrumFace),
-  correlator: mount(CorrelatorFace),
-  polarimeter: mount(PolarimeterFace),
+const ProcessorFace = lazyFace(() => import("./ArrayProcessorFace"), "ArrayProcessorFace");
+
+/** Kinds with a face of their own. Every other kind is an array processor, drawn from its type. */
+const FACES: Partial<Record<NodeKind, Face>> = {
+  device: lazyFace(() => import("./DeviceFace"), "DeviceFace"),
+  gps: lazyFace(() => import("./GpsFace"), "GpsFace"),
+  channel: lazyFace(() => import("./ChannelFace"), "ChannelFace"),
+  event_output: lazyFace(() => import("./EventOutputFace"), "EventOutputFace"),
+  scope: lazyFace(() => import("./ScopeFace"), "ScopeFace"),
+  speaker: lazyFace(() => import("./SpeakerFace"), "SpeakerFace"),
+  map: lazyFace(() => import("./MapFace"), "MapFace"),
+  signal_map: lazyFace(() => import("./SignalMapFace"), "SignalMapFace"),
+  propagation: lazyFace(() => import("./PropagationFace"), "PropagationFace"),
+  readout: lazyFace(() => import("./ReadoutFace"), "ReadoutFace"),
+  decoder_log: lazyFace(() => import("./DecoderLogFace"), "DecoderLogFace"),
+  trunk: lazyFace(() => import("./TrunkFace"), "TrunkFace"),
+  spectrum_monitor: lazyFace(() => import("./SpectrumMonitorFace"), "SpectrumMonitorFace"),
+  event_filter: lazyFace(() => import("./EventFilterFace"), "EventFilterFace"),
+  video: lazyFace(() => import("./VideoFace"), "VideoFace"),
+  recorder: lazyFace(() => import("./RecorderFaces"), "RecorderFace"),
+  audio_recorder: lazyFace(() => import("./RecorderFaces"), "AudioRecorderFace"),
+  network_export: lazyFace(() => import("./NetworkExportFace"), "NetworkExportFace"),
+  stream_out: lazyFace(() => import("./StreamOutFace"), "StreamOutFace"),
+  export: lazyFace(() => import("./ExportFace"), "ExportFace"),
+  scanner: lazyFace(() => import("./ScannerFace"), "ScannerFace"),
+  hunt: lazyFace(() => import("./HuntFace"), "HuntFace"),
+  schedule: lazyFace(() => import("./ScheduleFace"), "ScheduleFace"),
+  satellite: lazyFace(() => import("./SatelliteFace"), "SatelliteFace"),
+  rotator: lazyFace(() => import("./RotatorFace"), "RotatorFace"),
+  aim: lazyFace(() => import("./AimFace"), "AimFace"),
+  sky_scan: lazyFace(() => import("./SkyScanFace"), "SkyScanFace"),
+  triangulation: lazyFace(() => import("./TriangulationFace"), "TriangulationFace"),
+  array: lazyFace(() => import("./ArrayFace"), "ArrayFace"),
+  microphone: lazyFace(() => import("./MicrophoneFace"), "MicrophoneFace"),
+  encoder: lazyFace(() => import("./EncoderFace"), "EncoderFace"),
+  transmit: lazyFace(() => import("./TransmitFace"), "TransmitFace"),
+  transcriber: lazyFace(() => import("./TranscriberFace"), "TranscriberFace"),
+  note: lazyFace(() => import("./NoteFace"), "NoteFace"),
+  voice_chat: lazyFace(() => import("./VoiceChatFace"), "VoiceChatFace"),
 };
 
-export const FACES: Record<NodeKind, Face> = {
-  device: DeviceFace,
-  recording: RecordingFace,
-  signal_gen: SignalGenFace,
-  gps: GpsFace,
-  channel: ChannelFace,
-  event_output: EventOutputFace,
-  scope: ScopeFace,
-  baseband_scope: BasebandScopeFace,
-  speaker: SpeakerFace,
-  map: MapFace,
-  signal_map: SignalMapFace,
-  propagation: PropagationFace,
-  readout: ReadoutFace,
-  decoder_log: DecoderLogFace,
-  dmr_trunk: DmrTrunkFace,
-  spectrum_monitor: SpectrumMonitorFace,
-  event_filter: EventFilterFace,
-  audio_fx: AudioFxFace,
-  video: VideoFace,
-  recorder: RecorderFace,
-  audio_recorder: AudioRecorderFace,
-  baseband_recorder: BasebandRecorderFace,
-  time_machine: TimeMachineFace,
-  network_export: NetworkExportFace,
-  export: ExportFace,
-  scanner: ScannerFace,
-  hunt: HuntFace,
-  satellite: SatelliteFace,
-  rotator: RotatorFace,
-  triangulation: TriangulationFace,
-  array: ArrayFace,
-  df: DfFace,
-  beamformer: BeamformerFace,
-  passive_radar: RadarFace,
-  stitch: StitchFace,
-  spatial_spectrum: SpatialSpectrumFace,
-  correlator: CorrelatorFace,
-  polarimeter: PolarimeterFace,
+const PROCESSOR_FLOW = "processor";
+
+/** A node's face: its kind's own, or the one every array processor shares. */
+export function NodeFace({ node }: { node: PatchNode }) {
+  const Face = FACES[node.kind];
+  return Face === undefined ? <ProcessorFace node={node} /> : <Face node={node} />;
+}
+
+/** The React Flow type that draws a node of `kind`. */
+export function flowTypeOf(kind: NodeKind): string {
+  return kind in FACES ? kind : PROCESSOR_FLOW;
+}
+
+export const NODE_TYPES: Record<string, ComponentType<NodeProps<Node<FlowData>>>> = {
+  ...Object.fromEntries(Object.entries(FACES).map(([kind, Face]) => [kind, mount(Face)])),
+  [PROCESSOR_FLOW]: mount(ProcessorFace),
 };
 
 export function faceSize(node: PatchNode): CSSProperties {
-  const size = nodeSize(node.kind);
-  return { width: size.h === undefined ? size.w : "100%", height: "100%" };
+  const size = nodeSize(node);
+  return { width: size.h === undefined ? rem(size.w) : "100%", height: "100%" };
+}
+
+/// A rack slot may be narrower than a face can draw; the slot scrolls rather than squeezing it.
+export function rackFaceSize(node: PatchNode): CSSProperties {
+  return { minWidth: rem(nodeMinSize(node, []).w) };
 }

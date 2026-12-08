@@ -2,7 +2,7 @@ use sdrmm_device::DeviceError;
 
 pub(crate) const DEFAULT_PORT: u16 = 5555;
 
-pub(crate) const PROTOCOL_VERSION: u32 = (2 << 24) | 1700;
+pub(crate) const PROTOCOL_VERSION: u32 = (2 << 24) | 0x6a4;
 fn major(version: u32) -> u32 {
     version >> 24
 }
@@ -82,7 +82,7 @@ impl IqFormat {
             2 => Ok(Some(Self::Int16)),
             4 => Ok(Some(Self::Float32)),
             other => Err(DeviceError::Unsupported(format!(
-                "this server forces IQ format {other}, which SDR-- cannot decode"
+                "this server forces IQ format {other}, which SDRmm cannot decode"
             ))),
         }
     }
@@ -158,10 +158,17 @@ pub(crate) struct MessageHeader {
     pub(crate) kind: u16,
     pub(crate) flags: u16,
     pub(crate) stream_type: u32,
+    pub(crate) sequence: u32,
     pub(crate) body_size: u32,
 }
 
 impl MessageHeader {
+    /// Whether this message is numbered in the stream's sequence. The device info and client
+    /// sync answers sit outside it, as in the reference clients.
+    pub(crate) const fn sequenced(&self) -> bool {
+        self.kind != MSG_DEVICE_INFO && self.kind != MSG_CLIENT_SYNC
+    }
+
     pub(crate) fn parse(bytes: &[u8; HEADER_LEN]) -> Result<Self, DeviceError> {
         let word = |at: usize| {
             u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -169,7 +176,7 @@ impl MessageHeader {
         let protocol = word(0);
         if major(protocol) != major(PROTOCOL_VERSION) {
             return Err(DeviceError::Io(format!(
-                "SpyServer protocol {}.{}.{} is not one SDR-- speaks (expected major {})",
+                "SpyServer protocol {}.{}.{} is not one SDRmm speaks (expected major {})",
                 major(protocol),
                 (protocol >> 16) & 0xFF,
                 protocol & 0xFFFF,
@@ -187,6 +194,7 @@ impl MessageHeader {
             kind: (message_type & 0xFFFF) as u16,
             flags: (message_type >> 16) as u16,
             stream_type: word(8),
+            sequence: word(12),
             body_size,
         })
     }
@@ -298,7 +306,7 @@ mod tests {
 
     #[test]
     fn a_hello_carries_the_version_then_the_client_name() {
-        let frame = hello("SDR--");
+        let frame = hello("SDRmm");
         assert_eq!(&frame[..4], &0u32.to_le_bytes(), "CMD_HELLO");
         assert_eq!(
             &frame[4..8],
@@ -306,7 +314,7 @@ mod tests {
             "four bytes plus the name"
         );
         assert_eq!(&frame[8..12], &PROTOCOL_VERSION.to_le_bytes());
-        assert_eq!(&frame[12..], b"SDR--");
+        assert_eq!(&frame[12..], b"SDRmm");
     }
 
     #[test]
@@ -356,14 +364,16 @@ mod tests {
             "the digital gain the server applied, in dB"
         );
         assert_eq!(header.stream_type, STREAM_TYPE_IQ);
+        assert_eq!(header.sequence, 7);
         assert_eq!(header.body_size, 64);
+        assert!(header.sequenced());
     }
 
     #[test]
     fn a_header_from_another_protocol_or_with_an_impossible_body_is_refused() {
         let wrong_version = MessageHeader::parse(&header_bytes(3 << 24, 101, 0, 1, 0, 64));
         assert!(
-            wrong_version.is_err_and(|e| e.to_string().contains("is not one SDR-- speaks")),
+            wrong_version.is_err_and(|e| e.to_string().contains("is not one SDRmm speaks")),
             "a major version this cannot frame must be named"
         );
         let huge =

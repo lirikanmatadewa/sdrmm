@@ -2,17 +2,16 @@ use std::collections::HashMap;
 
 use sdrmm_engine::Engine;
 use sdrmm_wire::{
-    ChannelAddr, IQ_PORT, NodeKind, PortType, PositionFix, ProblemSource, ResolvedNode,
-    ResolvedPatch, StateSnapshot,
+    ChannelAddr, IQ_PORT, NodeKind, PortType, PositionFix, ResolvedNode, ResolvedPatch,
+    StateSnapshot,
 };
 
-use crate::problems::ProblemBoard;
+use crate::problems::Refusals;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PositionTarget {
     Decoder(ChannelAddr),
     IqRecording { device_set: u32 },
-    IqHistory { device_set: u32 },
     Sink { node: String },
 }
 
@@ -48,13 +47,6 @@ impl PositionRoutes {
     pub(crate) fn targets(&self, source: &str) -> &[(String, PositionTarget)] {
         self.by_source.get(source).map_or(&[], Vec::as_slice)
     }
-
-    pub(crate) fn reaches(&self, node: &str) -> bool {
-        self.by_source
-            .values()
-            .flatten()
-            .any(|(target, _)| target == node)
-    }
 }
 
 fn target_of(patch: &ResolvedPatch, node: &ResolvedNode) -> Option<PositionTarget> {
@@ -70,18 +62,16 @@ fn target_of(patch: &ResolvedPatch, node: &ResolvedNode) -> Option<PositionTarge
         NodeKind::Recorder => PositionTarget::IqRecording {
             device_set: lane()?,
         },
-        NodeKind::TimeMachine => PositionTarget::IqHistory {
-            device_set: lane()?,
-        },
         _ => PositionTarget::Sink {
             node: node.id.clone(),
         },
     })
 }
 
+/// Hands `fix` to every node `source`'s wires reach. A node that cannot take it is refused.
 pub(crate) fn push(
     engine: &Engine,
-    problems: &ProblemBoard,
+    refusals: &mut Refusals,
     routes: &PositionRoutes,
     source: &str,
     fix: Option<&PositionFix>,
@@ -94,39 +84,22 @@ pub(crate) fn push(
                 .map_err(|error| error.to_string()),
             PositionTarget::IqRecording { device_set } => {
                 let live = live.get_or_insert_with(|| engine.snapshot());
-                if live
-                    .device_sets
-                    .iter()
-                    .any(|set| set.id == *device_set && set.recording.is_some())
-                {
-                    engine
+                let set = live.device_sets.iter().find(|set| set.id == *device_set);
+                let mut result = Ok(());
+                if set.is_some_and(|set| set.recording.is_some()) {
+                    result = engine
                         .update_recording_position(*device_set, fix.cloned())
-                        .map_err(|error| error.to_string())
-                } else {
-                    Ok(())
+                        .map_err(|error| error.to_string());
                 }
-            }
-            PositionTarget::IqHistory { device_set } => {
-                let live = live.get_or_insert_with(|| engine.snapshot());
-                if live
-                    .device_sets
-                    .iter()
-                    .any(|set| set.id == *device_set && set.time_machine.is_some())
-                {
-                    engine
-                        .update_time_machine_position(*device_set, fix.cloned())
-                        .map_err(|error| error.to_string())
-                } else {
-                    Ok(())
+                if result.is_ok() && set.is_some_and(|set| set.pre_roll.is_some()) {
+                    result = engine
+                        .update_pre_roll_position(*device_set, fix.cloned())
+                        .map_err(|error| error.to_string());
                 }
+                result
             }
             PositionTarget::Sink { .. } => Ok(()),
         };
-        problems.set(
-            engine,
-            ProblemSource::Position,
-            node,
-            result.err().into_iter().collect(),
-        );
+        refusals.outcome([node], result);
     }
 }

@@ -9,43 +9,70 @@ use clap::Parser;
 use sdrmm_engine::Engine;
 use sdrmm_server::{Config, ServerOptions, serve, tls::Tls};
 
-mod pair;
 mod phone;
+mod sign_in;
+mod token;
 
 #[derive(Parser, Debug)]
-#[command(name = "sdrmm", version, about)]
+#[command(name = "sdrmm", version, about = "Software-defined radio server")]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    #[arg(long, default_value = "0.0.0.0:8080")]
+    /// Listen address
+    #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
+    /// Allow a separate dev frontend origin
     #[arg(long)]
     dev_cors: bool,
+    /// SQLite database
     #[arg(long)]
     db: Option<PathBuf>,
-    #[arg(long, env = "SDRMM_REMOTE_APP")]
-    remote_app: Option<url::Url>,
+    /// Recordings directory
     #[arg(long)]
     recordings_dir: Option<PathBuf>,
+    /// WASM plugins directory
+    #[arg(long)]
+    plugins_dir: Option<PathBuf>,
+    /// Replay speed of recordings, 1 is real time
     #[arg(long, hide = true, default_value_t = 1.0, value_parser = parse_playback_speed)]
     playback_speed: f64,
+    /// Shared bearer token
     #[arg(long, env = "SDRMM_TOKEN", hide_env_values = true)]
     token: Option<String>,
+    /// Run a network bind open, for a trusted LAN only
+    #[arg(long, env = "SDRMM_NO_AUTH", value_parser = clap::builder::BoolishValueParser::new())]
+    no_auth: bool,
+    /// PEM certificate chain, with --tls-key
     #[arg(long, requires = "tls_key", conflicts_with = "tls_self_signed")]
     tls_cert: Option<PathBuf>,
+    /// PEM private key, with --tls-cert
     #[arg(long, requires = "tls_cert", conflicts_with = "tls_self_signed")]
     tls_key: Option<PathBuf>,
+    /// Serve HTTPS with a managed self-signed certificate
     #[arg(long)]
     tls_self_signed: bool,
+    /// Extra names the self-signed certificate covers
     #[arg(
         long = "tls-name",
         env = "SDRMM_TLS_NAMES",
         value_delimiter = ',',
-        requires = "tls_self_signed"
+        conflicts_with = "tls_cert"
     )]
     tls_names: Vec<String>,
+    /// Plain HTTP on a network bind, for a proxy in front
+    #[arg(
+        long,
+        env = "SDRMM_NO_TLS",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        conflicts_with_all = ["tls_cert", "tls_self_signed", "tls_names"]
+    )]
+    no_tls: bool,
+    #[command(flatten)]
+    sign_in: sign_in::SignInArgs,
+    /// Print diagnostics and exit
     #[arg(long)]
     doctor: bool,
+    /// Probe sample rates and exit
     #[arg(long)]
     doctor_rates: bool,
 }
@@ -54,8 +81,17 @@ struct Args {
 enum Command {
     #[command(about = "Show a QR code that pairs a phone")]
     Phone(phone::PhoneArgs),
-    #[command(about = "Pair this server with app.sdrmm.com")]
-    Pair(pair::PairArgs),
+    #[command(about = "Stream one radio flat out and count lost samples")]
+    DeviceBench(DeviceBenchArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct DeviceBenchArgs {
+    /// The radio, as `backend:key` like the doctor lists it.
+    device: String,
+    /// How long to stream
+    #[arg(long, default_value_t = 10.0)]
+    seconds: f64,
 }
 
 impl Args {
@@ -63,10 +99,7 @@ impl Args {
         let mut command = self.command.take()?;
         match &mut command {
             Command::Phone(phone) => phone.db = phone.db.take().or_else(|| self.db.take()),
-            Command::Pair(pair) => {
-                pair.db = pair.db.take().or_else(|| self.db.take());
-                pair.remote_app = pair.remote_app.take().or_else(|| self.remote_app.take());
-            }
+            Command::DeviceBench(_) => {}
         }
         Some(command)
     }
@@ -89,7 +122,7 @@ fn resolve_tls(args: &Args, db_path: &Path) -> anyhow::Result<Option<Tls>> {
             cert: cert.clone(),
             key: key.clone(),
         })),
-        (None, None) if args.tls_self_signed => {
+        (None, None) if self_signs(args) => {
             let dir = db_path
                 .parent()
                 .context("no directory to keep the self-signed certificate in")?;
@@ -103,6 +136,31 @@ fn resolve_tls(args: &Args, db_path: &Path) -> anyhow::Result<Option<Tls>> {
     }
 }
 
+/// Loopback is a secure context in every browser without a certificate. Any other address is
+/// not, so it gets HTTPS unless `--no-tls` leaves that to a proxy in front.
+fn self_signs(args: &Args) -> bool {
+    !args.no_tls
+        && (args.tls_self_signed || !args.tls_names.is_empty() || !args.bind.ip().is_loopback())
+}
+
+fn device_bench(bench: &DeviceBenchArgs, plugins_dir: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        bench.seconds.is_finite() && bench.seconds > 0.0,
+        "--seconds must be a positive number"
+    );
+    let registry =
+        sdrmm_engine::registry(None, 1.0, sdrmm_engine::DevicePlugins::load(plugins_dir));
+    let report = sdrmm_engine::bench::bench_device(
+        &registry,
+        &bench.device,
+        std::time::Duration::try_from_secs_f64(bench.seconds).context("--seconds is too long")?,
+    )
+    .with_context(|| format!("cannot bench {}", bench.device))?;
+    print!("{}", report.render());
+    anyhow::ensure!(report.failure.is_none(), "the radio failed while streaming");
+    Ok(())
+}
+
 fn parse_playback_speed(raw: &str) -> Result<f64, String> {
     let speed: f64 = raw
         .parse()
@@ -114,12 +172,20 @@ fn parse_playback_speed(raw: &str) -> Result<f64, String> {
 }
 
 fn resolve_recordings_dir(cli: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    resolve_data_dir(cli, "recordings", "--recordings-dir")
+}
+
+fn resolve_plugins_dir(cli: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    resolve_data_dir(cli, "plugins", "--plugins-dir")
+}
+
+fn resolve_data_dir(cli: Option<PathBuf>, name: &str, flag: &str) -> anyhow::Result<PathBuf> {
     let path = match cli {
         Some(path) => path,
         None => dirs::data_dir()
-            .context("no platform data directory; pass --recordings-dir")?
+            .with_context(|| format!("no platform data directory; pass {flag}"))?
             .join("sdrmm")
-            .join("recordings"),
+            .join(name),
     };
     std::path::absolute(&path).with_context(|| format!("cannot resolve {}", path.display()))
 }
@@ -140,27 +206,31 @@ fn main() -> ExitCode {
 fn run(mut args: Args) -> anyhow::Result<()> {
     match args.subcommand() {
         Some(Command::Phone(phone)) => return phone::run(phone),
-        Some(Command::Pair(pair)) => {
-            sdrmm_server::diagnostics::install_tracing()?;
-            return pair::run(pair);
+        Some(Command::DeviceBench(bench)) => {
+            return device_bench(&bench, &resolve_plugins_dir(args.plugins_dir.take())?);
         }
         None => {}
     }
     sdrmm_server::diagnostics::install_tracing()?;
+    sdrmm_channels::builtin::install();
+    sdrmm_array::builtin::install();
     let db_path = resolve_db_path(args.db.take())?;
     let recordings_dir = resolve_recordings_dir(args.recordings_dir.take())?;
+    let plugins_dir = resolve_plugins_dir(args.plugins_dir.take())?;
     if args.doctor {
         print!(
             "{}",
             sdrmm_server::doctor::render(&sdrmm_server::doctor::collect(
                 Some(&db_path),
                 Some(&recordings_dir),
+                Some(&plugins_dir),
             ))
         );
         return Ok(());
     }
     if args.doctor_rates {
-        let registry = sdrmm_engine::builtin_registry(None);
+        let registry =
+            sdrmm_engine::registry(None, 1.0, sdrmm_engine::DevicePlugins::load(&plugins_dir));
         print!(
             "{}",
             sdrmm_server::doctor::render(&sdrmm_server::doctor::rate_report(&registry))
@@ -172,33 +242,53 @@ fn run(mut args: Args) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
+    let data_dir = db_path.parent().unwrap_or(Path::new("."));
+    let token = token::resolve(
+        args.bind,
+        args.token.take(),
+        args.no_auth,
+        tls.is_some(),
+        data_dir,
+    )?;
     let engine = Engine::with_registry(
-        sdrmm_engine::builtin_registry_accelerated(
+        sdrmm_engine::registry(
             Some(recordings_dir.clone()),
             args.playback_speed,
+            sdrmm_engine::DevicePlugins::load(&plugins_dir),
         ),
         Some(recordings_dir),
     );
+    let reopen = std::sync::Arc::downgrade(&engine);
+    let _plugins = sdrmm_plugins::PluginWatcher::start(&plugins_dir, move |replaced| {
+        if let Some(engine) = reopen.upgrade() {
+            engine.plugins_reloaded(replaced);
+        }
+    })
+    .map_err(|error| tracing::error!(%error, "plugins are off"))
+    .ok();
     let config = Config {
         bind: args.bind,
         db_path: Some(db_path),
         tls,
         options: ServerOptions {
             dev_cors: args.dev_cors,
-            token: args.token,
+            token,
+            oidc: std::mem::take(&mut args.sign_in).options()?,
             shell: None,
-            remote_app: args.remote_app,
         },
     };
-    serve_until_stopped(config, engine)
+    serve_until_stopped(config, &engine)
 }
 
 #[tokio::main]
-async fn serve_until_stopped(config: Config, engine: std::sync::Arc<Engine>) -> anyhow::Result<()> {
+async fn serve_until_stopped(
+    config: Config,
+    engine: &std::sync::Arc<Engine>,
+) -> anyhow::Result<()> {
     let handle = serve(config, engine.clone())
         .await
         .context("failed to start server")?;
-    tracing::info!(url = %format!("{}://{}", handle.scheme, handle.local_addr), "SDR-- ready");
+    tracing::info!(url = %format!("{}://{}", handle.scheme, handle.local_addr), "SDRmm ready");
 
     tokio::select! {
         res = handle.join() => res.context("server task failed")?,
@@ -229,6 +319,8 @@ async fn terminated() {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
 
     #[test]
@@ -278,18 +370,62 @@ mod tests {
     }
 
     #[test]
+    fn every_flag_says_what_it_does() {
+        Args::command().help_expected(true).debug_assert();
+    }
+
+    #[test]
     fn playback_speed_defaults_to_real_time() {
         let args = Args::parse_from(["sdrmm"]);
         assert_eq!(args.playback_speed, 1.0);
     }
 
     #[test]
-    fn tls_is_off_unless_asked_for() {
+    fn loopback_stays_on_plain_http() {
         let args = Args::parse_from(["sdrmm"]);
         assert_eq!(
             resolve_tls(&args, Path::new("/data/sdrmm.db")).expect("resolve"),
             None
         );
+    }
+
+    #[test]
+    fn a_network_bind_serves_https_with_a_self_signed_certificate() {
+        let args = Args::parse_from(["sdrmm", "--bind", "0.0.0.0:8080"]);
+        assert_eq!(
+            resolve_tls(&args, Path::new("/data/sdrmm.db")).expect("resolve"),
+            Some(Tls::SelfSigned {
+                dir: PathBuf::from("/data"),
+                names: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn no_tls_leaves_a_network_bind_on_plain_http() {
+        let args = Args::parse_from(["sdrmm", "--bind", "0.0.0.0:8080", "--no-tls"]);
+        assert_eq!(
+            resolve_tls(&args, Path::new("/data/sdrmm.db")).expect("resolve"),
+            None
+        );
+    }
+
+    #[test]
+    fn no_tls_contradicts_every_way_of_asking_for_a_certificate() {
+        for asked in [
+            vec!["sdrmm", "--no-tls", "--tls-self-signed"],
+            vec!["sdrmm", "--no-tls", "--tls-name", "radio.example"],
+            vec![
+                "sdrmm",
+                "--no-tls",
+                "--tls-cert",
+                "a.pem",
+                "--tls-key",
+                "a.key",
+            ],
+        ] {
+            assert!(Args::try_parse_from(&asked).is_err(), "accepted {asked:?}");
+        }
     }
 
     #[test]
@@ -340,10 +476,27 @@ mod tests {
     }
 
     #[test]
-    fn a_name_without_a_self_signed_certificate_is_rejected() {
+    fn a_name_asks_for_a_self_signed_certificate() {
+        let args = Args::parse_from(["sdrmm", "--tls-name", "radio.example"]);
+        assert_eq!(
+            resolve_tls(&args, Path::new("/data/sdrmm.db")).expect("resolve"),
+            Some(Tls::SelfSigned {
+                dir: PathBuf::from("/data"),
+                names: vec!["radio.example".to_owned()],
+            })
+        );
         assert!(
-            Args::try_parse_from(["sdrmm", "--tls-name", "radio.example"]).is_err(),
-            "a name was accepted with nothing to put it on"
+            Args::try_parse_from([
+                "sdrmm",
+                "--tls-name",
+                "radio.example",
+                "--tls-cert",
+                "a.pem",
+                "--tls-key",
+                "a.key",
+            ])
+            .is_err(),
+            "a name was accepted beside a certificate that already has its own"
         );
     }
 
@@ -370,6 +523,21 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_bind_default_stays_on_this_machine() {
+        let args = Args::parse_from(["sdrmm"]);
+        assert_eq!(
+            args.bind,
+            "127.0.0.1:8080".parse::<SocketAddr>().expect("addr")
+        );
+    }
+
+    #[test]
+    fn no_auth_is_off_by_default() {
+        assert!(!Args::parse_from(["sdrmm"]).no_auth);
+        assert!(Args::parse_from(["sdrmm", "--no-auth"]).no_auth);
     }
 
     #[test]
@@ -419,55 +587,19 @@ mod tests {
     }
 
     #[test]
-    fn pair_links_the_app_and_reads_the_server_flags() {
-        let serve = Args::try_parse_from(["sdrmm"]).expect("parse");
-        assert!(serve.command.is_none());
-        assert!(serve.remote_app.is_none());
-        let mut own = Args::try_parse_from([
-            "sdrmm",
-            "pair",
-            "--db",
-            "x.db",
-            "--remote-app",
-            "http://localhost:5173",
-        ])
-        .expect("parse");
-        let Some(Command::Pair(pair)) = own.subcommand() else {
-            panic!("no pair command");
-        };
-        assert_eq!(pair.db, Some(PathBuf::from("x.db")));
-        assert_eq!(
-            pair.remote_app.map(|url| url.to_string()).as_deref(),
-            Some("http://localhost:5173/")
-        );
-        let mut server = Args::try_parse_from([
-            "sdrmm",
-            "--db",
-            "y.db",
-            "--remote-app",
-            "http://localhost:4000",
-            "pair",
-        ])
-        .expect("parse");
-        let Some(Command::Pair(pair)) = server.subcommand() else {
-            panic!("no pair command");
-        };
-        assert_eq!(pair.db, Some(PathBuf::from("y.db")));
-        assert_eq!(
-            pair.remote_app.map(|url| url.to_string()).as_deref(),
-            Some("http://localhost:4000/")
-        );
-        assert!(Args::try_parse_from(["sdrmm", "--remote-app", "not a url"]).is_err());
-    }
-
-    #[test]
     fn routing_flags_are_gone() {
-        for flag in ["--routing-key", "--routing-url", "--routing-backend"] {
+        for flag in [
+            "--routing-key",
+            "--routing-url",
+            "--routing-backend",
+            "--remote-app",
+        ] {
             assert!(
                 Args::try_parse_from(["sdrmm", flag, "x"]).is_err(),
                 "accepted {flag}"
             );
         }
+        assert!(Args::try_parse_from(["sdrmm", "pair"]).is_err());
     }
 
     #[test]

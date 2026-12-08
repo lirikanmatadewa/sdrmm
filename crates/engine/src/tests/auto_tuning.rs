@@ -22,7 +22,7 @@ fn settled(
 }
 
 fn heard(center_hz: f64, channel: &ChannelInfo) -> bool {
-    let (low, high) = sdrmm_channels::occupied_band(&channel.settings.params);
+    let (low, high) = sdrmm_decoder::occupied_band(&channel.settings.params);
     crate::runtime::reaches(
         channel.settings.frequency_hz - center_hz,
         low,
@@ -203,7 +203,7 @@ fn a_radio_that_tunes_each_stream_apart_follows_the_decoders_on_each() {
     let settings = tuned(100e6);
     let settled = resolved(&settings, plan_center(&capabilities, &settings, &wired));
     for channel in &wired {
-        let center_hz = center_of(&settled, channel.stream, &capabilities.per_stream);
+        let center_hz = center_of(&settled, channel.stream, capabilities.per_stream);
         assert!(
             heard(center_hz, channel),
             "stream {} settled on {center_hz} Hz, away from its own decoder",
@@ -253,8 +253,9 @@ fn a_decoder_too_wide_to_clear_the_spike_is_held_as_far_off_it_as_the_window_all
         settings: ChannelSettings {
             frequency_hz: ADSB_CENTER_HZ,
             squelch: sdrmm_wire::Squelch::Off,
-            params: ChannelParams::Adsb(AdsbParams::default()),
+            params: ChannelParams::new("adsb", &AdsbParams::default()).expect("adsb settings"),
             blanker: Default::default(),
+            if_filter: Default::default(),
         },
         ..parked(1, 0.0)
     };
@@ -271,7 +272,7 @@ fn a_decoder_too_wide_to_clear_the_spike_is_held_as_far_off_it_as_the_window_all
         (300_000.0..=700_000.0).contains(&off_by),
         "the spike sits {off_by} Hz from the carrier; half the slack is 500 kHz"
     );
-    let (low, high) = sdrmm_channels::occupied_band(&wide.settings.params);
+    let (low, high) = sdrmm_decoder::occupied_band(&wide.settings.params);
     assert!(
         ADSB_CENTER_HZ + low >= moved - 2_000_000.0 && ADSB_CENTER_HZ + high <= moved + 2_000_000.0,
         "the decoder was pushed out of the window"
@@ -454,9 +455,9 @@ fn a_decoder_wider_than_the_window_names_the_width_it_needs() {
     };
     let wfm = ChannelSettings {
         frequency_hz: TEST_CENTER_HZ,
-        ..ChannelSettings::default_for("wfm").expect("wfm")
+        ..sdrmm_decoder::default_settings("wfm").expect("wfm")
     };
-    let (low, high) = sdrmm_channels::occupied_band(&wfm.params);
+    let (low, high) = sdrmm_decoder::occupied_band(&wfm.params);
     assert_eq!(
         band_miss(&capabilities, 100_000.0, true, &wfm),
         BandMiss::TooWide {

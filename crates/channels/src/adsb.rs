@@ -1,20 +1,32 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{ANY_MODULATION, HzRange, SignalSignature};
+use sdrmm_wire::{Control, KindSpec, SettingField};
+mod beast;
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 mod screen;
 
 use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{bits_be, mode_s_bit_overlays, mode_s_fix_single_bit, mode_s_overlay};
+use sdrmm_dsp::{CrcParity, bits_be};
 use sdrmm_modem::{
+    constellation::tables::gray_inverse,
+    cpm::Mapping,
     ppm::{PpmDemod, SlotDetector, magnitudes},
     soft::argmax,
 };
 use sdrmm_wire::{
-    AdsbMessage, AdsbParams, ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent,
-    DecoderFamily, EventKind, PositionFix,
+    ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind, PositionFix,
 };
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
 use screen::{Phases, PreambleScreen};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, Tally, check_input_rate,
+};
 
 pub(crate) const INPUT_RATE_HZ: f64 = 2_400_000.0;
 const BANDWIDTH_HZ: f64 = 2_000_000.0;
@@ -23,6 +35,8 @@ const CHIP_S: f64 = 0.5e-6;
 const PREAMBLE_CHIPS: usize = 16;
 const PREAMBLE_PULSES: [usize; 4] = [0, 2, 7, 9];
 const PREAMBLE_FAR_GAPS: [usize; 6] = [4, 5, 11, 12, 13, 14];
+/// Mode S parity: a CRC-24 that may carry an address.
+pub(crate) const PARITY: CrcParity = CrcParity::new(0x00FF_F409, 24);
 const SHORT_BYTES: usize = 7;
 const LONG_BYTES: usize = 14;
 const LONG_BITS: usize = LONG_BYTES * 8;
@@ -66,18 +80,19 @@ const AIRBORNE_ZONE_DEG: f64 = 360.0;
 const SURFACE_ZONE_DEG: f64 = 90.0;
 const CPR_SCALE: f64 = 131_072.0;
 
-const CPR_CACHE_LEN: usize = 64;
+const TRACK_CACHE_LEN: usize = 512;
 const CPR_PAIR_MAX_AGE_S: f64 = 10.0;
 
 static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescriptor {
     type_id: "adsb".to_owned(),
     name: "ADS-B (1090ES)".to_owned(),
     summary: "Aircraft positions on 1090 MHz".to_owned(),
-    family: DecoderFamily::Aviation,
+    family: DecoderFamily::AVIATION,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: BANDWIDTH_HZ,
     input_rate_hz: INPUT_RATE_HZ,
     has_audio: false,
-    emits: vec![EventKind::Adsb],
+    emits: vec![EventKind::named("adsb")],
     needs_position: true,
     ..ChannelDescriptor::default()
 });
@@ -123,6 +138,8 @@ pub struct AdsbChannel {
     cpr: Vec<Aircraft>,
     short_flips: Vec<u32>,
     long_flips: Vec<u32>,
+    chips: Vec<f32>,
+    on_off: Mapping,
 }
 
 struct Sliced {
@@ -131,14 +148,8 @@ struct Sliced {
     confidence: f32,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&AdsbParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Adsb(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "adsb channel got {} params",
-            other.type_id()
-        ))),
-    }
+fn params(settings: &ChannelSettings) -> Result<AdsbParams, ChannelError> {
+    sdrmm_decoder::settings_of::<AdsbParams>(settings)
 }
 
 fn check_params(p: &AdsbParams) -> Result<(), ChannelError> {
@@ -177,8 +188,8 @@ pub(crate) fn occupied_band() -> (f64, f64) {
     (-half, half)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    ChannelFilter::Passthrough
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::Passthrough
 }
 
 fn preamble_ok(receiver: &PpmDemod, window: &[f32]) -> bool {
@@ -251,15 +262,6 @@ fn hex_upper(bytes: &[u8]) -> String {
     out
 }
 
-fn gray_decode(gray: u32) -> u32 {
-    let mut b = gray;
-    b ^= b >> 8;
-    b ^= b >> 4;
-    b ^= b >> 2;
-    b ^= b >> 1;
-    b
-}
-
 fn barometric_altitude(ac12: u32) -> Option<i32> {
     if ac12 == 0 {
         return None;
@@ -276,8 +278,8 @@ fn gillham_altitude(ac12: u32) -> Option<i32> {
     let (c1, a1, c2, a2, c4, a4) = (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5));
     let (b1, b2, d2, b4, d4) = (bit(6), bit(8), bit(9), bit(10), bit(11));
     let five_hundreds =
-        gray_decode(d2 << 7 | d4 << 6 | a1 << 5 | a2 << 4 | a4 << 3 | b1 << 2 | b2 << 1 | b4);
-    let mut hundreds = gray_decode(c1 << 2 | c2 << 1 | c4);
+        gray_inverse(d2 << 7 | d4 << 6 | a1 << 5 | a2 << 4 | a4 << 3 | b1 << 2 | b2 << 1 | b4);
+    let mut hundreds = gray_inverse(c1 << 2 | c2 << 1 | c4);
     if hundreds & 5 == 5 {
         hundreds ^= 2;
     }
@@ -526,11 +528,12 @@ fn surveillance_reply(frame: &[u8], df: u8, msg: &mut AdsbMessage) {
 }
 
 impl AdsbChannel {
-    fn slot(&mut self, icao: u32, at: u64) -> Option<&mut Aircraft> {
+    fn slot(&mut self, icao: u32, at: u64, lost: &mut Tally) -> Option<&mut Aircraft> {
         if let Some(index) = self.cpr.iter().position(|a| a.icao == icao) {
             return self.cpr.get_mut(index);
         }
-        if self.cpr.len() < CPR_CACHE_LEN {
+        self.expire_tracks(at);
+        if self.cpr.len() < TRACK_CACHE_LEN {
             self.cpr.push(Aircraft::new(icao, at));
             return self.cpr.last_mut();
         }
@@ -542,11 +545,28 @@ impl AdsbChannel {
             .map(|(index, _)| index)?;
         let entry = self.cpr.get_mut(oldest)?;
         *entry = Aircraft::new(icao, at);
+        lost.skip(1);
         Some(entry)
     }
 
-    fn pair(&mut self, icao: u32, fix: CprFix, odd: bool) -> Option<(f64, f64)> {
-        let entry = self.slot(icao, fix.at)?;
+    fn expire_tracks(&mut self, at: u64) {
+        let pair_age = self.cpr_pair_max_age;
+        let proof_age = self.roll_call_max_age;
+        for entry in &mut self.cpr {
+            if at.saturating_sub(entry.last) > pair_age {
+                entry.even = None;
+                entry.odd = None;
+            }
+        }
+        self.cpr.retain(|a| {
+            at.saturating_sub(a.last) <= pair_age
+                || a.proven
+                    .is_some_and(|proved| at.saturating_sub(proved) <= proof_age)
+        });
+    }
+
+    fn pair(&mut self, icao: u32, fix: CprFix, odd: bool, lost: &mut Tally) -> Option<(f64, f64)> {
+        let entry = self.slot(icao, fix.at, lost)?;
         entry.last = fix.at;
         if odd {
             entry.odd = Some(fix);
@@ -568,6 +588,7 @@ impl AdsbChannel {
         at: u64,
         zone: f64,
         msg: &mut AdsbMessage,
+        lost: &mut Tally,
     ) {
         let odd = bits_be(frame, ME_OFFSET_BITS + 21, 1) == 1;
         let fix = CprFix {
@@ -576,7 +597,7 @@ impl AdsbChannel {
             at,
         };
         let global = (zone == AIRBORNE_ZONE_DEG)
-            .then(|| self.pair(icao, fix, odd))
+            .then(|| self.pair(icao, fix, odd, lost))
             .flatten();
         let solved = global.or_else(|| {
             self.live_reference
@@ -589,8 +610,8 @@ impl AdsbChannel {
         }
     }
 
-    fn observe(&mut self, icao: u32, at: u64, proved: bool) {
-        let Some(entry) = self.slot(icao, at) else {
+    fn observe(&mut self, icao: u32, at: u64, proved: bool, lost: &mut Tally) {
+        let Some(entry) = self.slot(icao, at, lost) else {
             return;
         };
         entry.last = at;
@@ -607,15 +628,22 @@ impl AdsbChannel {
         })
     }
 
-    fn message(&mut self, frame: &[u8], df: u8, icao: u32, at: u64) -> AdsbMessage {
+    fn message(
+        &mut self,
+        frame: &[u8],
+        df: u8,
+        icao: u32,
+        at: u64,
+        lost: &mut Tally,
+    ) -> AdsbMessage {
         let mut msg = AdsbMessage {
             icao: format!("{icao:06X}"),
-            df,
+            df: Some(df),
             raw: hex_upper(frame),
             ..AdsbMessage::default()
         };
         match df {
-            17 | 18 => self.extended_squitter(frame, icao, at, &mut msg),
+            17 | 18 => self.extended_squitter(frame, icao, at, &mut msg, lost),
             11 => {
                 msg.on_ground = capability_on_ground(bits_be(frame, CAPABILITY_OFFSET_BITS, 3));
             }
@@ -624,7 +652,14 @@ impl AdsbChannel {
         msg
     }
 
-    fn extended_squitter(&mut self, frame: &[u8], icao: u32, at: u64, msg: &mut AdsbMessage) {
+    fn extended_squitter(
+        &mut self,
+        frame: &[u8],
+        icao: u32,
+        at: u64,
+        msg: &mut AdsbMessage,
+        lost: &mut Tally,
+    ) {
         let type_code = bits_be(frame, ME_OFFSET_BITS, 5) as u8;
         msg.type_code = Some(type_code);
         let altitude = || bits_be(frame, ME_OFFSET_BITS + 8, 12) as u32;
@@ -632,18 +667,18 @@ impl AdsbChannel {
             1..=4 => msg.callsign = callsign(frame, ME_OFFSET_BITS + 8),
             5..=8 => {
                 msg.on_ground = Some(true);
-                self.fill_position(frame, icao, at, SURFACE_ZONE_DEG, msg);
+                self.fill_position(frame, icao, at, SURFACE_ZONE_DEG, msg, lost);
             }
             9..=18 => {
                 msg.on_ground = Some(false);
                 msg.altitude_ft = barometric_altitude(altitude());
-                self.fill_position(frame, icao, at, AIRBORNE_ZONE_DEG, msg);
+                self.fill_position(frame, icao, at, AIRBORNE_ZONE_DEG, msg, lost);
             }
             19 => velocity(frame, msg),
             20..=22 => {
                 msg.on_ground = Some(false);
                 msg.altitude_ft = barometric_altitude(altitude());
-                self.fill_position(frame, icao, at, AIRBORNE_ZONE_DEG, msg);
+                self.fill_position(frame, icao, at, AIRBORNE_ZONE_DEG, msg, lost);
             }
             _ => {}
         }
@@ -652,16 +687,14 @@ impl AdsbChannel {
     fn attribute(&self, frame: &mut [u8], df: u8, at: u64) -> Option<(u32, bool)> {
         match df {
             17 | 18 => {
-                if mode_s_overlay(frame)? != 0
-                    && (!self.crc_fix || mode_s_fix_single_bit(frame).is_none())
-                {
+                if overlay(frame)? != 0 && (!self.crc_fix || fix_single_bit(frame).is_none()) {
                     return None;
                 }
                 Some((clear_address(frame), true))
             }
-            11 => (mode_s_overlay(frame)? <= ALL_CALL_PI_MAX).then(|| (clear_address(frame), true)),
+            11 => (overlay(frame)? <= ALL_CALL_PI_MAX).then(|| (clear_address(frame), true)),
             0 | 4 | 5 | 16 | 20 | 21 => {
-                let icao = mode_s_overlay(frame)?;
+                let icao = overlay(frame)?;
                 self.vouched(icao, at).then_some((icao, false))
             }
             _ => None,
@@ -676,7 +709,7 @@ impl AdsbChannel {
             _ => return None,
         };
         let weakest = weakest_bits(&sliced.reliability[..len * 8]);
-        let base = mode_s_overlay(&sliced.frame[..len])?;
+        let base = overlay(&sliced.frame[..len])?;
         let most_flips = if matches!(df, 17 | 18) {
             CHASE_BITS as u32
         } else {
@@ -705,6 +738,30 @@ impl AdsbChannel {
             }
         }
         None
+    }
+
+    /// Shows each chip's share of its bit's envelope against the on and off levels of pulse
+    /// position keying, so a strong and a faint aircraft land on the same rails. At 2.4 MS/s a
+    /// chip is 1.2 samples, so a little of each neighbour always shows in it.
+    fn tap_chips(&mut self, at: usize, index: usize, len: usize, out: &mut ChannelOutputs) {
+        if !out.symbols.wanted() {
+            return;
+        }
+        let receiver = &self.receivers[index];
+        let Some(window) = self.mag.get(at..at + receiver.grid().span()) else {
+            return;
+        };
+        self.chips.clear();
+        let mut slots = [0.0f32; 2];
+        for bit in 0..len * 8 {
+            receiver.envelope_at(window, PREAMBLE_CHIPS + bit * 2, &mut slots);
+            let total = slots[0] + slots[1];
+            if total > 0.0 {
+                self.chips.extend(slots.map(|slot| slot / total));
+            }
+        }
+        out.symbols
+            .levels(&self.chips, &[], &self.on_off, 1.0 / CHIP_S, 0.0);
     }
 
     fn try_frame(&mut self, at: usize, phases: Phases, out: &mut ChannelOutputs) -> Option<usize> {
@@ -746,31 +803,33 @@ impl AdsbChannel {
         let consumed = self.receivers[index]
             .grid()
             .start(PREAMBLE_CHIPS + len * 8 * 2);
-        self.observe(icao, stamp, proved);
-        let mut message = self.message(frame.get(..len)?, df, icao, stamp);
+        self.tap_chips(at, index, len, out);
+        self.observe(icao, stamp, proved, out.losses_mut());
+        let mut message = self.message(frame.get(..len)?, df, icao, stamp, out.losses_mut());
         message.timestamp_12mhz = Some(stamp.wrapping_mul(5) & 0xFFFF_FFFF_FFFF);
         let peak = self.mag[at..at + consumed]
             .iter()
             .copied()
             .fold(0.0_f32, f32::max);
         message.signal_level = Some((peak.clamp(0.0, 1.0) * 255.0).round() as u8);
-        out.events.push(DecoderEvent::Adsb(message));
+        out.events.push(DecoderEvent::of(&message));
         Some(consumed)
     }
 }
 
-impl ChannelRx for AdsbChannel {
+impl NativeChannel for AdsbChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let p = params(&settings)?;
-        check_params(p)?;
+        check_params(&p)?;
         let receivers = phase_tables(ctx.input_rate);
         let frame_span = receivers.iter().map(|r| r.grid().span()).max().unwrap_or(0);
-        let screen = PreambleScreen::new(&receivers);
+        let mut screen = PreambleScreen::new(&receivers);
+        let carried = ctx.largest_block + frame_span;
+        screen.hold(carried);
         Ok(Self {
             crc_fix: p.crc_fix,
             configured_reference: p.ref_lat.zip(p.ref_lon),
@@ -780,17 +839,25 @@ impl ChannelRx for AdsbChannel {
             frame_span,
             cpr_pair_max_age: (CPR_PAIR_MAX_AGE_S * ctx.input_rate) as u64,
             roll_call_max_age: (ROLL_CALL_MAX_AGE_S * ctx.input_rate) as u64,
-            mag: Vec::new(),
+            mag: Vec::with_capacity(carried),
             stream_pos: 0,
-            cpr: Vec::with_capacity(CPR_CACHE_LEN),
-            short_flips: mode_s_bit_overlays(SHORT_BYTES),
-            long_flips: mode_s_bit_overlays(LONG_BYTES),
+            cpr: Vec::with_capacity(TRACK_CACHE_LEN),
+            short_flips: PARITY.bit_overlays(SHORT_BYTES),
+            long_flips: PARITY.bit_overlays(LONG_BYTES),
+            chips: Vec::with_capacity(2 * LONG_BITS),
+            on_off: Mapping::new(vec![0.0, 1.0]),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for AdsbChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let p = params(&settings)?;
-        check_params(p)?;
+        check_params(&p)?;
         self.crc_fix = p.crc_fix;
         self.configured_reference = p.ref_lat.zip(p.ref_lon);
         Ok(())
@@ -820,46 +887,93 @@ impl ChannelRx for AdsbChannel {
     }
 }
 
+const ADSB: &[HzRange] = &[HzRange::mhz(1_089.0, 1_091.0)];
+
+fn adsb_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "ADS-B / Mode S",
+            ANY_MODULATION,
+            HzRange::new(100_000.0, 4_000_000.0),
+            "120 µs pulse bursts on the 1090 MHz transponder downlink",
+        )
+        .bursts(HzRange::new(0.05, 0.15))
+        .on(ADSB),
+    ]
+}
+
+pub(crate) fn adsb_decoder() -> Native<AdsbParams> {
+    let decoder = Native::new::<AdsbChannel>(|_| occupied_band())
+        .filter(|_| Ok(channel_filter()))
+        .home(1_090_000_000.0)
+        .signatures(adsb_signatures)
+        .form(adsb_form)
+        .kinds(adsb_kinds)
+        .feeds(beast::feeds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS).recipes(synth::RECIPES),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn adsb_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new("crc_fix", "CRC fix", Control::Toggle)
+            .title("Repair single-bit errors the checksum can pin down"),
+    ]
+}
+
+fn adsb_kinds() -> Vec<KindSpec> {
+    vec![crate::adsb::adsb_kind()]
+}
+
+fn overlay(frame: &[u8]) -> Option<u32> {
+    is_transmission(frame.len())
+        .then(|| PARITY.overlay(frame))
+        .flatten()
+}
+
+fn fix_single_bit(frame: &mut [u8]) -> Option<usize> {
+    is_transmission(frame.len())
+        .then(|| PARITY.fix_single_bit(frame))
+        .flatten()
+}
+
+const fn is_transmission(len: usize) -> bool {
+    len == SHORT_BYTES || len == LONG_BYTES
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
+    use sdrmm_wire::ChannelParams;
     use std::f64::consts::{PI, TAU};
 
-    use sdrmm_wire::NfmParams;
-
     use super::*;
-    use crate::{
-        synth::{
-            add_noise,
-            adsb::{
-                air_air_reply, all_call_reply, altitude_reply, comm_b_altitude_reply,
-                comm_b_identity_reply, identity_reply, mb_identification, me_airborne_position,
-                me_airborne_position_gnss, me_identification, me_surface_position, me_velocity,
-                position_me_raw, squitter, transmission, transmission_at_phase,
-            },
-        },
-        testutil::settings,
+    use crate::synth::adsb::{
+        air_air_reply, all_call_reply, altitude_reply, comm_b_altitude_reply,
+        comm_b_identity_reply, identity_reply, mb_identification, me_airborne_position,
+        me_airborne_position_gnss, me_identification, me_surface_position, me_velocity,
+        position_me_raw, squitter, transmission, transmission_at_phase,
     };
+    use sdrmm_decoder_test_support::settings;
+    use sdrmm_modem::synth::add_noise;
 
     const LAT: f64 = 52.257_2;
     const LON: f64 = 13.409_1;
     const LEVEL: f32 = 0.5;
     const GAP_US: f64 = 30.0;
 
-    fn adsb_params(p: AdsbParams) -> ChannelSettings {
-        settings(ChannelParams::Adsb(p))
+    fn adsb_params(p: &AdsbParams) -> ChannelSettings {
+        settings(ChannelParams::of(p).expect("settings"))
     }
 
-    fn channel(p: AdsbParams) -> AdsbChannel {
-        AdsbChannel::new(
-            ChannelCtx {
-                input_rate: INPUT_RATE_HZ,
-            },
-            adsb_params(p),
-        )
-        .unwrap()
+    fn channel(p: &AdsbParams) -> AdsbChannel {
+        AdsbChannel::new(ChannelCtx::at(INPUT_RATE_HZ), adsb_params(p)).unwrap()
     }
 
-    fn feed(chan: &mut AdsbChannel, iq: &[Complex<f32>], blocks: &[usize]) -> Vec<AdsbMessage> {
+    fn feed(chan: &mut impl Channel, iq: &[Complex<f32>], blocks: &[usize]) -> Vec<AdsbMessage> {
         let mut out = ChannelOutputs::default();
         let mut messages = Vec::new();
         let mut pos = 0;
@@ -872,17 +986,17 @@ mod tests {
             chan.process(&iq[pos..end], &mut out);
             assert!(out.audio_pcm.is_empty(), "adsb must not produce audio");
             for event in &out.events {
-                let DecoderEvent::Adsb(m) = event else {
+                let Some(m) = event.read::<AdsbMessage>() else {
                     panic!("adsb channel emitted {}", event.kind())
                 };
-                messages.push(m.clone());
+                messages.push(m);
             }
             pos = end;
         }
         messages
     }
 
-    fn decode(p: AdsbParams, frames: &[Vec<u8>]) -> Vec<AdsbMessage> {
+    fn decode(p: &AdsbParams, frames: &[Vec<u8>]) -> Vec<AdsbMessage> {
         let iq = transmission(frames, GAP_US, LEVEL, INPUT_RATE_HZ);
         feed(&mut channel(p), &iq, &[4_096])
     }
@@ -893,7 +1007,7 @@ mod tests {
             .chunks(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
-        sdrmm_dsp::mode_s_append_parity(&mut frame);
+        PARITY.append(&mut frame, 0);
         frame
     }
 
@@ -920,9 +1034,27 @@ mod tests {
     }
 
     #[test]
+    fn the_scope_reads_every_chip_as_on_or_off() {
+        let frames = [squitter(0x3C_6444, me_identification("DLH123"))];
+        let iq = transmission(&frames, GAP_US, LEVEL, INPUT_RATE_HZ);
+        let mut chan = channel(&AdsbParams::default());
+        let mut out = ChannelOutputs::default();
+        out.symbols.set_wanted(true);
+        chan.process(&iq, &mut out);
+        let tap = &out.symbols;
+        assert_eq!(out.events.len(), 1);
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Level));
+        assert_eq!(tap.reference, [0.0, 1.0]);
+        assert_eq!(tap.symbols.len(), 2 * LONG_BITS);
+        assert_eq!(tap.symbol_rate, 2_000_000.0);
+        assert!(tap.evm < 0.4, "EVM {}", tap.evm);
+        assert!(tap.margin > 1.5, "margin {}", tap.margin);
+    }
+
+    #[test]
     fn beast_metadata_uses_sample_time_and_measured_amplitude() {
         let messages = decode(
-            AdsbParams::default(),
+            &AdsbParams::default(),
             &[squitter(0x3C_6444, me_identification("DLH123"))],
         );
         assert_eq!(messages.len(), 1);
@@ -956,7 +1088,7 @@ mod tests {
                     &transmission_at_phase(&frames, GAP_US, LEVEL, rate, phase),
                     rate,
                 );
-                let mut chan = channel(AdsbParams {
+                let mut chan = channel(&AdsbParams {
                     crc_fix: rate < 3_200_000.0,
                     ..AdsbParams::default()
                 });
@@ -998,7 +1130,7 @@ mod tests {
                     add_noise(&mut iq, 0xADB0 + k + 97 * seed, 0.01);
                     let iq = resampled(&iq, rate);
                     let messages = feed(
-                        &mut channel(AdsbParams {
+                        &mut channel(&AdsbParams {
                             crc_fix: rate < 3_200_000.0,
                             ..AdsbParams::default()
                         }),
@@ -1024,7 +1156,7 @@ mod tests {
     fn noisy_frames_decode_through_every_protected_shared_subband_without_crc_repair() {
         use sdrmm_dsp::{
             Ddc,
-            subband::{SUBBANDS, SubbandPlan},
+            tuning::subband::{SUBBANDS, SubbandPlan},
         };
 
         let rate = 20_000_000.0;
@@ -1073,7 +1205,7 @@ mod tests {
                         }
                     }
                     let messages = feed(
-                        &mut channel(AdsbParams {
+                        &mut channel(&AdsbParams {
                             crc_fix: false,
                             ..AdsbParams::default()
                         }),
@@ -1099,7 +1231,7 @@ mod tests {
             squitter(icao, me_velocity(450.0, 275.0, -1_024)),
         ];
         let iq = transmission(&frames, 500.0, 0.8, INPUT_RATE_HZ);
-        let messages = feed(&mut channel(AdsbParams::default()), &iq, &[4_096]);
+        let messages = feed(&mut channel(&AdsbParams::default()), &iq, &[4_096]);
         let raw: Vec<&str> = messages.iter().map(|m| m.raw.as_str()).collect();
         assert_eq!(
             raw,
@@ -1110,7 +1242,11 @@ mod tests {
                 "8D3C64449905C10508440002592D",
             ]
         );
-        assert!(messages.iter().all(|m| m.df == 17 && m.icao == "3C6444"));
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.df == Some(17) && m.icao == "3C6444")
+        );
         assert_eq!(messages[0].callsign.as_deref(), Some("DLH123"));
         assert_eq!(messages[1].altitude_ft, Some(38_000));
         let solved = &messages[2];
@@ -1128,11 +1264,8 @@ mod tests {
     fn refuses_every_rate_but_its_own() {
         for rate in [1_000_000.0, 2_000_000.0, 2_048_000.0, 4_000_000.0] {
             assert!(
-                AdsbChannel::new(
-                    ChannelCtx { input_rate: rate },
-                    adsb_params(AdsbParams::default())
-                )
-                .is_err(),
+                AdsbChannel::new(ChannelCtx::at(rate), adsb_params(&AdsbParams::default()))
+                    .is_err(),
                 "{rate} Hz must be refused"
             );
         }
@@ -1141,8 +1274,8 @@ mod tests {
     #[test]
     fn identification_round_trips_through_the_air() {
         let frame = squitter(0x3C_6444, me_identification("DLH123"));
-        let msg = only(decode(AdsbParams::default(), std::slice::from_ref(&frame)));
-        assert_eq!(msg.df, 17);
+        let msg = only(decode(&AdsbParams::default(), std::slice::from_ref(&frame)));
+        assert_eq!(msg.df, Some(17));
         assert_eq!(msg.icao, "3C6444");
         assert_eq!(msg.type_code, Some(4));
         assert_eq!(msg.callsign.as_deref(), Some("DLH123"));
@@ -1154,7 +1287,7 @@ mod tests {
     #[test]
     fn published_identification_frame_decodes() {
         let msg = only(decode(
-            AdsbParams::default(),
+            &AdsbParams::default(),
             &[published("8D4840D6202CC371C32CE0")],
         ));
         assert_eq!(msg.icao, "4840D6");
@@ -1166,7 +1299,7 @@ mod tests {
         let even = published("8D40621D58C382D690C8AC");
         let odd = published("8D40621D58C386435CC412");
 
-        let msgs = decode(AdsbParams::default(), &[odd.clone(), even.clone()]);
+        let msgs = decode(&AdsbParams::default(), &[odd.clone(), even.clone()]);
         assert_eq!(msgs.len(), 2);
         let [first, last] = &msgs[..] else {
             unreachable!()
@@ -1179,7 +1312,7 @@ mod tests {
         assert!((lat - 52.257_202).abs() < 1e-4, "lat {lat}");
         assert!((lon - 3.919_37).abs() < 1e-4, "lon {lon}");
 
-        let msgs = decode(AdsbParams::default(), &[even, odd]);
+        let msgs = decode(&AdsbParams::default(), &[even, odd]);
         let solved = msgs.last().unwrap();
         assert!((solved.lat.unwrap() - 52.265_78).abs() < 1e-4, "{solved:?}");
         assert!((solved.lon.unwrap() - 3.938_91).abs() < 1e-3, "{solved:?}");
@@ -1189,7 +1322,7 @@ mod tests {
     fn airborne_position_pair_solves_to_the_encoded_point() {
         let icao = 0x3C_6444;
         let msgs = decode(
-            AdsbParams::default(),
+            &AdsbParams::default(),
             &[
                 squitter(icao, me_airborne_position(36_000, LAT, LON, false)),
                 squitter(icao, me_airborne_position(36_000, LAT, LON, true)),
@@ -1208,7 +1341,7 @@ mod tests {
     fn a_single_frame_is_placed_against_a_reference_position() {
         for odd in [false, true] {
             let msg = only(decode(
-                AdsbParams {
+                &AdsbParams {
                     ref_lat: Some(LAT - 0.4),
                     ref_lon: Some(LON + 0.6),
                     ..AdsbParams::default()
@@ -1227,7 +1360,7 @@ mod tests {
     #[test]
     fn a_live_position_wire_replaces_and_restores_the_configured_reference() {
         let configured = (LAT + 0.1, LON - 0.1);
-        let mut channel = channel(AdsbParams {
+        let mut channel = channel(&AdsbParams {
             ref_lat: Some(configured.0),
             ref_lon: Some(configured.1),
             ..AdsbParams::default()
@@ -1240,6 +1373,7 @@ mod tests {
             speed_mps: None,
             track_deg: None,
             time: "2026-08-14T12:00:00Z".to_owned(),
+            time_synced: false,
             attitude: sdrmm_wire::Attitude::default(),
         };
         channel.position_changed(Some(&fix));
@@ -1265,7 +1399,7 @@ mod tests {
         let icao = 0xE8_0000;
         let (lat, lon) = (-33.868_2, -70.652_7);
         let msgs = decode(
-            AdsbParams::default(),
+            &AdsbParams::default(),
             &[
                 squitter(icao, me_airborne_position(12_000, lat, lon, false)),
                 squitter(icao, me_airborne_position(12_000, lat, lon, true)),
@@ -1279,13 +1413,13 @@ mod tests {
     #[test]
     fn surface_position_needs_a_reference_and_reports_on_ground() {
         let frame = squitter(0x3C_6444, me_surface_position(LAT, LON, false));
-        let without = only(decode(AdsbParams::default(), std::slice::from_ref(&frame)));
+        let without = only(decode(&AdsbParams::default(), std::slice::from_ref(&frame)));
         assert_eq!(without.on_ground, Some(true));
         assert_eq!(without.altitude_ft, None);
         assert_eq!(without.lat, None);
 
         let with = only(decode(
-            AdsbParams {
+            &AdsbParams {
                 ref_lat: Some(LAT + 0.1),
                 ref_lon: Some(LON - 0.1),
                 ..AdsbParams::default()
@@ -1305,7 +1439,7 @@ mod tests {
             (300.0, 359.5, -64),
         ] {
             let msg = only(decode(
-                AdsbParams::default(),
+                &AdsbParams::default(),
                 &[squitter(0x3C_6444, me_velocity(speed, track, climb))],
             ));
             assert_eq!(msg.type_code, Some(19));
@@ -1324,7 +1458,7 @@ mod tests {
             -1_000, 0, 725, 36_000, 50_175, 50_200, 51_000, 62_000, 80_000,
         ] {
             let msg = only(decode(
-                AdsbParams::default(),
+                &AdsbParams::default(),
                 &[squitter(
                     0x3C_6444,
                     me_airborne_position(altitude, LAT, LON, false),
@@ -1338,7 +1472,7 @@ mod tests {
     fn gnss_altitude_frames_use_the_same_ac12_encoding_as_barometric() {
         for alt_ft in [3_000, 38_000, 50_175] {
             let msg = only(decode(
-                AdsbParams::default(),
+                &AdsbParams::default(),
                 &[squitter(
                     0x3C_6444,
                     me_airborne_position_gnss(alt_ft, LAT, LON, false),
@@ -1353,7 +1487,7 @@ mod tests {
     fn absent_altitude_is_none_on_both_altitude_paths() {
         for tc in [11u64, 21] {
             let msg = only(decode(
-                AdsbParams::default(),
+                &AdsbParams::default(),
                 &[squitter(0x3C_6444, position_me_raw(tc, 0, LAT, LON, false))],
             ));
             assert_eq!(msg.altitude_ft, None, "tc {tc}");
@@ -1370,13 +1504,13 @@ mod tests {
         let mut damaged = clean.clone();
         flip(&mut damaged, 63);
 
-        let msg = only(decode(AdsbParams::default(), &[damaged.clone()]));
+        let msg = only(decode(&AdsbParams::default(), &[damaged.clone()]));
         assert_eq!(msg.callsign.as_deref(), Some("DLH123"));
         assert_eq!(msg.raw, hex_upper(&clean));
 
         assert!(
             decode(
-                AdsbParams {
+                &AdsbParams {
                     crc_fix: false,
                     ..AdsbParams::default()
                 },
@@ -1392,14 +1526,14 @@ mod tests {
         let mut damaged = squitter(0x3C_6444, me_identification("DLH123"));
         flip(&mut damaged, 40);
         flip(&mut damaged, 77);
-        assert!(decode(AdsbParams::default(), &[damaged]).is_empty());
+        assert!(decode(&AdsbParams::default(), &[damaged]).is_empty());
     }
 
     #[test]
     fn noise_alone_produces_no_frames() {
         let mut iq = vec![Complex::new(0.0f32, 0.0); 4_000_000];
         add_noise(&mut iq, 0x5EED_1234, 1.0);
-        assert!(feed(&mut channel(AdsbParams::default()), &iq, &[65_536]).is_empty());
+        assert!(feed(&mut channel(&AdsbParams::default()), &iq, &[65_536]).is_empty());
     }
 
     #[test]
@@ -1407,7 +1541,7 @@ mod tests {
         let frame = squitter(0x3C_6444, me_identification("DLH123"));
         let mut iq = transmission(&[frame], GAP_US, 0.01, INPUT_RATE_HZ);
         add_noise(&mut iq, 0x00C0_FFEE, 0.001);
-        let msg = only(feed(&mut channel(AdsbParams::default()), &iq, &[1_024]));
+        let msg = only(feed(&mut channel(&AdsbParams::default()), &iq, &[1_024]));
         assert_eq!(msg.callsign.as_deref(), Some("DLH123"));
     }
 
@@ -1422,10 +1556,10 @@ mod tests {
         ];
         let iq = transmission(&frames, GAP_US, LEVEL, INPUT_RATE_HZ);
 
-        let whole = feed(&mut channel(AdsbParams::default()), &iq, &[iq.len()]);
+        let whole = feed(&mut channel(&AdsbParams::default()), &iq, &[iq.len()]);
         assert_eq!(whole.len(), 4);
         let ragged = feed(
-            &mut channel(AdsbParams::default()),
+            &mut channel(&AdsbParams::default()),
             &iq,
             &[997, 1, 4_096, 65, 239, 7, 1_024],
         );
@@ -1441,7 +1575,7 @@ mod tests {
             INPUT_RATE_HZ,
         );
         let cut = (GAP_US * 2.0) as usize + 40;
-        let mut chan = channel(AdsbParams::default());
+        let mut chan = channel(&AdsbParams::default());
         let mut out = ChannelOutputs::default();
         chan.process(&iq[..cut], &mut out);
         assert!(out.events.is_empty());
@@ -1451,25 +1585,61 @@ mod tests {
 
     #[test]
     fn the_cpr_cache_is_bounded() {
-        let frames: Vec<Vec<u8>> = (0..CPR_CACHE_LEN as u32 * 3)
+        let frames: Vec<Vec<u8>> = (0..=(TRACK_CACHE_LEN as u32))
             .map(|n| squitter(0x40_0000 + n, me_airborne_position(30_000, LAT, LON, false)))
             .collect();
-        let mut chan = channel(AdsbParams::default());
+        let mut chan = sdrmm_decoder_test_support::Tallied::new(channel(&AdsbParams::default()));
         let iq = transmission(&frames, GAP_US, LEVEL, INPUT_RATE_HZ);
         assert_eq!(feed(&mut chan, &iq, &[8_192]).len(), frames.len());
-        assert_eq!(chan.cpr.len(), CPR_CACHE_LEN);
+        let cached = chan.channel.cpr.len();
+        assert!(cached <= TRACK_CACHE_LEN, "{cached}");
+        assert!(chan.losses().skipped() > 0, "evictions must surface");
+    }
+
+    #[test]
+    fn a_hub_sized_fleet_keeps_every_roll_call_proof() {
+        const FLEET: u32 = 200;
+        let mut chan = channel(&AdsbParams::default());
+        let mut lost = Tally::default();
+        for n in 0..FLEET {
+            chan.observe(0x40_0000 + n, 0, true, &mut lost);
+        }
+        for n in 0..FLEET {
+            let reply = altitude_reply(0x40_0000 + n, 30_000, 0);
+            assert!(
+                chan.vouched(0x40_0000 + n, 0),
+                "lost the proof for aircraft {n}"
+            );
+            assert_eq!(
+                chan.message(&reply, 4, 0x40_0000 + n, 0, &mut lost).df,
+                Some(4)
+            );
+        }
+        assert_eq!(lost.skipped(), 0);
     }
 
     #[test]
     fn a_stale_even_odd_pair_is_not_paired() {
-        let mut chan = channel(AdsbParams::default());
+        let mut chan = channel(&AdsbParams::default());
         let stale = chan.cpr_pair_max_age;
         let even = published("8D40621D58C382D690C8AC");
         let odd = published("8D40621D58C386435CC412");
         let icao = 0x40_621D;
-        assert!(chan.message(&even, 17, icao, 0).lat.is_none());
-        assert!(chan.message(&odd, 17, icao, stale + 1).lat.is_none());
-        assert!(chan.message(&even, 17, icao, stale + 2).lat.is_some());
+        assert!(
+            chan.message(&even, 17, icao, 0, &mut Tally::default())
+                .lat
+                .is_none()
+        );
+        assert!(
+            chan.message(&odd, 17, icao, stale + 1, &mut Tally::default())
+                .lat
+                .is_none()
+        );
+        assert!(
+            chan.message(&even, 17, icao, stale + 2, &mut Tally::default())
+                .lat
+                .is_some()
+        );
         assert_eq!(chan.cpr.first().map(|a| a.icao), Some(0x40_621D));
     }
 
@@ -1477,7 +1647,7 @@ mod tests {
         squitter(icao, me_identification("DLH123"))
     }
 
-    fn decode_replies(p: AdsbParams, frames: &[Vec<u8>]) -> Vec<AdsbMessage> {
+    fn decode_replies(p: &AdsbParams, frames: &[Vec<u8>]) -> Vec<AdsbMessage> {
         let iq = transmission(frames, 300.0, LEVEL, INPUT_RATE_HZ);
         feed(&mut channel(p), &iq, &[4_096])
     }
@@ -1486,10 +1656,10 @@ mod tests {
     fn an_all_call_reply_reports_the_aircraft_and_its_air_ground_state() {
         for (capability, on_ground) in [(4, Some(true)), (5, Some(false)), (6, None), (0, None)] {
             let msg = only(decode_replies(
-                AdsbParams::default(),
+                &AdsbParams::default(),
                 &[all_call_reply(0x3C_6444, capability, 0)],
             ));
-            assert_eq!(msg.df, 11);
+            assert_eq!(msg.df, Some(11));
             assert_eq!(msg.icao, "3C6444");
             assert_eq!(msg.on_ground, on_ground, "capability {capability}");
             assert_eq!(msg.type_code, None);
@@ -1500,14 +1670,14 @@ mod tests {
     fn an_all_call_reply_survives_its_interrogator_identifier() {
         for interrogator in [0, 1, 15, ALL_CALL_PI_MAX] {
             let msg = only(decode_replies(
-                AdsbParams::default(),
+                &AdsbParams::default(),
                 &[all_call_reply(0x40_621D, 5, interrogator)],
             ));
             assert_eq!(msg.icao, "40621D", "interrogator {interrogator}");
         }
         assert!(
             decode_replies(
-                AdsbParams::default(),
+                &AdsbParams::default(),
                 &[all_call_reply(0x40_621D, 5, ALL_CALL_PI_MAX + 1)]
             )
             .is_empty()
@@ -1520,33 +1690,33 @@ mod tests {
         let reply = altitude_reply(icao, 36_000, 0);
 
         assert!(
-            decode_replies(AdsbParams::default(), std::slice::from_ref(&reply)).is_empty(),
+            decode_replies(&AdsbParams::default(), std::slice::from_ref(&reply)).is_empty(),
             "an unvouched reply must not become an aircraft"
         );
 
-        let msgs = decode_replies(AdsbParams::default(), &[proof(icao), reply]);
+        let msgs = decode_replies(&AdsbParams::default(), &[proof(icao), reply]);
         assert_eq!(msgs.len(), 2, "{msgs:?}");
-        assert_eq!(msgs[1].df, 4);
+        assert_eq!(msgs[1].df, Some(4));
         assert_eq!(msgs[1].icao, "3C6444");
         assert_eq!(msgs[1].altitude_ft, Some(36_000));
     }
 
     #[test]
     fn proof_of_an_address_goes_stale() {
-        let mut chan = channel(AdsbParams::default());
+        let mut chan = channel(&AdsbParams::default());
         let window = chan.roll_call_max_age;
-        chan.observe(0x3C_6444, 0, true);
+        chan.observe(0x3C_6444, 0, true, &mut Tally::default());
         assert!(chan.vouched(0x3C_6444, window));
         assert!(!chan.vouched(0x3C_6444, window + 1));
 
-        chan.observe(0x3C_6444, window, false);
+        chan.observe(0x3C_6444, window, false, &mut Tally::default());
         assert!(!chan.vouched(0x3C_6444, window + 1));
     }
 
     #[test]
     fn noise_does_not_become_replies_from_an_aircraft_already_known() {
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(0x3C_6444, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(0x3C_6444, 0, true, &mut Tally::default());
         let mut iq = vec![Complex::new(0.0f32, 0.0); 4_000_000];
         add_noise(&mut iq, 0x5EED_4321, 1.0);
         assert!(feed(&mut chan, &iq, &[65_536]).is_empty());
@@ -1555,8 +1725,8 @@ mod tests {
     #[test]
     fn every_squawk_round_trips_through_an_identity_reply() {
         let icao = 0x3C_6444;
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(icao, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(icao, 0, true, &mut Tally::default());
         for code in 0..4_096u32 {
             let text = format!(
                 "{}{}{}{}",
@@ -1566,7 +1736,7 @@ mod tests {
                 code & 7
             );
             let frame = identity_reply(icao, &text, 0);
-            let msg = chan.message(&frame, 5, icao, 0);
+            let msg = chan.message(&frame, 5, icao, 0, &mut Tally::default());
             assert_eq!(msg.squawk.as_deref(), Some(text.as_str()));
             assert_eq!(
                 msg.altitude_ft, None,
@@ -1578,12 +1748,13 @@ mod tests {
     #[test]
     fn a_surveillance_altitude_reply_decodes_on_both_sides_of_the_q_bit() {
         let icao = 0x3C_6444;
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(icao, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(icao, 0, true, &mut Tally::default());
         for alt_ft in [-1_000, 0, 725, 36_000, 50_175, 50_200, 62_000] {
             let frame = altitude_reply(icao, alt_ft, 0);
             assert_eq!(
-                chan.message(&frame, 4, icao, 0).altitude_ft,
+                chan.message(&frame, 4, icao, 0, &mut Tally::default())
+                    .altitude_ft,
                 Some(alt_ft),
                 "{alt_ft} ft"
             );
@@ -1595,8 +1766,8 @@ mod tests {
     #[test]
     fn flight_status_answers_air_ground_only_when_it_says_so() {
         let icao = 0x3C_6444;
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(icao, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(icao, 0, true, &mut Tally::default());
         for (fs, on_ground) in [
             (0, Some(false)),
             (1, Some(true)),
@@ -1607,7 +1778,8 @@ mod tests {
         ] {
             let frame = altitude_reply(icao, 5_000, fs);
             assert_eq!(
-                chan.message(&frame, 4, icao, 0).on_ground,
+                chan.message(&frame, 4, icao, 0, &mut Tally::default())
+                    .on_ground,
                 on_ground,
                 "flight status {fs}"
             );
@@ -1618,7 +1790,7 @@ mod tests {
     fn comm_b_replies_carry_the_surveillance_field_and_a_bds20_callsign() {
         let icao = 0x40_621D;
         let msgs = decode(
-            AdsbParams::default(),
+            &AdsbParams::default(),
             &[
                 proof(icao),
                 comm_b_altitude_reply(icao, 24_000, 0, mb_identification("KLM1023")),
@@ -1629,11 +1801,11 @@ mod tests {
         let [_, altitude, identity] = &msgs[..] else {
             unreachable!()
         };
-        assert_eq!(altitude.df, 20);
+        assert_eq!(altitude.df, Some(20));
         assert_eq!(altitude.altitude_ft, Some(24_000));
         assert_eq!(altitude.callsign.as_deref(), Some("KLM1023"));
         assert_eq!(altitude.on_ground, Some(false));
-        assert_eq!(identity.df, 21);
+        assert_eq!(identity.df, Some(21));
         assert_eq!(identity.squawk.as_deref(), Some("7421"));
         assert_eq!(identity.callsign.as_deref(), Some("KLM1023"));
         assert_eq!(identity.on_ground, Some(true));
@@ -1642,14 +1814,20 @@ mod tests {
     #[test]
     fn a_register_that_is_not_bds20_yields_no_callsign() {
         let icao = 0x3C_6444;
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(icao, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(icao, 0, true, &mut Tally::default());
 
         let mut other = mb_identification("KLM1023");
         other[0] = 0x40;
         assert_eq!(
-            chan.message(&other_reply(icao, other), 20, icao, 0)
-                .callsign,
+            chan.message(
+                &other_reply(icao, other),
+                20,
+                icao,
+                0,
+                &mut Tally::default()
+            )
+            .callsign,
             None
         );
 
@@ -1657,8 +1835,14 @@ mod tests {
         undefined[0] = 0x20;
         undefined[1] = 0xFF;
         assert_eq!(
-            chan.message(&other_reply(icao, undefined), 20, icao, 0)
-                .callsign,
+            chan.message(
+                &other_reply(icao, undefined),
+                20,
+                icao,
+                0,
+                &mut Tally::default()
+            )
+            .callsign,
             None
         );
     }
@@ -1689,14 +1873,15 @@ mod tests {
 
     #[test]
     fn mismatched_params_variant_is_rejected() {
-        let mut chan = channel(AdsbParams::default());
-        let err = chan.apply(settings(ChannelParams::Nfm(NfmParams::default())));
+        let mut chan = channel(&AdsbParams::default());
+        let err = chan.apply(
+            settings(ChannelParams::bare("nfm")),
+            &mut ChannelOutputs::default(),
+        );
         assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
         let built = AdsbChannel::new(
-            ChannelCtx {
-                input_rate: INPUT_RATE_HZ,
-            },
-            settings(ChannelParams::Nfm(NfmParams::default())),
+            ChannelCtx::at(INPUT_RATE_HZ),
+            settings(ChannelParams::bare("nfm")),
         );
         assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
@@ -1704,10 +1889,8 @@ mod tests {
     #[test]
     fn wrong_input_rate_is_rejected() {
         let built = AdsbChannel::new(
-            ChannelCtx {
-                input_rate: 48_000.0,
-            },
-            adsb_params(AdsbParams::default()),
+            ChannelCtx::at(48_000.0),
+            adsb_params(&AdsbParams::default()),
         );
         assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
     }
@@ -1736,12 +1919,7 @@ mod tests {
                 ..AdsbParams::default()
             },
         ] {
-            let built = AdsbChannel::new(
-                ChannelCtx {
-                    input_rate: INPUT_RATE_HZ,
-                },
-                adsb_params(bad.clone()),
-            );
+            let built = AdsbChannel::new(ChannelCtx::at(INPUT_RATE_HZ), adsb_params(&bad));
             assert!(
                 matches!(built, Err(ChannelError::InvalidSettings(_))),
                 "{bad:?} must be rejected"
@@ -1765,20 +1943,20 @@ mod tests {
 
     #[test]
     fn air_air_replies_from_a_known_aircraft_carry_altitude() {
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(0x3C_6444, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(0x3C_6444, 0, true, &mut Tally::default());
         let mut frame = air_air_reply(0x3C_6444, 37_000, false);
         let (icao, proved) = chan.attribute(&mut frame, 0, 0).expect("vouched");
         assert_eq!((icao, proved), (0x3C_6444, false));
-        let m = chan.message(&frame, 0, icao, 0);
+        let m = chan.message(&frame, 0, icao, 0, &mut Tally::default());
         assert_eq!((m.altitude_ft, m.on_ground), (Some(37_000), Some(false)));
     }
 
     #[test]
     fn soft_bits_repair_a_squitter_from_a_known_aircraft() {
         let clean = squitter(0x3C_6444, me_identification("DLH123"));
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(0x3C_6444, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(0x3C_6444, 0, true, &mut Tally::default());
         let mut sliced = doubtful(&clean, &[40, 97]);
         let (df, len, icao) = chan.chase(&mut sliced, 0).expect("two weak bits repair");
         assert_eq!((df, len, icao), (17, LONG_BYTES, 0x3C_6444));
@@ -1788,15 +1966,15 @@ mod tests {
     #[test]
     fn soft_bits_never_invent_an_unknown_aircraft() {
         let clean = squitter(0x3C_6444, me_identification("DLH123"));
-        let chan = channel(AdsbParams::default());
+        let chan = channel(&AdsbParams::default());
         assert!(chan.chase(&mut doubtful(&clean, &[40, 97]), 0).is_none());
     }
 
     #[test]
     fn address_parity_repairs_stay_within_two_bits() {
         let clean = altitude_reply(0x3C_6444, 37_000, 0);
-        let mut chan = channel(AdsbParams::default());
-        chan.observe(0x3C_6444, 0, true);
+        let mut chan = channel(&AdsbParams::default());
+        chan.observe(0x3C_6444, 0, true, &mut Tally::default());
         assert!(chan.chase(&mut doubtful(&clean, &[20, 41]), 0).is_some());
         assert!(
             chan.chase(&mut doubtful(&clean, &[20, 33, 41]), 0)
@@ -1825,7 +2003,7 @@ mod tests {
         let iq = off_air_recording();
 
         let messages = feed(
-            &mut channel(AdsbParams::default()),
+            &mut channel(&AdsbParams::default()),
             &iq,
             &[997, 65_536, 4_096, 1],
         );
@@ -1840,7 +2018,8 @@ mod tests {
                 .collect(),
             "{messages:?}"
         );
-        let formats: std::collections::BTreeSet<u8> = messages.iter().map(|m| m.df).collect();
+        let formats: std::collections::BTreeSet<u8> =
+            messages.iter().filter_map(|m| m.df).collect();
         assert_eq!(
             formats,
             [4, 5, 11, 17, 20, 21].into_iter().collect(),
@@ -1850,7 +2029,7 @@ mod tests {
         let reply = |icao: &str, df: u8| {
             messages
                 .iter()
-                .find(|m| m.icao == icao && m.df == df)
+                .find(|m| m.icao == icao && m.df == Some(df))
                 .unwrap_or_else(|| panic!("no DF{df} from {icao}: {messages:?}"))
                 .clone()
         };
@@ -1888,7 +2067,7 @@ mod tests {
         let iq = off_air_recording();
 
         let messages = feed(
-            &mut channel(AdsbParams {
+            &mut channel(&AdsbParams {
                 ref_lat: Some(50.453_789),
                 ref_lon: Some(6.731_607),
                 ..AdsbParams::default()

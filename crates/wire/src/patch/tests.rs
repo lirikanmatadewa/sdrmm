@@ -1,15 +1,17 @@
 use super::*;
 use crate::{
-    CallGate, EventKind,
+    CallGate, DeviceBackend, EventKind,
     channel::ChannelSettings,
+    decode::test_kinds,
     filter::{EventFilterNode, MAX_FILTER_IDS},
     network::NetworkExportNode,
 };
 
 fn ports_for(kind: &str) -> Vec<PortSpec> {
-    NodeKind::parse(kind)
-        .map(NodeKind::ports)
-        .unwrap_or_default()
+    if processors::NAMES.contains(&kind) {
+        return processors::body(kind).ports(None);
+    }
+    NodeKind::parse(kind).map_or_default(NodeKind::ports)
 }
 
 fn node(id: &str, body: NodeBody) -> PatchNode {
@@ -28,6 +30,7 @@ fn channel(id: &str, ty: &str) -> PatchNode {
         NodeBody::Channel(ChannelNode {
             channel_type: ty.to_owned(),
             tuning_locked: false,
+            audio: Default::default(),
         }),
     )
 }
@@ -55,29 +58,29 @@ fn refused(from: (&str, &str), to: (&str, &str), refusal: Refusal) -> PatchError
 fn descriptors() -> Vec<ChannelDescriptor> {
     vec![
         ChannelDescriptor {
-            type_id: "nfm".to_owned(),
-            name: "NFM".to_owned(),
+            type_id: "probe_voice".to_owned(),
+            name: "Voice".to_owned(),
             bandwidth_hz: 12_500.0,
             input_rate_hz: 48_000.0,
-            emits: vec![EventKind::Tone, EventKind::Scrambler],
+            emits: vec![test_kinds::TEXT],
             calls: Some(CallGate::Squelch),
             ..ChannelDescriptor::default()
         },
         ChannelDescriptor {
-            type_id: "adsb".to_owned(),
-            name: "ADS-B".to_owned(),
+            type_id: "probe_station".to_owned(),
+            name: "Station".to_owned(),
             bandwidth_hz: 2_000_000.0,
             input_rate_hz: 2_000_000.0,
             has_audio: false,
-            emits: vec![EventKind::Adsb],
+            emits: vec![test_kinds::STATION],
             ..ChannelDescriptor::default()
         },
         ChannelDescriptor {
-            type_id: "dmr".to_owned(),
-            name: "DMR".to_owned(),
+            type_id: "probe_dv".to_owned(),
+            name: "DV".to_owned(),
             bandwidth_hz: 12_500.0,
             input_rate_hz: 48_000.0,
-            emits: vec![EventKind::Dv],
+            emits: vec![EventKind::DV],
             calls: Some(CallGate::Frames),
             ..ChannelDescriptor::default()
         },
@@ -93,7 +96,7 @@ fn a_channel_offers_events_when_it_emits_or_gates_calls() {
             .map(|port| port.payload.kinds())
     };
     let analog = ChannelDescriptor {
-        type_id: "am".to_owned(),
+        type_id: "probe_am".to_owned(),
         calls: Some(CallGate::Squelch),
         ..ChannelDescriptor::default()
     };
@@ -102,18 +105,17 @@ fn a_channel_offers_events_when_it_emits_or_gates_calls() {
         has_audio: true,
         ..ChannelDescriptor::default()
     };
-    let only = |kinds: &[EventKind]| kinds.iter().copied().collect::<crate::KindSet>();
-    let nfm = &descriptors()[0];
+    let only = |kinds: &[EventKind]| kinds.iter().cloned().collect::<crate::KindSet>();
+    let voice = &descriptors()[0];
     assert_eq!(
-        events(nfm),
-        Some(only(&[
-            EventKind::Tone,
-            EventKind::Scrambler,
-            EventKind::Call
-        ]))
+        events(voice),
+        Some(only(&[test_kinds::TEXT, EventKind::CALL]))
     );
-    assert_eq!(events(&descriptors()[1]), Some(only(&[EventKind::Adsb])));
-    assert_eq!(events(&analog), Some(only(&[EventKind::Call])));
+    assert_eq!(
+        events(&descriptors()[1]),
+        Some(only(&[test_kinds::STATION]))
+    );
+    assert_eq!(events(&analog), Some(only(&[EventKind::CALL])));
     assert_eq!(events(&silent), None);
 }
 
@@ -136,7 +138,7 @@ fn an_event_filter_passes_events_through_and_bounds_its_lists() {
         nodes: vec![node(
             "filter",
             NodeBody::EventFilter(EventFilterNode {
-                kinds: vec![crate::EventKind::Call],
+                kinds: vec![crate::EventKind::CALL],
                 ..EventFilterNode::default()
             }),
         )],
@@ -159,20 +161,21 @@ fn an_event_filter_passes_events_through_and_bounds_its_lists() {
 fn a_channel_can_reach_an_event_output_through_a_filter() {
     let graph = PatchGraph {
         nodes: vec![
-            channel("dmr", "dmr"),
+            channel("probe_dv", "probe_dv"),
             node("filter", NodeBody::EventFilter(EventFilterNode::default())),
             node(
                 "output",
                 NodeBody::EventOutput(EventOutputNode {
+                    message: String::new(),
                     target: crate::EventOutputTarget::Webhook {
-                        url: "https://discord.com/api/webhooks/1/token".to_owned(),
+                        account: "a1".to_owned(),
                         format: crate::WebhookFormat::Discord,
                     },
                 }),
             ),
         ],
         edges: vec![
-            edge(("dmr", "events"), ("filter", "events")),
+            edge(("probe_dv", "events"), ("filter", "events")),
             edge(("filter", "events"), ("output", "events")),
         ],
     };
@@ -184,8 +187,8 @@ fn workspace() -> PatchGraph {
         nodes: vec![
             node("dev", NodeBody::Device(DeviceNode::default())),
             node("scope", NodeBody::Scope),
-            channel("ch", "nfm"),
-            node("spk", NodeBody::Speaker),
+            channel("ch", "probe_voice"),
+            node("spk", NodeBody::Speaker(crate::SpeakerNode::default())),
         ],
         edges: vec![
             edge(("dev", "iq"), ("scope", "iq")),
@@ -214,8 +217,9 @@ fn topology_ignores_where_a_face_sits_and_what_it_is_called() {
 
     let mut retyped = graph.clone();
     retyped.nodes[1].body = NodeBody::Channel(ChannelNode {
-        channel_type: "am".to_owned(),
+        channel_type: "probe_am".to_owned(),
         tuning_locked: false,
+        audio: Default::default(),
     });
     assert!(!graph.same_topology(&retyped));
 
@@ -226,10 +230,10 @@ fn topology_ignores_where_a_face_sits_and_what_it_is_called() {
 
 #[test]
 fn node_body_is_adjacently_tagged_and_flattened_onto_the_node() {
-    let json = serde_json::to_value(channel("ch", "nfm")).unwrap();
+    let json = serde_json::to_value(channel("ch", "probe_voice")).unwrap();
     assert_eq!(json["id"], "ch");
     assert_eq!(json["kind"], "channel");
-    assert_eq!(json["data"]["channel_type"], "nfm");
+    assert_eq!(json["data"]["channel_type"], "probe_voice");
     assert!(json.get("size").is_none());
     assert!(json.get("label").is_none());
 
@@ -254,6 +258,9 @@ fn a_device_node_saved_before_the_frequency_lock_existed_still_loads_unlocked() 
         device: device.device,
         locked_streams: vec![1],
         split_tuning: false,
+        stopped: false,
+        radio_use: crate::RadioUse::Receive,
+        waiting: false,
     });
     let json = serde_json::to_string(&locked).expect("serialize the body");
     let NodeBody::Device(back) =
@@ -266,8 +273,27 @@ fn a_device_node_saved_before_the_frequency_lock_existed_still_loads_unlocked() 
 }
 
 #[test]
+fn a_device_node_receives_unless_told_otherwise_and_saves_only_a_change() {
+    let stored = r#"{"id":"dev","kind":"device","data":{},"position":{"x":0.0,"y":0.0}}"#;
+    let back: PatchNode = serde_json::from_str(stored).expect("an older device node parses");
+    let NodeBody::Device(device) = &back.body else {
+        panic!("the node is still a device");
+    };
+    assert_eq!(device.radio_use, crate::RadioUse::Receive);
+    let json = serde_json::to_value(&back).expect("serialize");
+    assert!(json["data"].get("radio_use").is_none());
+
+    let both = NodeBody::Device(DeviceNode {
+        radio_use: crate::RadioUse::Both,
+        ..DeviceNode::default()
+    });
+    let json = serde_json::to_value(&both).expect("serialize");
+    assert_eq!(json["data"]["radio_use"], "both");
+}
+
+#[test]
 fn a_channel_node_saved_before_the_frequency_lock_existed_still_loads_unlocked() {
-    let stored = r#"{"id":"ch","kind":"channel","data":{"channel_type":"nfm"},"position":{"x":0.0,"y":0.0}}"#;
+    let stored = r#"{"id":"ch","kind":"channel","data":{"channel_type":"probe_voice"},"position":{"x":0.0,"y":0.0}}"#;
     let back: PatchNode = serde_json::from_str(stored).expect("an older channel node parses");
     let NodeBody::Channel(channel) = back.body else {
         panic!("the node is still a channel");
@@ -277,6 +303,7 @@ fn a_channel_node_saved_before_the_frequency_lock_existed_still_loads_unlocked()
     let locked = NodeBody::Channel(ChannelNode {
         channel_type: channel.channel_type,
         tuning_locked: true,
+        audio: Default::default(),
     });
     let json = serde_json::to_string(&locked).expect("serialize the body");
     assert_eq!(
@@ -313,9 +340,9 @@ fn a_dmr_trunk_system_takes_its_own_radio_before_a_control_frequency() {
                 node("radio", NodeBody::Device(DeviceNode::default())),
                 node(
                     "system",
-                    NodeBody::DmrTrunk(DmrTrunkNode {
+                    NodeBody::Trunk(TrunkNode {
                         control_hz,
-                        ..DmrTrunkNode::default()
+                        ..TrunkNode::default()
                     }),
                 ),
             ],
@@ -335,17 +362,17 @@ fn a_dmr_trunk_system_takes_its_own_radio_before_a_control_frequency() {
 
 #[test]
 fn a_dmr_trunk_system_refuses_a_channel_search_it_cannot_run() {
-    let searching = |ranges: Vec<DmrSearchRange>| {
+    let searching = |ranges: Vec<TrunkSearchRange>| {
         PatchGraph {
             nodes: vec![node(
                 "system",
-                NodeBody::DmrTrunk(DmrTrunkNode {
-                    discovery: DmrDiscovery {
+                NodeBody::Trunk(TrunkNode {
+                    discovery: TrunkDiscovery {
                         enabled: true,
                         ranges,
                         max_probes: 4,
                     },
-                    ..DmrTrunkNode::default()
+                    ..TrunkNode::default()
                 }),
             )],
             edges: Vec::new(),
@@ -353,14 +380,14 @@ fn a_dmr_trunk_system_refuses_a_channel_search_it_cannot_run() {
         .validate()
     };
 
-    searching(vec![DmrSearchRange {
+    searching(vec![TrunkSearchRange {
         start_hz: 451_000_000,
         end_hz: 451_500_000,
         step_hz: 12_500,
     }])
     .expect("a range the search can hold");
     assert_eq!(
-        searching(vec![DmrSearchRange {
+        searching(vec![TrunkSearchRange {
             start_hz: 450_000_000,
             end_hz: 460_000_000,
             step_hz: 12_500,
@@ -369,7 +396,7 @@ fn a_dmr_trunk_system_refuses_a_channel_search_it_cannot_run() {
         "a range wider than the search can hold was accepted"
     );
     assert_eq!(
-        searching(vec![DmrSearchRange {
+        searching(vec![TrunkSearchRange {
             start_hz: 451_500_000,
             end_hz: 451_000_000,
             step_hz: 12_500,
@@ -377,7 +404,7 @@ fn a_dmr_trunk_system_refuses_a_channel_search_it_cannot_run() {
         Err(PatchError::NodeSettings("system".to_owned()))
     );
     assert_eq!(
-        searching(vec![DmrSearchRange {
+        searching(vec![TrunkSearchRange {
             start_hz: 451_000_000,
             end_hz: 451_100_000,
             step_hz: 500,
@@ -387,14 +414,17 @@ fn a_dmr_trunk_system_refuses_a_channel_search_it_cannot_run() {
 }
 
 #[test]
-fn a_dmr_trunk_system_refuses_a_channel_plan_it_cannot_use() {
-    let planned = |channel_map: Vec<DmrChannelEntry>| {
+fn a_trunk_system_refuses_a_voice_key_that_is_not_hex() {
+    let keyed = |key: &str| {
         PatchGraph {
             nodes: vec![node(
                 "system",
-                NodeBody::DmrTrunk(DmrTrunkNode {
-                    channel_map,
-                    ..DmrTrunkNode::default()
+                NodeBody::Trunk(TrunkNode {
+                    keys: vec![crate::VoiceKey {
+                        key_id: 137,
+                        key: key.to_owned(),
+                    }],
+                    ..TrunkNode::default()
                 }),
             )],
             edges: Vec::new(),
@@ -402,25 +432,49 @@ fn a_dmr_trunk_system_refuses_a_channel_plan_it_cannot_use() {
         .validate()
     };
 
-    planned(vec![DmrChannelEntry {
+    keyed("58FFA35A8C").expect("a hex key");
+    for refused in ["", "58FFA35A8G", &"A".repeat(65)] {
+        assert_eq!(
+            keyed(refused),
+            Err(PatchError::NodeSettings("system".to_owned())),
+            "{refused:?} was accepted"
+        );
+    }
+}
+
+#[test]
+fn a_dmr_trunk_system_refuses_a_channel_plan_it_cannot_use() {
+    let planned = |channel_map: Vec<TrunkChannelEntry>| {
+        PatchGraph {
+            nodes: vec![node(
+                "system",
+                NodeBody::Trunk(TrunkNode {
+                    channel_map,
+                    ..TrunkNode::default()
+                }),
+            )],
+            edges: Vec::new(),
+        }
+        .validate()
+    };
+
+    planned(vec![TrunkChannelEntry {
         lcn: 17,
         freq_hz: 451_012_500,
     }])
     .expect("a channel anyone could tune");
     assert_eq!(
-        planned(vec![DmrChannelEntry {
+        planned(vec![TrunkChannelEntry {
             lcn: 17,
             freq_hz: 0,
         }]),
         Err(PatchError::NodeSettings("system".to_owned()))
     );
-    assert_eq!(
-        planned(vec![DmrChannelEntry {
-            lcn: MAX_DMR_LOGICAL_CHANNEL + 1,
-            freq_hz: 451_012_500,
-        }]),
-        Err(PatchError::NodeSettings("system".to_owned()))
-    );
+    planned(vec![TrunkChannelEntry {
+        lcn: 0x1234,
+        freq_hz: 851_068_750,
+    }])
+    .expect("a channel number past twelve bits, as P25 names them");
 }
 
 #[test]
@@ -428,15 +482,16 @@ fn an_event_output_accepts_decoder_and_completed_call_events() {
     let output = node(
         "output",
         NodeBody::EventOutput(EventOutputNode {
+            message: String::new(),
             target: crate::EventOutputTarget::Webhook {
-                url: "https://discord.com/api/webhooks/1/token".to_owned(),
+                account: "a1".to_owned(),
                 format: crate::WebhookFormat::Discord,
             },
         }),
     );
     let calls = PatchGraph {
         nodes: vec![
-            node("system", NodeBody::DmrTrunk(DmrTrunkNode::default())),
+            node("system", NodeBody::Trunk(TrunkNode::default())),
             output.clone(),
         ],
         edges: vec![edge(("system", "events"), ("output", "events"))],
@@ -444,7 +499,7 @@ fn an_event_output_accepts_decoder_and_completed_call_events() {
     calls.validate().expect("completed calls");
 
     let decoded = PatchGraph {
-        nodes: vec![channel("carrier", "dmr"), output],
+        nodes: vec![channel("carrier", "probe_dv"), output],
         edges: vec![edge(("carrier", "events"), ("output", "events"))],
     };
     decoded.validate().expect("decoded events");
@@ -482,7 +537,7 @@ fn a_network_sink_takes_a_radio_or_a_channel_but_not_both() {
     let graph = |edges: Vec<PatchEdge>| PatchGraph {
         nodes: vec![
             node("dev", NodeBody::Device(DeviceNode::default())),
-            channel("ch", "nfm"),
+            channel("ch", "probe_voice"),
             node("net", NodeBody::NetworkExport(NetworkExportNode::default())),
         ],
         edges,
@@ -509,12 +564,12 @@ fn a_network_sink_takes_a_radio_or_a_channel_but_not_both() {
 }
 
 #[test]
-fn a_baseband_recorder_takes_every_channel_wired_into_it() {
+fn a_recorder_takes_every_channel_wired_into_it() {
     let graph = PatchGraph {
         nodes: vec![
-            channel("a", "nfm"),
-            channel("b", "nfm"),
-            node("files", NodeBody::BasebandRecorder(RecorderNode::default())),
+            channel("a", "probe_voice"),
+            channel("b", "probe_voice"),
+            node("files", NodeBody::Recorder(RecorderNode::default())),
         ],
         edges: vec![
             edge(("a", "baseband"), ("files", "baseband")),
@@ -523,33 +578,54 @@ fn a_baseband_recorder_takes_every_channel_wired_into_it() {
     };
     graph
         .validate_against(&descriptors())
-        .expect("a baseband recorder fans in");
+        .expect("a recorder fans channels in");
 }
 
 #[test]
-fn a_time_machine_holds_a_window_the_engine_can_afford() {
+fn a_recorder_takes_a_radio_or_channels_but_not_both() {
+    let graph = PatchGraph {
+        nodes: vec![
+            node("dev", NodeBody::Device(DeviceNode::default())),
+            channel("ch", "probe_voice"),
+            node("rec", NodeBody::Recorder(RecorderNode::default())),
+        ],
+        edges: vec![
+            edge(("dev", "iq"), ("rec", "iq")),
+            edge(("ch", "baseband"), ("rec", "baseband")),
+        ],
+    };
+    assert_eq!(
+        graph.validate(),
+        Err(refused(
+            ("ch", "baseband"),
+            ("rec", "baseband"),
+            Refusal::Group
+        ))
+    );
+}
+
+#[test]
+fn a_recorder_holds_a_pre_roll_the_engine_can_afford() {
     let graph = |seconds: u32| PatchGraph {
         nodes: vec![
             node("dev", NodeBody::Device(DeviceNode::default())),
             node(
-                "history",
-                NodeBody::TimeMachine(crate::TimeMachineNode {
-                    history_seconds: seconds,
+                "rec",
+                NodeBody::Recorder(RecorderNode {
+                    recording: false,
+                    pre_roll_s: seconds,
                 }),
             ),
         ],
-        edges: vec![edge(("dev", "iq"), ("history", "iq"))],
+        edges: vec![edge(("dev", "iq"), ("rec", "iq"))],
     };
-    graph(crate::DEFAULT_TIME_MACHINE_SECONDS)
-        .validate()
-        .expect("the default window");
-    for refused in [0, crate::MAX_TIME_MACHINE_SECONDS + 1] {
-        assert_eq!(
-            graph(refused).validate(),
-            Err(PatchError::NodeSettings("history".to_owned())),
-            "{refused} s"
-        );
+    for allowed in [0, crate::DEFAULT_PRE_ROLL_S, crate::MAX_PRE_ROLL_S] {
+        graph(allowed).validate().expect("a pre-roll it can hold");
     }
+    assert_eq!(
+        graph(crate::MAX_PRE_ROLL_S + 1).validate(),
+        Err(PatchError::NodeSettings("rec".to_owned()))
+    );
 }
 
 #[test]
@@ -557,7 +633,7 @@ fn a_dmr_trunk_system_takes_a_radio_and_hands_out_events() {
     let graph = PatchGraph {
         nodes: vec![
             node("radio", NodeBody::Device(DeviceNode::default())),
-            node("system", NodeBody::DmrTrunk(DmrTrunkNode::default())),
+            node("system", NodeBody::Trunk(TrunkNode::default())),
             node("log", NodeBody::DecoderLog(Default::default())),
         ],
         edges: vec![
@@ -569,8 +645,8 @@ fn a_dmr_trunk_system_takes_a_radio_and_hands_out_events() {
 
     let carrier = PatchGraph {
         nodes: vec![
-            channel("carrier", "dmr"),
-            node("system", NodeBody::DmrTrunk(DmrTrunkNode::default())),
+            channel("carrier", "probe_dv"),
+            node("system", NodeBody::Trunk(TrunkNode::default())),
         ],
         edges: vec![edge(("carrier", "events"), ("system", "events"))],
     };
@@ -587,7 +663,7 @@ fn a_dmr_trunk_system_takes_a_radio_and_hands_out_events() {
 #[test]
 fn a_conditional_port_is_refused_on_a_type_that_lacks_it() {
     let mut graph = workspace();
-    graph.nodes[2] = channel("ch", "adsb");
+    graph.nodes[2] = channel("ch", "probe_station");
     let err = graph.validate_against(&descriptors()).unwrap_err();
     assert_eq!(
         err,
@@ -689,7 +765,9 @@ fn the_only_type_level_cycles_are_the_guarded_transforms() {
             .filter(|port| port.direction == PortDirection::Out)
             .any(|out| {
                 to.ports.iter().any(|input| {
-                    input.direction == PortDirection::In && wire_allowed(from, out, to, input)
+                    input.direction == PortDirection::In
+                        && input.port_type != PortType::Transmit
+                        && wire_allowed(from, out, to, input)
                 })
             })
     };
@@ -713,8 +791,60 @@ fn the_only_type_level_cycles_are_the_guarded_transforms() {
         .collect();
     assert_eq!(
         cycle,
-        vec!["event_filter", "audio_fx", "passive_radar", "triangulation"]
+        vec!["event_filter", "triangulation", "transcriber", "voice_chat"]
     );
+}
+
+#[test]
+fn two_voice_chats_bridge_one_way_but_never_loop() {
+    let chat = |id: &str| node(id, NodeBody::VoiceChat(crate::VoiceChatNode::default()));
+    let bridged = PatchGraph {
+        nodes: vec![chat("a"), chat("b")],
+        edges: vec![edge(("a", AUDIO_PORT), ("b", AUDIO_PORT))],
+    };
+    assert_eq!(bridged.validate(), Ok(()));
+    let looped = PatchGraph {
+        edges: vec![
+            edge(("a", AUDIO_PORT), ("b", AUDIO_PORT)),
+            edge(("b", AUDIO_PORT), ("a", AUDIO_PORT)),
+        ],
+        ..bridged
+    };
+    assert!(matches!(looped.validate(), Err(PatchError::Cycle(_))));
+}
+
+#[test]
+fn every_audio_input_takes_a_voice() {
+    let chat = || NodeBody::VoiceChat(crate::VoiceChatNode::default());
+    let into = |source: PatchNode, sink: NodeBody| {
+        let graph = PatchGraph {
+            nodes: vec![source, node("sink", sink)],
+            edges: vec![edge(("src", AUDIO_PORT), ("sink", AUDIO_PORT))],
+        };
+        match graph.validate() {
+            Ok(()) => None,
+            Err(PatchError::Refused { refusal, .. }) => Some(refusal.text()),
+            Err(other) => panic!("expected a refusal, got {other}"),
+        }
+    };
+    let microphone = || {
+        node(
+            "src",
+            NodeBody::Microphone(crate::MicrophoneNode::default()),
+        )
+    };
+    assert_eq!(into(channel("src", "probe_voice"), chat()), None);
+    assert_eq!(into(microphone(), chat()), None);
+    assert_eq!(into(node("src", chat()), chat()), None);
+    let encoder = || NodeBody::Encoder(crate::EncoderNode::default());
+    assert_eq!(into(microphone(), encoder()), None);
+    assert_eq!(into(node("src", chat()), encoder()), None);
+    let speaker = || NodeBody::Speaker(crate::SpeakerNode::default());
+    assert_eq!(into(microphone(), speaker()), None);
+    assert_eq!(into(node("src", chat()), speaker()), None);
+    let recorder = || NodeBody::AudioRecorder(crate::AudioRecorderNode::default());
+    assert_eq!(into(microphone(), recorder()), None);
+    assert_eq!(into(node("src", chat()), recorder()), None);
 }
 
 fn wire_allowed(from: &NodeTypeInfo, out: &PortSpec, to: &NodeTypeInfo, input: &PortSpec) -> bool {
@@ -724,7 +854,7 @@ fn wire_allowed(from: &NodeTypeInfo, out: &PortSpec, to: &NodeTypeInfo, input: &
     let body = |info: &NodeTypeInfo| {
         let mut body = info.default_body.clone();
         if let NodeBody::Channel(channel) = &mut body {
-            channel.channel_type = "adsb".to_owned();
+            channel.channel_type = "probe_station".to_owned();
         }
         body
     };
@@ -752,8 +882,10 @@ fn every_node_the_palette_offers_round_trips_and_validates_on_its_own() {
         assert_eq!(back, entry.default_body);
 
         let mut node = node("solo", back);
-        if let NodeBody::Channel(channel) = &mut node.body {
-            channel.channel_type = "nfm".to_owned();
+        match &mut node.body {
+            NodeBody::Channel(channel) => channel.channel_type = "probe_voice".to_owned(),
+            NodeBody::Processor(processor) => processor.processor_type = "probe_meter".to_owned(),
+            _ => {}
         }
         let graph = PatchGraph {
             nodes: vec![node],
@@ -817,13 +949,24 @@ fn a_chain_of_filters_is_not_a_loop() {
 }
 
 #[test]
-fn no_radio_offers_a_transmit_input() {
+fn a_radio_takes_a_transmitter_and_only_a_transmitter_feeds_it() {
     let ports = ports_for("device");
-    assert!(
-        ports
-            .iter()
-            .all(|port| port.direction == PortDirection::Out)
-    );
+    assert!(ports.iter().all(|port| {
+        port.direction == PortDirection::Out
+            || matches!(port.port_type, PortType::Control | PortType::Transmit)
+    }));
+    let catalog = PatchCatalog::build();
+    let feeders: Vec<&str> = catalog
+        .nodes
+        .iter()
+        .filter(|entry| {
+            entry.ports.iter().any(|port| {
+                port.direction == PortDirection::Out && port.port_type == PortType::Transmit
+            })
+        })
+        .map(|entry| entry.kind.as_str())
+        .collect();
+    assert_eq!(feeders, ["transmit"]);
     let mut retransmit = workspace();
     retransmit
         .nodes
@@ -850,6 +993,7 @@ fn a_scanner_keeps_its_settings() {
             lockouts: vec![227_360_000.0],
             ..crate::ScanSettings::default()
         },
+        running: true,
     });
     let json = serde_json::to_string(&kept).expect("serialize");
     assert_eq!(
@@ -859,18 +1003,19 @@ fn a_scanner_keeps_its_settings() {
 }
 
 #[test]
-fn a_decoder_log_keeps_its_grouping() {
+fn a_decoder_log_keeps_its_grouping_and_row_limit() {
     let body: NodeBody =
         serde_json::from_str(r#"{"kind":"decoder_log","data":{}}"#).expect("a plain log");
     assert_eq!(body, NodeBody::DecoderLog(DecoderLogNode::default()));
 
     let grouped: NodeBody =
-        serde_json::from_str(r#"{"kind":"decoder_log","data":{"group":"station"}}"#)
+        serde_json::from_str(r#"{"kind":"decoder_log","data":{"group":"station","limit":2000}}"#)
             .expect("a grouped log");
     assert_eq!(
         grouped,
         NodeBody::DecoderLog(DecoderLogNode {
-            group: Some(crate::LogGroupKey::Station)
+            group: Some(crate::LogGroupKey::Station),
+            limit: Some(2000),
         })
     );
 }
@@ -903,17 +1048,13 @@ fn a_scanner_owns_the_one_decoder_its_wire_runs_into() {
     a_radio
         .edges
         .push(edge(("scan", "control"), ("dev2", "control")));
-    assert_eq!(
-        a_radio.validate(),
-        Err(PatchError::UnknownPort(PortRef {
-            node: "dev2".to_owned(),
-            port: "control".to_owned()
-        })),
-        "a radio is driven through its decoders, never directly"
+    assert!(
+        matches!(a_radio.validate(), Err(PatchError::Refused { .. })),
+        "a radio is swept through its decoders, never directly"
     );
 
     let mut two_decoders = driven.clone();
-    two_decoders.nodes.push(channel("ch2", "am"));
+    two_decoders.nodes.push(channel("ch2", "probe_am"));
     two_decoders
         .edges
         .push(edge(("scan", "control"), ("ch2", "control")));
@@ -981,21 +1122,21 @@ fn ids_geometry_and_labels_are_bounded() {
 #[test]
 fn device_refs_match_by_serial_then_key_then_singleton() {
     let hardware = DeviceInfo {
-        driver: "rtlsdr".to_owned(),
+        driver: DeviceBackend::RTLSDR,
         key: "0".to_owned(),
         label: "RTL-SDR".to_owned(),
         serial: Some("00000001".to_owned()),
         profile: None,
     };
     let file = DeviceInfo {
-        driver: "virtual".to_owned(),
+        driver: DeviceBackend::VIRTUAL,
         key: "file:/rec/capture".to_owned(),
         label: "capture".to_owned(),
         serial: None,
         profile: None,
     };
     let band = DeviceInfo {
-        driver: "virtual".to_owned(),
+        driver: DeviceBackend::VIRTUAL,
         key: "band".to_owned(),
         label: "Test band".to_owned(),
         serial: None,
@@ -1016,7 +1157,7 @@ fn device_refs_match_by_serial_then_key_then_singleton() {
     }));
 
     let duo = DeviceInfo {
-        driver: "soapy".to_owned(),
+        driver: DeviceBackend::SOAPY,
         key: "123456@DT".to_owned(),
         label: "Dual Tuner".to_owned(),
         serial: Some("123456".to_owned()),
@@ -1039,12 +1180,12 @@ fn device_refs_match_by_serial_then_key_then_singleton() {
     );
 
     let singleton = DeviceRef {
-        backend: "hackrf".to_owned(),
+        backend: DeviceBackend::HACKRF,
         serial: None,
         key: None,
     };
     assert!(singleton.matches(&DeviceInfo {
-        driver: "hackrf".to_owned(),
+        driver: DeviceBackend::HACKRF,
         key: "0".to_owned(),
         label: "HackRF One".to_owned(),
         serial: None,
@@ -1074,7 +1215,7 @@ fn a_channel_takes_every_radio_that_may_carry_it() {
 #[test]
 fn a_decoder_feed_names_the_radio_stream_it_taps() {
     let mut graph = workspace();
-    graph.nodes.push(channel("ch2", "adsb"));
+    graph.nodes.push(channel("ch2", "probe_station"));
     graph.edges.push(edge(("dev", "iq3"), ("ch2", "iq")));
     let patch = resolve::compile(&graph, &ResolveCtx::default()).expect("a stream-3 wire is valid");
     let taps = |id: &str| -> Vec<(String, String)> {
@@ -1103,6 +1244,24 @@ fn stream_ports_number_from_two_and_round_trip() {
         Some(15),
         "the last storable name"
     );
+}
+
+#[test]
+fn a_lane_port_is_parsed_against_the_lane_cap_not_the_stream_cap() {
+    use crate::array::MAX_ARRAY_LANES;
+
+    for lane in 0..MAX_ARRAY_LANES {
+        let name = stream_port(ARRAY_LANE_PORT, lane);
+        assert_eq!(port_lane(ARRAY_LANE_PORT, &name), Some(lane));
+    }
+    let past = stream_port(ARRAY_LANE_PORT, MAX_ARRAY_LANES);
+    assert_eq!(port_lane(ARRAY_LANE_PORT, &past), None);
+    assert_eq!(
+        PortRepeat::PerLane.limit(),
+        MAX_ARRAY_LANES,
+        "lane ports carry the lane cap"
+    );
+    assert_eq!(PortRepeat::PerRxStream.limit(), MAX_STREAMS);
 }
 
 #[test]
@@ -1163,8 +1322,7 @@ fn a_channel_tap_cannot_be_wired_where_a_wideband_stream_belongs() {
             .nodes
             .iter()
             .find(|entry| entry.kind.as_str() == kind)
-            .map(|entry| entry.ports.clone())
-            .unwrap_or_default()
+            .map_or_default(|entry| entry.ports.clone())
     };
     let takes = |kind: &str, port_type: PortType| {
         ports_of(kind)
@@ -1179,17 +1337,14 @@ fn a_channel_tap_cannot_be_wired_where_a_wideband_stream_belongs() {
         "a channel taps out its own passband"
     );
     assert!(!takes("channel", PortType::Baseband));
-    assert!(!takes("recorder", PortType::Baseband));
+    assert!(takes("recorder", PortType::Baseband));
     assert!(takes("recorder", PortType::Iq));
     assert!(!takes("recorder", PortType::Audio));
     assert!(takes("audio_recorder", PortType::Audio));
     assert!(!takes("audio_recorder", PortType::Iq));
     assert!(!takes("signal_map", PortType::Baseband));
     assert!(!takes("scope", PortType::Baseband));
-    assert!(
-        takes("baseband_scope", PortType::Baseband),
-        "the baseband scope is what reads it"
-    );
+    assert!(takes("network_export", PortType::Baseband));
 
     let mut graph = workspace();
     graph.edges.push(edge(("ch", "baseband"), ("ch", "iq")));
@@ -1342,14 +1497,14 @@ fn the_catalog_describes_every_node_kind_once() {
         .iter()
         .find(|n| n.kind.as_str() == "channel")
         .expect("channel in the palette");
-    assert!(channel.needs_channel_type);
+    assert_eq!(channel.picks, Some(Picks::Decoder));
     assert_eq!(
         channel
             .ports
             .iter()
             .find(|p| p.name == "audio")
             .map(|p| p.payload.clone()),
-        Some(Payload::Audio)
+        Some(Payload::audio(&[crate::AudioOrigin::Channel]))
     );
 
     let json = serde_json::to_value(&catalog).unwrap();
@@ -1602,85 +1757,134 @@ fn a_phone_source_needs_a_valid_id() {
 }
 
 #[test]
-fn default_params_come_from_the_type_id() {
-    let params = ChannelParams::default_for("ssb").expect("ssb is a channel type");
-    assert_eq!(params.type_id(), "ssb");
+fn new_settings_take_the_stated_frequency_and_params() {
     assert_eq!(
-        ChannelSettings::default_for("ssb").expect("ssb is a channel type"),
-        serde_json::from_str(r#"{"params":{"type":"ssb","settings":{}}}"#).unwrap()
+        ChannelSettings::new(crate::DEFAULT_FREQUENCY_HZ, ChannelParams::bare("probe")),
+        serde_json::from_str(r#"{"params":{"type":"probe","settings":{}}}"#).unwrap()
     );
-    assert_eq!(ChannelParams::default_for("telefax"), None);
-    assert_eq!(ChannelSettings::default_for("telefax"), None);
 }
 
-fn recording(id: &str, stem: Option<&str>) -> PatchNode {
+fn pinned(id: &str, backend: DeviceBackend, key: Option<&str>) -> PatchNode {
     node(
         id,
-        NodeBody::Recording(RecordingNode {
-            recording: stem.map(str::to_owned),
+        NodeBody::Device(DeviceNode {
+            device: Some(DeviceRef {
+                backend,
+                serial: None,
+                key: key.map(str::to_owned),
+            }),
+            ..DeviceNode::default()
         }),
     )
 }
 
+fn recording(id: &str, stem: Option<&str>) -> PatchNode {
+    pinned(id, DeviceBackend::RECORDING, stem)
+}
+
 #[test]
-fn a_recording_node_opens_the_recording_its_stem_names() {
-    let body = NodeBody::Recording(RecordingNode {
-        recording: Some("2026-09-16T10-00-00".to_owned()),
-    });
+fn a_device_node_pinned_to_a_recording_opens_the_stem_it_names() {
+    let body = recording("rec", Some("2026-09-16T10-00-00")).body;
     assert_eq!(
-        body.device_ref("recording:9f2c"),
+        body.device_ref("rec"),
         Some(DeviceRef {
-            backend: RECORDING_DRIVER_ID.to_owned(),
+            backend: DeviceBackend::RECORDING,
             serial: None,
             key: Some("2026-09-16T10-00-00".to_owned()),
         })
     );
-    assert!(
-        NodeBody::Recording(RecordingNode::default())
-            .device_ref("recording:9f2c")
-            .is_none()
-    );
+    assert!(recording("rec", None).body.device_ref("rec").is_none());
 }
 
 #[test]
-fn a_signal_generator_opens_the_generator_its_node_names() {
-    let body = NodeBody::SignalGen(SignalGenNode::default());
+fn a_generator_takes_the_key_of_the_node_that_holds_it() {
+    let body = pinned("gen:9f2c", DeviceBackend::VIRTUAL, Some("gen-")).body;
     assert_eq!(
-        body.device_ref("signal_gen:9f2c"),
+        body.device_ref("gen:9f2c"),
         Some(DeviceRef {
-            backend: SIGGEN_DRIVER_ID.to_owned(),
+            backend: DeviceBackend::VIRTUAL,
             serial: None,
-            key: Some("signal_gen-9f2c".to_owned()),
+            key: Some("gen-gen-9f2c".to_owned()),
         })
+    );
+    let copied = body.device_ref("gen:other").expect("a copy opens its own");
+    assert_eq!(copied.key.as_deref(), Some("gen-gen-other"));
+}
+
+#[test]
+fn a_plain_virtual_radio_keeps_the_key_it_was_given() {
+    let body = pinned("dev", DeviceBackend::VIRTUAL, Some("band")).body;
+    assert_eq!(
+        body.device_ref("dev").and_then(|pinned| pinned.key),
+        Some("band".to_owned())
     );
 }
 
 #[test]
 fn a_stopped_generator_stays_stopped_when_the_patch_is_applied_again() {
-    let stopped = NodeBody::SignalGen(SignalGenNode { running: false });
-    assert!(stopped.device_ref("signal_gen:9f2c").is_none());
+    let stopped = NodeBody::Device(DeviceNode {
+        device: Some(DeviceRef {
+            backend: DeviceBackend::VIRTUAL,
+            serial: None,
+            key: Some("gen-gen".to_owned()),
+        }),
+        stopped: true,
+        ..DeviceNode::default()
+    });
+    assert!(stopped.device_ref("gen").is_none());
     assert!(stopped.opens_device());
 
     let saved: NodeBody = serde_json::from_value(serde_json::json!({
-        "kind": "signal_gen",
-        "data": { "running": false }
+        "kind": "device",
+        "data": { "device": { "backend": "virtual", "key": "gen-gen" }, "stopped": true }
     }))
     .expect("a stopped generator round-trips");
     assert_eq!(saved, stopped);
+}
 
-    let older: NodeBody =
-        serde_json::from_value(serde_json::json!({ "kind": "signal_gen", "data": {} }))
-            .expect("a generator saved before the switch existed");
-    assert_eq!(older, NodeBody::SignalGen(SignalGenNode { running: true }));
+#[test]
+fn a_stopped_radio_keeps_its_reference_and_claims_no_device() {
+    let reference = DeviceRef {
+        backend: DeviceBackend::RTLSDR,
+        serial: Some("00000001".to_owned()),
+        key: None,
+    };
+    let stopped = NodeBody::Device(DeviceNode {
+        device: Some(reference.clone()),
+        stopped: true,
+        ..DeviceNode::default()
+    });
+    assert!(stopped.device_ref("dev").is_none());
+    assert!(stopped.stopped());
+    assert!(stopped.opens_device());
+
+    let json = serde_json::to_value(&stopped).expect("serialize the body");
+    assert_eq!(json["data"]["stopped"], true);
+    assert_eq!(
+        serde_json::from_value::<NodeBody>(json).expect("a stopped radio round-trips"),
+        stopped
+    );
+
+    let running = NodeBody::Device(DeviceNode {
+        device: Some(reference),
+        ..DeviceNode::default()
+    });
+    assert!(!running.stopped());
+    assert!(
+        serde_json::to_value(&running).expect("serialize the body")["data"]
+            .get("stopped")
+            .is_none()
+    );
+    assert!(!NodeBody::Device(DeviceNode::default()).stopped());
 }
 
 #[test]
 fn every_source_that_opens_a_radio_is_bound_like_one() {
     let graph = PatchGraph {
         nodes: vec![
-            node("dev", NodeBody::Device(DeviceNode::default())),
+            pinned("dev", DeviceBackend::RTLSDR, Some("0")),
             recording("rec", Some("take")),
-            node("gen", NodeBody::SignalGen(SignalGenNode::default())),
+            pinned("gen", DeviceBackend::VIRTUAL, Some("gen-")),
             node("scope", NodeBody::Scope),
         ],
         edges: Vec::new(),
@@ -1692,16 +1896,56 @@ fn every_source_that_opens_a_radio_is_bound_like_one() {
 
 #[test]
 fn a_recording_and_a_generator_each_carry_one_iq_output() {
-    for body in [
-        NodeBody::Recording(RecordingNode::default()),
-        NodeBody::SignalGen(SignalGenNode::default()),
+    for node in [
+        recording("rec", Some("take")),
+        pinned("gen", DeviceBackend::VIRTUAL, Some("gen-")),
     ] {
-        let ports = body.ports(None);
-        assert_eq!(ports.len(), 1, "{}", body.kind());
-        assert_eq!(ports[0].port_type, PortType::Iq);
-        assert_eq!(ports[0].direction, PortDirection::Out);
-        assert_eq!(body.category(), NodeCategory::Source);
+        let ports = node.body.ports(None);
+        let iq: Vec<_> = ports
+            .iter()
+            .filter(|port| port.port_type == PortType::Iq)
+            .collect();
+        assert_eq!(iq.len(), 1, "{}", node.id);
+        assert_eq!(iq[0].direction, PortDirection::Out);
+        assert_eq!(node.body.category(), NodeCategory::Source);
     }
+}
+
+#[test]
+fn only_a_recording_sends_a_position() {
+    let sends = |node: PatchNode| {
+        node.body.ports(None).iter().any(|port| {
+            port.port_type == PortType::Position && port.direction == PortDirection::Out
+        })
+    };
+    assert!(sends(recording("rec", Some("take"))));
+    assert!(!sends(pinned("gen", DeviceBackend::VIRTUAL, Some("gen-"))));
+    assert!(!sends(pinned("dev", DeviceBackend::VIRTUAL, Some("band"))));
+    assert!(!sends(node(
+        "bare",
+        NodeBody::Device(DeviceNode::default())
+    )));
+
+    let graph = PatchGraph {
+        nodes: vec![recording("rec", Some("take")), node("map", NodeBody::Map)],
+        edges: vec![edge(("rec", POSITION_PORT), ("map", POSITION_PORT))],
+    };
+    assert_eq!(graph.validate(), Ok(()));
+}
+
+#[test]
+fn only_a_generator_sends_synthetic_iq() {
+    let synthetic = pinned("gen", DeviceBackend::VIRTUAL, Some("gen-"))
+        .body
+        .ports(None);
+    assert_eq!(
+        synthetic[0].payload,
+        Payload::iq(&[crate::IqOrigin::Synthetic])
+    );
+    let radio = pinned("dev", DeviceBackend::VIRTUAL, Some("band"))
+        .body
+        .ports(None);
+    assert_eq!(radio[0].payload, Payload::iq(&[crate::IqOrigin::Radio]));
 }
 
 #[test]
@@ -1737,17 +1981,25 @@ fn every_catalog_entry_has_a_short_summary() {
 }
 
 #[test]
-fn the_catalog_offers_a_recording_and_a_generator_as_sources() {
+fn the_catalog_offers_one_source_that_opens_a_radio() {
     let catalog = PatchCatalog::build();
-    for kind in ["recording", "signal_gen"] {
-        let entry = catalog
-            .nodes
-            .iter()
-            .find(|entry| entry.kind.as_str() == kind)
-            .unwrap_or_else(|| panic!("{kind} is in the catalog"));
-        assert_eq!(entry.category, NodeCategory::Source);
-        assert!(!entry.needs_channel_type);
-        assert_eq!(entry.ports.len(), 1);
+    let sources: Vec<&str> = catalog
+        .nodes
+        .iter()
+        .filter(|entry| entry.role == Role::OpensRadio)
+        .map(|entry| entry.kind.as_str())
+        .collect();
+    assert_eq!(sources, ["device"]);
+    let entry = catalog
+        .nodes
+        .iter()
+        .find(|entry| entry.kind == NodeKind::Device)
+        .expect("device is in the catalog");
+    assert_eq!(entry.category, NodeCategory::Source);
+    assert_eq!(entry.picks, None);
+    assert_eq!(entry.ports.len(), 3);
+    for retired in ["recording", "signal_gen"] {
+        assert!(NodeKind::parse(retired).is_none(), "{retired} is retired");
     }
 }
 
@@ -1797,7 +2049,7 @@ fn spectrum_monitor_takes_a_lane_and_hands_out_events() {
 fn a_spectrum_monitor_carries_the_kinds_of_the_protocols_it_decodes() {
     let mut types = descriptors();
     for descriptor in &mut types {
-        descriptor.identifiable = descriptor.type_id != "adsb";
+        descriptor.identifiable = descriptor.type_id != "probe_station";
     }
     let kinds = |monitor: crate::SpectrumMonitorNode| {
         NodeBody::SpectrumMonitor(monitor)
@@ -1806,26 +2058,21 @@ fn a_spectrum_monitor_carries_the_kinds_of_the_protocols_it_decodes() {
             .find(|port| port.port_type == PortType::Events)
             .map(|port| port.payload.kinds())
     };
-    let only = |kinds: &[EventKind]| kinds.iter().copied().collect::<crate::KindSet>();
+    let only = |kinds: &[EventKind]| kinds.iter().cloned().collect::<crate::KindSet>();
     assert_eq!(
         kinds(crate::SpectrumMonitorNode::default()),
         Some(only(&[
-            EventKind::Transmission,
-            EventKind::Tone,
-            EventKind::Scrambler,
-            EventKind::Dv,
+            EventKind::TRANSMISSION,
+            test_kinds::TEXT,
+            EventKind::DV,
         ]))
     );
     assert_eq!(
         kinds(crate::SpectrumMonitorNode {
-            disabled_protocols: vec!["dmr".to_owned()],
+            disabled_protocols: vec!["probe_dv".to_owned()],
             ..crate::SpectrumMonitorNode::default()
         }),
-        Some(only(&[
-            EventKind::Transmission,
-            EventKind::Tone,
-            EventKind::Scrambler,
-        ]))
+        Some(only(&[EventKind::TRANSMISSION, test_kinds::TEXT,]))
     );
 }
 
@@ -1853,8 +2100,9 @@ fn a_satellite_drives_many_decoders_but_a_decoder_answers_to_one_controller() {
         node(
             id,
             NodeBody::Channel(ChannelNode {
-                channel_type: "nfm".to_owned(),
+                channel_type: "probe_voice".to_owned(),
                 tuning_locked: false,
+                audio: Default::default(),
             }),
         )
     };
@@ -1904,21 +2152,44 @@ fn a_satellite_with_nonsense_settings_is_refused() {
 }
 
 #[test]
-fn a_rotator_follows_a_satellite_and_nothing_else() {
+fn a_rotator_follows_whatever_points_and_nothing_else() {
     let mut graph = PatchGraph {
         nodes: vec![
             node("sat", NodeBody::Satellite(crate::SatelliteNode::default())),
+            node("aim", NodeBody::Aim(crate::AimNode::default())),
+            node("sky", NodeBody::SkyScan(crate::SkyScanNode::default())),
             node("scan", NodeBody::Scanner(ScannerNode::default())),
             node("rot", NodeBody::Rotator(crate::RotatorNode::default())),
         ],
         edges: vec![edge(("sat", "control"), ("rot", "control"))],
     };
     assert_eq!(graph.validate(), Ok(()));
+    for pointer in ["aim", "sky"] {
+        graph.edges = vec![edge((pointer, "control"), ("rot", "control"))];
+        assert_eq!(graph.validate(), Ok(()), "{pointer}");
+    }
     graph.edges = vec![edge(("scan", "control"), ("rot", "control"))];
     assert_eq!(
         graph.validate().map_err(|error| error.to_string()),
         Err("Rotator takes pointing".to_owned())
     );
+}
+
+#[test]
+fn a_sky_scan_with_nonsense_settings_is_refused() {
+    let graph = PatchGraph {
+        nodes: vec![node(
+            "sky",
+            NodeBody::SkyScan(crate::SkyScanNode {
+                settings: crate::SkyScanParams {
+                    step_deg: 0.0,
+                    ..crate::SkyScanParams::default()
+                },
+            }),
+        )],
+        edges: Vec::new(),
+    };
+    assert!(matches!(graph.validate(), Err(PatchError::NodeSettings(_))));
 }
 
 #[test]
@@ -1936,50 +2207,70 @@ fn a_rotator_with_nonsense_settings_is_refused() {
     assert!(matches!(graph.validate(), Err(PatchError::NodeSettings(_))));
 }
 
-fn audio_fx(id: &str) -> PatchNode {
-    node(id, NodeBody::AudioFx(crate::AudioFxNode::default()))
-}
-
 #[test]
-fn audio_fx_sits_between_a_channel_and_its_speaker() {
+fn a_decoder_with_audio_settings_out_of_range_is_refused() {
     let mut graph = workspace();
-    graph.nodes.push(audio_fx("fx"));
-    graph.edges.pop();
-    graph.edges.push(edge(("ch", "audio"), ("fx", "audio")));
-    graph.edges.push(edge(("fx", "audio"), ("spk", "audio")));
-    assert!(graph.validate().is_ok());
-}
-
-#[test]
-fn audio_fx_wired_back_into_itself_is_a_loop() {
-    let graph = PatchGraph {
-        nodes: vec![audio_fx("a"), audio_fx("b")],
-        edges: vec![
-            edge(("a", "audio"), ("b", "audio")),
-            edge(("b", "audio"), ("a", "audio")),
-        ],
+    let NodeBody::Channel(channel) = &mut graph.nodes[2].body else {
+        panic!("ch is a decoder");
     };
-    assert!(matches!(graph.validate(), Err(PatchError::Cycle(_))));
-}
-
-#[test]
-fn audio_fx_with_settings_outside_their_range_is_refused() {
-    let mut fx = crate::AudioFxNode::default();
-    fx.settings.denoise.strength = 3.0;
-    let graph = PatchGraph {
-        nodes: vec![node("fx", NodeBody::AudioFx(fx))],
-        edges: Vec::new(),
-    };
+    channel.audio.denoise.strength = 3.0;
     assert_eq!(
         graph.validate(),
-        Err(PatchError::NodeSettings("fx".to_owned()))
+        Err(PatchError::NodeSettings("ch".to_owned()))
+    );
+}
+
+#[test]
+fn a_decoder_runs_its_listeners_through_its_own_audio_chain_only_while_on() {
+    let mut graph = workspace();
+    assert_eq!(graph.audio_fx("ch"), None);
+    let NodeBody::Channel(channel) = &mut graph.nodes[2].body else {
+        panic!("ch is a decoder");
+    };
+    channel.audio.auto_notch = true;
+    assert_eq!(graph.audio_fx("ch").as_deref(), Some("ch"));
+    assert_eq!(graph.audio_fx("nowhere"), None);
+}
+
+#[test]
+fn every_node_with_an_audio_output_carries_audio_fx() {
+    for kind in NodeKind::ALL {
+        let speaks = kind
+            .ports()
+            .iter()
+            .any(|port| port.direction == PortDirection::Out && port.port_type == PortType::Audio);
+        let body = NodeBody::default_for(*kind);
+        assert_eq!(
+            body.audio_chain().is_some(),
+            speaks,
+            "{} has an audio output exactly when it has Audio FX",
+            kind.as_str()
+        );
+    }
+}
+
+#[test]
+fn a_microphone_with_audio_settings_out_of_range_is_refused() {
+    let mut graph = workspace();
+    let mut microphone = crate::MicrophoneNode::default();
+    microphone.audio.denoise.strength = 3.0;
+    graph.nodes.push(PatchNode {
+        id: "mic".to_owned(),
+        body: NodeBody::Microphone(microphone),
+        position: Position { x: 0.0, y: 0.0 },
+        size: None,
+        label: None,
+    });
+    assert_eq!(
+        graph.validate(),
+        Err(PatchError::NodeSettings("mic".to_owned()))
     );
 }
 
 fn radio(key: &str) -> DeviceNode {
     DeviceNode {
         device: Some(DeviceRef {
-            backend: "rtltcp".to_owned(),
+            backend: DeviceBackend::RTLTCP,
             serial: None,
             key: Some(key.to_owned()),
         }),
@@ -2017,4 +2308,269 @@ fn triangulation_without_data_loads_with_defaults() {
 }
 
 mod arrays;
+pub(crate) mod processors;
 mod registry;
+
+#[test]
+fn a_speaker_with_no_settings_loads_on_the_system_output() {
+    let body: NodeBody = serde_json::from_str(r#"{"kind":"speaker","data":{}}"#).expect("speaker");
+    assert_eq!(body, NodeBody::Speaker(SpeakerNode::default()));
+}
+
+fn speaker(output: Option<SpeakerOutput>) -> SpeakerNode {
+    SpeakerNode {
+        output,
+        ..SpeakerNode::default()
+    }
+}
+
+#[test]
+fn a_speaker_keeps_its_output_by_name() {
+    let body = NodeBody::Speaker(speaker(Some(SpeakerOutput::Listener("js8".to_owned()))));
+    let json = serde_json::to_string(&body).expect("speaker json");
+    assert_eq!(
+        json,
+        r#"{"kind":"speaker","data":{"output":"js8","volumes":{}}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<NodeBody>(&json).expect("speaker"),
+        body
+    );
+}
+
+#[test]
+fn a_speaker_on_the_server_round_trips() {
+    for (server, json) in [
+        (
+            None,
+            r#"{"kind":"speaker","data":{"output":{"server":null},"volumes":{}}}"#,
+        ),
+        (
+            Some("hw".to_owned()),
+            r#"{"kind":"speaker","data":{"output":{"server":"hw"},"volumes":{}}}"#,
+        ),
+    ] {
+        let speaker = speaker(Some(SpeakerOutput::Server { server }));
+        let body = NodeBody::Speaker(speaker.clone());
+        assert_eq!(serde_json::to_string(&body).expect("speaker json"), json);
+        assert_eq!(
+            serde_json::from_str::<NodeBody>(json).expect("speaker"),
+            body
+        );
+        assert!(speaker.server_output().is_some());
+    }
+    assert_eq!(SpeakerNode::default().server_output(), None);
+}
+
+#[test]
+fn a_speaker_output_name_is_bounded() {
+    let named = |name: String| speaker(Some(SpeakerOutput::Listener(name)));
+    let served = |name: String| speaker(Some(SpeakerOutput::Server { server: Some(name) }));
+    assert!(SpeakerNode::default().valid());
+    assert!(speaker(Some(SpeakerOutput::Server { server: None })).valid());
+    assert!(named("ä".repeat(MAX_SPEAKER_OUTPUT_LEN)).valid());
+    assert!(!named("x".repeat(MAX_SPEAKER_OUTPUT_LEN + 1)).valid());
+    assert!(!named(String::new()).valid());
+    assert!(!served(String::new()).valid());
+    assert!(!served("x".repeat(MAX_SPEAKER_OUTPUT_LEN + 1)).valid());
+}
+
+#[test]
+fn a_speaker_output_with_a_stray_key_is_refused() {
+    for output in [r#"{"listener":"js8"}"#, r#"{"server":null,"sever":"hw"}"#] {
+        let json = format!(r#"{{"kind":"speaker","data":{{"output":{output}}}}}"#);
+        assert!(
+            serde_json::from_str::<NodeBody>(&json).is_err(),
+            "{output} played on the server"
+        );
+    }
+}
+
+#[test]
+fn a_speaker_volume_is_keyed_by_a_node_id() {
+    let mut node = SpeakerNode::default();
+    node.volumes.insert("n".repeat(MAX_NODE_ID_LEN), 0.5);
+    assert!(node.valid());
+    node.volumes.insert("n".repeat(MAX_NODE_ID_LEN + 1), 0.5);
+    assert!(!node.valid());
+
+    let crowded = SpeakerNode {
+        volumes: (0..=MAX_EDGES).map(|n| (format!("n{n}"), 1.0)).collect(),
+        ..SpeakerNode::default()
+    };
+    assert!(!crowded.valid());
+}
+
+#[test]
+fn a_speaker_keeps_each_wires_volume() {
+    let mut node = SpeakerNode::default();
+    node.volumes.insert("ch".to_owned(), 0.5);
+    let body = NodeBody::Speaker(node.clone());
+    let json = serde_json::to_string(&body).expect("speaker json");
+    assert_eq!(
+        json,
+        r#"{"kind":"speaker","data":{"output":null,"volumes":{"ch":0.5}}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<NodeBody>(&json).expect("speaker"),
+        body
+    );
+    assert!(node.valid());
+    assert_eq!(node.volume("other"), 1.0);
+    assert_eq!(node.gain("other"), 1.0);
+    assert!((node.gain("ch") - 10f32.powf(-1.5)).abs() < 1e-6);
+    node.volumes.insert("muted".to_owned(), 0.0);
+    assert_eq!(node.gain("muted"), 0.0);
+    node.volumes.insert("loud".to_owned(), 1.5);
+    assert!(!node.valid());
+}
+
+fn repeater(edges: Vec<PatchEdge>) -> PatchGraph {
+    use crate::transmit::{EncoderNode, TransmitNode};
+    PatchGraph {
+        nodes: vec![
+            node("radio", NodeBody::Device(DeviceNode::default())),
+            node(
+                "ch",
+                NodeBody::Channel(ChannelNode {
+                    channel_type: "nfm".to_owned(),
+                    tuning_locked: false,
+                    audio: Default::default(),
+                }),
+            ),
+            node(
+                "mod",
+                NodeBody::Encoder(EncoderNode {
+                    encoder_type: "nfm".to_owned(),
+                    settings: serde_json::Value::Null,
+                    audio: Default::default(),
+                }),
+            ),
+            node("tx", NodeBody::Transmit(TransmitNode::default())),
+        ],
+        edges,
+    }
+}
+
+#[test]
+fn a_radio_may_send_what_it_hears_because_the_antenna_closes_no_loop() {
+    let wires = vec![
+        edge(("radio", "iq"), ("ch", "iq")),
+        edge(("ch", "audio"), ("mod", "audio")),
+        edge(("mod", "baseband"), ("tx", "baseband")),
+        edge(("tx", "transmit"), ("radio", "transmit")),
+    ];
+    repeater(wires.clone()).validate().expect("a repeater");
+    let mut reordered = wires;
+    reordered.rotate_right(1);
+    repeater(reordered)
+        .validate()
+        .expect("the same patch whichever wire came first");
+}
+
+#[test]
+fn an_encoder_with_audio_settings_out_of_range_is_refused() {
+    let mut graph = repeater(Vec::new());
+    let NodeBody::Encoder(encoder) = &mut graph.nodes[2].body else {
+        panic!("mod is an encoder");
+    };
+    encoder.audio.denoise.strength = 3.0;
+    assert_eq!(
+        graph.validate(),
+        Err(PatchError::NodeSettings("mod".to_owned()))
+    );
+}
+
+#[test]
+fn a_transmitter_takes_one_source_and_only_it_feeds_a_radio() {
+    assert_eq!(
+        repeater(vec![
+            edge(("radio", "iq"), ("tx", "iq")),
+            edge(("mod", "baseband"), ("tx", "baseband")),
+        ])
+        .validate(),
+        Err(refused(
+            ("mod", "baseband"),
+            ("tx", "baseband"),
+            Refusal::Group
+        ))
+    );
+    assert!(matches!(
+        repeater(vec![edge(("mod", "baseband"), ("radio", "transmit"))]).validate(),
+        Err(PatchError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn a_recording_and_a_generator_have_nothing_to_transmit_from() {
+    let pinned = |backend, key: &str| DeviceRef {
+        backend,
+        serial: None,
+        key: Some(key.to_owned()),
+    };
+    for device in [
+        pinned(DeviceBackend::RECORDING, "2026-09-16T10-00-00"),
+        pinned(DeviceBackend::VIRTUAL, &crate::patch::generator_key("node")),
+    ] {
+        let body = NodeBody::Device(DeviceNode {
+            device: Some(device),
+            ..DeviceNode::default()
+        });
+        assert!(
+            body.ports(None)
+                .iter()
+                .all(|port| port.port_type != PortType::Transmit)
+        );
+    }
+}
+
+#[test]
+fn a_trunk_system_refuses_a_channel_band_it_cannot_place_channels_with() {
+    let banded = |band: TrunkBand| {
+        PatchGraph {
+            nodes: vec![node(
+                "system",
+                NodeBody::Trunk(TrunkNode {
+                    band: Some(band),
+                    ..TrunkNode::default()
+                }),
+            )],
+            edges: Vec::new(),
+        }
+        .validate()
+    };
+
+    banded(TrunkBand {
+        base_hz: 423_000_000,
+        spacing_hz: 12_500,
+    })
+    .expect("a band of 12.5 kHz channels");
+    for (base_hz, spacing_hz) in [(0, 12_500), (423_000_000, 0), (423_000_000, 2_000_000)] {
+        assert_eq!(
+            banded(TrunkBand {
+                base_hz,
+                spacing_hz
+            }),
+            Err(PatchError::NodeSettings("system".to_owned())),
+            "{base_hz} / {spacing_hz} was accepted"
+        );
+    }
+}
+
+#[test]
+fn a_band_counts_channels_up_from_its_base() {
+    let band = TrunkBand {
+        base_hz: 423_000_000,
+        spacing_hz: 12_500,
+    };
+    assert_eq!(band.frequency(0), 423_000_000);
+    assert_eq!(band.frequency(48), 423_600_000);
+}
+
+#[test]
+fn a_device_ref_to_a_backend_this_build_lacks_round_trips() {
+    let stored = serde_json::json!({ "backend": "kraken", "serial": "1234" });
+    let reference: DeviceRef = serde_json::from_value(stored.clone()).expect("reads back");
+    assert_eq!(reference.backend.as_str(), "kraken");
+    assert_eq!(serde_json::to_value(&reference).expect("writes"), stored);
+}

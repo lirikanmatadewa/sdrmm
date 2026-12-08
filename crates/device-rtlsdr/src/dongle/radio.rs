@@ -1,10 +1,14 @@
+use std::sync::{Arc, atomic::AtomicBool};
+
+use sdrmm_usb_stream::Pauser;
+
 use super::{
     board::Board,
     chip::Chip,
     demod::{self, Branch, CRYSTAL_HZ, DIRECT_MAX_HZ},
     eeprom,
     error::{Invalid, Result},
-    tuner::{self, ChipBus, GAINS, Tuner, TunerKind},
+    tuner::{self, ChipBus, Tuner, TunerKind},
     usb::{Transport, UsbControl},
 };
 
@@ -55,6 +59,8 @@ pub(crate) struct Radio<T: Transport> {
     center_hz: Option<u32>,
     direct: DirectSampling,
     bias_tee_at_start: bool,
+    pauser: Option<Pauser>,
+    pause_for_control: Arc<AtomicBool>,
 }
 
 impl<T: Transport> Radio<T> {
@@ -82,11 +88,31 @@ impl<T: Transport> Radio<T> {
             center_hz: None,
             direct: DirectSampling::Off,
             bias_tee_at_start,
+            pauser: None,
+            pause_for_control: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub(crate) const fn chip(&self) -> &Chip<T> {
         &self.chip
+    }
+
+    pub(crate) fn pauser(&self) -> Option<Pauser> {
+        self.pauser.clone()
+    }
+
+    pub(crate) fn set_pauser(&mut self, pauser: Option<Pauser>) {
+        self.pauser = pauser;
+    }
+
+    pub(crate) fn pause_flag(&self) -> Arc<AtomicBool> {
+        self.pause_for_control.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pauses_control(&self) -> bool {
+        self.pause_for_control
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) const fn board(&self) -> Board {
@@ -95,10 +121,6 @@ impl<T: Transport> Radio<T> {
 
     pub(crate) const fn tuner_kind(&self) -> TunerKind {
         self.tuner.kind()
-    }
-
-    pub(crate) const fn gain_table(&self) -> &'static [i32] {
-        GAINS
     }
 
     pub(crate) const fn center_hz(&self) -> Option<u32> {
@@ -146,6 +168,12 @@ impl<T: Transport> Radio<T> {
         demod::write_if(&self.chip, if_hz, demod::corrected(CRYSTAL_HZ, self.ppm))
     }
 
+    /// The highest IF the demod can mix: half the corrected crystal, a few hertz under
+    /// `DIRECT_MAX_HZ` when the ppm is negative.
+    fn direct_nyquist_hz(&self) -> u32 {
+        demod::corrected(CRYSTAL_HZ, self.ppm) / 2
+    }
+
     fn retune(&mut self) -> Result<()> {
         match self.center_hz {
             Some(hz) => self.set_center(hz),
@@ -162,7 +190,7 @@ impl<T: Transport> Radio<T> {
             if hz > DIRECT_MAX_HZ {
                 return Err(Invalid::DirectCenter(hz).into());
             }
-            self.write_if(hz)?;
+            self.write_if(hz.min(self.direct_nyquist_hz()))?;
         }
         self.center_hz = Some(hz);
         Ok(())
@@ -214,15 +242,12 @@ impl<T: Transport> Radio<T> {
             return Err(Invalid::NoDirectSampling.into());
         }
         self.center_hz = None;
-        match mode.branch() {
-            Some(branch) => {
-                self.on_tuner(|tuner, bus| tuner.standby(bus))?;
-                demod::direct_path(&self.chip, branch)?;
-            }
-            None => {
-                self.on_tuner(|tuner, bus| tuner.init(bus))?;
-                self.leave_direct()?;
-            }
+        if let Some(branch) = mode.branch() {
+            self.on_tuner(|tuner, bus| tuner.standby(bus))?;
+            demod::direct_path(&self.chip, branch)?;
+        } else {
+            self.on_tuner(|tuner, bus| tuner.init(bus))?;
+            self.leave_direct()?;
         }
         self.direct = mode;
         Ok(())

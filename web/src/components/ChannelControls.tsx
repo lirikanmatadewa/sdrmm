@@ -1,18 +1,30 @@
-import type { BroadcastStatus, ChannelDescriptor, ChannelSettings } from "../lib/types";
+import { statusChoices } from "../lib/channelStatus";
+import type { ChannelBand, ChannelDescriptor, ChannelSettings, ChannelStatus } from "../lib/types";
 import type { ChannelEdit } from "../lib/useChannelPatch";
 import { BlankerChip } from "./BlankerControl";
-import { AUDIO_LIMITS, channelHasAudio, radioWindowHz, squelchMarginDb } from "./channelSettings";
+import {
+  AUDIO_DEFAULTS,
+  AUDIO_LIMITS,
+  channelFrequencyHz,
+  channelHasAudio,
+  paramsWith,
+  radioWindowHz,
+  settledParams,
+  squelchMarginDb,
+} from "./channelSettings";
 import { inTuningRange, type Range } from "./dial";
 import { FrequencyDial } from "./FrequencyDial";
 import { Chips, NumberChip } from "./face/Chips";
 import { formatMhz } from "./format";
-import { ModeChips } from "./ModeChips";
+import { IfFilterChip } from "./IfFilterControl";
+import { SettingsForm } from "./SettingsForm";
 import { TuneTo } from "./TuneTo";
 import { TuningLock } from "./TuningLock";
+import { Unused } from "./Unused";
 
 export function ChannelDial({
   hz,
-  descriptor,
+  band,
   spanHz,
   centerHz,
   range,
@@ -24,7 +36,7 @@ export function ChannelDial({
   onLock,
 }: {
   hz: number;
-  descriptor: ChannelDescriptor | undefined;
+  band: ChannelBand | null;
   spanHz: number | null;
   centerHz: number | null;
   range: Range;
@@ -35,7 +47,7 @@ export function ChannelDial({
   onTune: (hz: number) => void;
   onLock: (locked: boolean) => void;
 }) {
-  const heard = radioWindowHz(centerHz, spanHz, descriptor);
+  const heard = radioWindowHz(centerHz, spanHz, band);
   const locked = lockedByHand || heldBy !== null;
   return (
     <div className="flex min-w-0 items-center gap-1">
@@ -75,24 +87,26 @@ export function ChannelDial({
 export function ChannelControls({
   settings,
   descriptor,
+  band,
   onEdit,
-  broadcast,
+  status,
 }: {
   settings: ChannelSettings;
   descriptor: ChannelDescriptor | undefined;
+  band: ChannelBand | null;
   onEdit: (edit: ChannelEdit) => void;
-  broadcast?: BroadcastStatus;
+  status?: ChannelStatus;
 }) {
   const audio = channelHasAudio(descriptor);
+  const params = settledParams(settings.params, descriptor?.defaults?.params);
   return (
-    <Chips>
-      {audio && <MarginChip settings={settings} onEdit={onEdit} />}
-      <ModeChips
-        params={settings.params}
-        broadcast={broadcast}
-        limits={descriptor?.limits ?? []}
-        choices={descriptor?.choices ?? []}
-        onParams={(params) => onEdit({ params })}
+    <Chips inset="none">
+      <SettingsForm
+        form={descriptor?.settings ?? []}
+        settings={params.settings ?? {}}
+        choices={statusChoices(status)}
+        readouts={status?.readouts}
+        onSettings={(next) => onEdit({ params: paramsWith(params.type, next) })}
       />
       {audio && (
         <BlankerChip
@@ -100,11 +114,20 @@ export function ChannelControls({
           onBlanker={(blanker) => onEdit({ blanker })}
         />
       )}
+      {band !== null && (
+        <IfFilterChip
+          filter={settings.if_filter ?? {}}
+          own={band}
+          channelHz={channelFrequencyHz(settings)}
+          onFilter={(if_filter) => onEdit({ if_filter })}
+        />
+      )}
     </Chips>
   );
 }
 
-function MarginChip({
+/** The auto squelch margin: greyed until Squelch is on Auto, then how far above the noise it opens. */
+export function SquelchMargin({
   settings,
   onEdit,
 }: {
@@ -112,14 +135,11 @@ function MarginChip({
   onEdit: (edit: ChannelEdit) => void;
 }) {
   const marginDb = squelchMarginDb(settings.squelch);
-  if (marginDb === null) {
-    return null;
-  }
   const { min, max } = AUDIO_LIMITS.squelchAutoMarginDb;
-  return (
+  const chip = (
     <NumberChip
       label="Margin"
-      value={marginDb}
+      value={marginDb ?? AUDIO_DEFAULTS.squelchAutoMarginDb}
       unit="dB"
       min={min}
       max={max}
@@ -128,4 +148,7 @@ function MarginChip({
       onCommit={(margin_db) => onEdit({ squelch: { mode: "auto", margin_db } })}
     />
   );
+  return marginDb === null ? <Unused needs={AUTO_SQUELCH}>{chip}</Unused> : chip;
 }
+
+const AUTO_SQUELCH = { key: "squelch", hint: "Set Squelch to Auto" };

@@ -1,7 +1,11 @@
 import { type APIRequestContext, expect, type Locator, type Page, test } from "@playwright/test";
+import { BLANK } from "../src/lib/blank";
+import { WORKSPACE_SNAPSHOT_VERSION } from "../src/lib/limits";
 import type { ArrayStatus, DeviceRef, WorkspaceSnapshot } from "../src/lib/types";
 import {
+  activate,
   addNode,
+  confirmClick,
   deleteWire,
   deviceSetOf,
   dragWire,
@@ -47,18 +51,25 @@ function site(lon: number, x: number, y: number) {
 }
 
 function bench(): WorkspaceSnapshot {
-  return { version: 4, graph: { nodes: [kraken(0, 0), site(13.0, -400, 0)], edges: [] } };
+  return {
+    version: WORKSPACE_SNAPSHOT_VERSION,
+    graph: { nodes: [kraken(0, 0), site(13.0, -400, 0)], edges: [] },
+  };
 }
 
 function crossings(): WorkspaceSnapshot {
   return {
-    version: 4,
+    version: WORKSPACE_SNAPSHOT_VERSION,
     graph: {
       nodes: [
         kraken(0, 0),
         node("arr", { kind: "array", data: {} }, { x: 440, y: 0, w: 460, h: 620 }),
         site(13.0, -400, 0),
-        node("finder", { kind: "df", data: {} }, { x: 960, y: 0, w: 380, h: 640 }),
+        node(
+          "finder",
+          { kind: "processor", data: { processor_type: "df", settings: {} } },
+          { x: 960, y: 0, w: 380, h: 640 },
+        ),
         node("tri", { kind: "triangulation", data: {} }, { x: 1400, y: 0, w: 400, h: 720 }),
         node("map", { kind: "map" }, { x: 960, y: 700, w: 840, h: 520 }),
       ],
@@ -77,7 +88,7 @@ function crossings(): WorkspaceSnapshot {
 function finding(): WorkspaceSnapshot {
   const { nodes, edges } = crossings().graph;
   return {
-    version: 4,
+    version: WORKSPACE_SNAPSHOT_VERSION,
     graph: {
       nodes: nodes.filter((placed) => placed.id !== "tri" && placed.id !== "map"),
       edges: (edges ?? []).filter((edge) => edge.to.node !== "tri" && edge.to.node !== "map"),
@@ -158,7 +169,7 @@ test("makes an array from a Kraken and finds a bearing", async ({ page }) => {
   );
 
   await addNode(page, "Direction finder");
-  const finder = nodeOf(page, "df");
+  const finder = nodeOf(page, "processor");
   await expect(finder).toHaveCount(1);
   await fitPatch(page);
   await dragWire(page, port(array, "array"), port(finder, "array"));
@@ -184,10 +195,12 @@ test("crosses bearings from two places and clears them", async ({ page }) => {
     })
     .toBeGreaterThanOrEqual(6);
 
-  await face(page, "site").getByRole("button", { name: "Longitude" }).click();
-  const longitude = face(page, "site").getByRole("textbox", { name: "Longitude" });
+  await activate(face(page, "site"));
+  const inspector = page.getByRole("complementary", { name: "Inspector" });
+  const longitude = inspector.getByRole("textbox", { name: "Longitude" });
   await longitude.fill("13.1");
   await longitude.press("Enter");
+  await inspector.getByRole("button", { name: "Close inspector" }).click();
   await setExtra(page.request, deviceSet, BEARING, SECOND_DEG);
   await expect.poll(() => estimateError(tri), { timeout: SETTLE_MS }).toBeLessThan(0.01);
 
@@ -196,8 +209,9 @@ test("crosses bearings from two places and clears them", async ({ page }) => {
   await expect(map.getByText("No position", { exact: true })).toHaveCount(0);
 
   await deleteWire(page, edgeKey(["finder", "events"], ["tri", "events"]));
-  await tri.getByRole("button", { name: "Clear" }).click();
-  await expect(readout(tri, "Estimate")).toHaveText("-");
+  await confirmClick(tri, "Clear");
+  await fitPatch(page);
+  await expect(readout(tri, "Estimate")).toHaveText(BLANK);
   await expect(readout(tri, "Bearings")).toHaveText("0");
 });
 
@@ -208,7 +222,9 @@ test("refuses a lane already in another array", async ({ page }) => {
   await expect(second).toHaveCount(1);
   await fitPatch(page);
   await dropWire(page, port(face(page, "kraken"), "iq2"), port(second, "lane"));
-  await expect(page.getByText(/that lane is in/i)).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Notifications" }).getByText(/that lane is in/i),
+  ).toBeVisible();
   await expect(
     page.locator(`.react-flow__edge[data-id="kraken.iq2->${await idOf(second)}.lane"]`),
   ).toHaveCount(0);
@@ -252,7 +268,7 @@ test("a spatial spectrum added by hand streams its surface", async ({ page }) =>
   const frames = textFrames(page);
   await stage(page, "Hand spatial spectrum", finding());
   await addNode(page, "Spatial spectrum");
-  const spatial = nodeOf(page, "spatial_spectrum");
+  const spatial = nodeOf(page, "processor");
   await expect(spatial).toHaveCount(1);
   const id = await idOf(spatial);
   await fitPatch(page);

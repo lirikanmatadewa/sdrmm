@@ -1,8 +1,10 @@
 import { expect, type Page, test } from "@playwright/test";
+import { paramsWith } from "../src/components/channelSettings";
 import type { WorkletReport } from "../src/lib/audio/worklet";
 import { decodeAudio } from "../src/lib/frame";
+import { WORKSPACE_SNAPSHOT_VERSION } from "../src/lib/limits";
 import type { ChannelSettings, StateSnapshot, WorkspaceSnapshot } from "../src/lib/types";
-import { nodeUrl } from "./canvas";
+import { fitPatch, nodeUrl } from "./canvas";
 
 test.describe.configure({ retries: 2 });
 
@@ -169,7 +171,7 @@ for (const { fallback, delayOutput, wideband } of [
     }
     await instrumentPlayback(page, delayOutput);
     const snapshot: WorkspaceSnapshot = {
-      version: 4,
+      version: WORKSPACE_SNAPSHOT_VERSION,
       graph: {
         nodes: [
           {
@@ -184,7 +186,12 @@ for (const { fallback, delayOutput, wideband } of [
             position: { x: 350, y: 0 },
             data: { channel_type: wideband ? "wfm" : "nfm" },
           },
-          { id: "speaker", kind: "speaker", position: { x: 700, y: 0 } },
+          {
+            id: "speaker",
+            kind: "speaker",
+            data: { output: null, volumes: {} },
+            position: { x: 700, y: 0 },
+          },
         ],
         edges: [
           { from: { node: "radio", port: "iq" }, to: { node: "voice", port: "iq" } },
@@ -219,6 +226,7 @@ for (const { fallback, delayOutput, wideband } of [
       expect((await page.request.patch(channelUrl, { data: { settings } })).ok()).toBe(true);
       const speaker = page.locator('.react-flow__node[data-id="speaker"]');
       await speaker.locator("header").click();
+      await fitPatch(page);
       await speaker.getByRole("button", { name: "Play", exact: true }).click();
       await expect(speaker.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
       await expect
@@ -243,10 +251,7 @@ for (const { fallback, delayOutput, wideband } of [
                   frequency_hz: settings.frequency_hz + offset,
                   params:
                     settings.params.type === "wfm"
-                      ? {
-                          ...settings.params,
-                          settings: { ...settings.params.settings, stereo: offset === -100 },
-                        }
+                      ? paramsWith("wfm", { ...settings.params.settings, stereo: offset === -100 })
                       : settings.params,
                 } satisfies ChannelSettings,
               },

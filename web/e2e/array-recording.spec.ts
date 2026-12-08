@@ -1,4 +1,5 @@
 import { type APIRequestContext, expect, test } from "@playwright/test";
+import { WORKSPACE_SNAPSHOT_VERSION } from "../src/lib/limits";
 import type {
   ArrayStatus,
   DeviceRef,
@@ -34,7 +35,7 @@ function array() {
 
 function bench(): WorkspaceSnapshot {
   return {
-    version: 4,
+    version: WORKSPACE_SNAPSHOT_VERSION,
     graph: {
       nodes: [
         node(
@@ -55,17 +56,21 @@ function bench(): WorkspaceSnapshot {
 
 function replay(stem: string): WorkspaceSnapshot {
   return {
-    version: 4,
+    version: WORKSPACE_SNAPSHOT_VERSION,
     graph: {
       nodes: [
         node(
           "rec",
-          { kind: "recording", data: { recording: stem } },
+          { kind: "device", data: { device: { backend: "recording", key: stem } } },
           { x: 0, y: 0, w: 420, h: 360 },
         ),
         array(),
         site(),
-        node("finder", { kind: "df", data: {} }, { x: 960, y: 0, w: 380, h: 640 }),
+        node(
+          "finder",
+          { kind: "processor", data: { processor_type: "df", settings: {} } },
+          { x: 960, y: 0, w: 380, h: 640 },
+        ),
       ],
       edges: [
         ...laneWires("rec", "arr", LANES),

@@ -180,7 +180,7 @@ fn flexible_four(value: u8) -> Option<Mcs> {
         0 => Some(spread(Signal::Dummy, 1, false)),
         1..=63 => match legacy(value >> 1, value & 1 == 1)? {
             Signal::Dummy => None,
-            signal => Some(spread(signal, 1, false)),
+            signal @ Signal::Data(_) => Some(spread(signal, 1, false)),
         },
         64..=71 => spread_entry(value - 64, 5, false),
         72..=79 => spread_entry(value - 72, 2, false),
@@ -212,7 +212,7 @@ fn flexible_later(value: u8) -> Option<Mcs> {
         188 => entry(6, 2),
         1..=113 => match legacy(code >> 2, code >> 1 & 1 == 1)? {
             Signal::Dummy => None,
-            signal => Some(spread(signal, 1, last)),
+            signal @ Signal::Data(_) => Some(spread(signal, 1, last)),
         },
         132..=248 => extended(code).map(|signal| spread(signal, 1, last)),
         _ => None,
@@ -227,6 +227,25 @@ pub fn flexible(format: u8, value: u8) -> Option<Mcs> {
         7 => flexible_later(value).filter(|mcs| mcs.spread == 1),
         _ => None,
     }
+}
+
+/// Every coding a superframe of any format may signal, each once.
+#[must_use]
+pub fn every() -> Vec<Coding> {
+    let bundled =
+        (2..=3u8).flat_map(|format| (0..=127u8).filter_map(move |code| bundle(format, code)));
+    let flexed = (4..=7u8).flat_map(|format| {
+        (0..=255u8).filter_map(move |value| flexible(format, value).map(|mcs| mcs.signal))
+    });
+    let mut codings = Vec::new();
+    for signal in bundled.chain(flexed) {
+        if let Signal::Data(coding) = signal
+            && !codings.contains(&coding)
+        {
+            codings.push(coding);
+        }
+    }
+    codings
 }
 
 #[cfg(any(test, feature = "synth"))]
@@ -370,8 +389,8 @@ mod tests {
             assert_eq!(coding.bundled(64_800), Some(frames), "format 2 code {code}");
         }
         let short = [
-            (32 | 4u8, 2),
-            (32 | 12, 3),
+            (0x20 | 0x04_u8, 2),
+            (0x20 | 0x0C, 3),
             (64, 1),
             (66, 1),
             (67, 2),
@@ -436,6 +455,28 @@ mod tests {
             for value in 0..=255u8 {
                 if let Some(mcs) = flexible(format, value) {
                     assert_eq!(flexible_value(format, mcs), Some(value), "{format} {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_coding_a_superframe_may_signal_is_listed_once() {
+        let codings = every();
+        assert!(codings.len() > 100, "{}", codings.len());
+        for (index, coding) in codings.iter().enumerate() {
+            assert!(coding.valid(), "{coding:?}");
+            assert!(!codings[..index].contains(coding), "{coding:?}");
+        }
+        for format in 2..=7u8 {
+            for value in 0..=255u8 {
+                let signal = if format < 4 {
+                    bundle(format, value)
+                } else {
+                    flexible(format, value).map(|mcs| mcs.signal)
+                };
+                if let Some(Signal::Data(coding)) = signal {
+                    assert!(codings.contains(&coding), "{format} {value}");
                 }
             }
         }

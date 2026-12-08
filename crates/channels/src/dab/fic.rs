@@ -1,24 +1,26 @@
-use sdrmm_dsp::{ConvCode, DAB_DISPERSAL, Prbs, Soft, ViterbiK7, crc16_msb};
+use super::DISPERSAL;
+#[cfg(any(test, feature = "synth"))]
+use sdrmm_dsp::push_crc16_genibus;
+use sdrmm_dsp::{ConvCode, Prbs, Soft, ViterbiK7, crc16_genibus_ok};
 
 use super::protection::Protection;
 
 pub const GENERATORS: [u16; 4] = [0o133, 0o171, 0o145, 0o133];
 pub const FIB_BYTES: usize = 32;
 pub const FIB_BITS: usize = FIB_BYTES * 8;
+/// The most FIBs one transmission frame carries: mode I's four blocks of three.
+pub const FRAME_FIBS: usize = 12;
 #[cfg(test)]
 pub const BLOCK_BITS: usize = 2_304;
 
 #[must_use]
 pub fn fib_crc_ok(fib: &[u8]) -> bool {
-    fib.len() == FIB_BYTES
-        && !crc16_msb(0x1021, 0xFFFF, &fib[..FIB_BYTES - 2])
-            == u16::from_be_bytes([fib[FIB_BYTES - 2], fib[FIB_BYTES - 1]])
+    fib.len() == FIB_BYTES && crc16_genibus_ok(fib)
 }
 
 #[cfg(any(test, feature = "synth"))]
 pub fn append_fib_crc(fib: &mut Vec<u8>) {
-    let crc = !crc16_msb(0x1021, 0xFFFF, fib);
-    fib.extend_from_slice(&crc.to_be_bytes());
+    push_crc16_genibus(fib);
 }
 
 pub struct FicDecoder {
@@ -36,16 +38,18 @@ pub struct FicDecoder {
 impl FicDecoder {
     #[must_use]
     pub fn new() -> Self {
-        Self::for_mode(sdrmm_wire::DabTransmissionMode::I)
+        Self::for_mode(crate::dab::DabTransmissionMode::I)
     }
 
     #[must_use]
-    pub fn for_mode(mode: sdrmm_wire::DabTransmissionMode) -> Self {
+    pub fn for_mode(mode: crate::dab::DabTransmissionMode) -> Self {
+        let protection = Protection::fic_for_mode(mode);
+        let steps = protection.mother_bits() / GENERATORS.len();
         Self {
-            protection: Protection::fic_for_mode(mode),
-            viterbi: ViterbiK7::new(ConvCode::new(&GENERATORS)),
-            mother: Vec::new(),
-            bits: Vec::new(),
+            protection,
+            viterbi: ViterbiK7::with_capacity(ConvCode::new(&GENERATORS), steps),
+            mother: Vec::with_capacity(protection.mother_bits()),
+            bits: Vec::with_capacity(steps),
             recent: [false; 48],
             recent_at: 0,
             recent_count: 0,
@@ -97,7 +101,7 @@ impl FicDecoder {
         self.bits.clear();
         self.viterbi.decode_tailed(&self.mother, &mut self.bits);
         self.bits.truncate(self.protection.frame_bits());
-        let mut prbs = Prbs::new(DAB_DISPERSAL);
+        let mut prbs = Prbs::new(DISPERSAL);
         prbs.apply_bits(&mut self.bits);
         for index in 0..self.bits.len() / FIB_BITS {
             let mut fib = [0u8; FIB_BYTES];
@@ -135,11 +139,11 @@ pub struct FicEncoder {
 impl FicEncoder {
     #[must_use]
     pub fn new() -> Self {
-        Self::for_mode(sdrmm_wire::DabTransmissionMode::I)
+        Self::for_mode(crate::dab::DabTransmissionMode::I)
     }
 
     #[must_use]
-    pub fn for_mode(mode: sdrmm_wire::DabTransmissionMode) -> Self {
+    pub fn for_mode(mode: crate::dab::DabTransmissionMode) -> Self {
         Self {
             protection: Protection::fic_for_mode(mode),
             code: ConvCode::new(&GENERATORS),
@@ -160,7 +164,7 @@ impl FicEncoder {
                 }
             }
         }
-        Prbs::new(DAB_DISPERSAL).apply_bits(&mut self.bits);
+        Prbs::new(DISPERSAL).apply_bits(&mut self.bits);
         self.bits.extend([false; 6]);
         self.coded.clear();
         self.code.encode(&self.bits, &mut self.coded);
@@ -198,13 +202,13 @@ mod tests {
     fn mode_three_protects_four_fibs_with_the_longer_codeword() {
         let fibs = [fib(1), fib(2), fib(3), fib(4)];
         let mut sent = Vec::new();
-        assert!(FicEncoder::for_mode(sdrmm_wire::DabTransmissionMode::Iii).block(&fibs, &mut sent));
+        assert!(FicEncoder::for_mode(crate::dab::DabTransmissionMode::Iii).block(&fibs, &mut sent));
         assert_eq!(sent.len(), 3072);
         let mut received = softs(&sent);
         for at in (0..received.len()).step_by(29) {
             received[at] = -received[at];
         }
-        let mut decoder = FicDecoder::for_mode(sdrmm_wire::DabTransmissionMode::Iii);
+        let mut decoder = FicDecoder::for_mode(crate::dab::DabTransmissionMode::Iii);
         let mut out = Vec::new();
         decoder.block(&received, &mut out);
         assert_eq!(out, fibs);
@@ -244,7 +248,7 @@ mod tests {
 
     #[test]
     fn the_fib_crc_is_the_complemented_ccitt_false_register() {
-        assert_eq!(crc16_msb(0x1021, 0xFFFF, b"123456789"), 0x29B1);
+        assert_eq!(sdrmm_dsp::crc16_msb(0x1021, 0xFFFF, b"123456789"), 0x29B1);
         let mut body = b"123456789".to_vec();
         append_fib_crc(&mut body);
         assert_eq!(u16::from_be_bytes([body[9], body[10]]), !0x29B1);

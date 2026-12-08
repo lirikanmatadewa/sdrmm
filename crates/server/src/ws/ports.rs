@@ -1,21 +1,32 @@
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+
+use sdrmm_engine::EngineError;
 
 use sdrmm_wire::{
-    AudioRoute, ChannelAddr, Feed, PortType, ResolvedPatch, ServerEvent, StreamKind, StreamParams,
+    AudioRoute, ChannelAddr, Feed, PatchGraph, PortType, ResolvedPatch, ServerEvent, StreamKind,
+    StreamParams,
 };
-use tokio::task::JoinHandle;
 
 use super::{
-    MEDIA_ID_BASE, SPECTRUM_ID_BASE, Session, SpectrumLane, alloc_stream_id,
-    derived::{spawn_iq_spectrum, spawn_pcm_spectrum},
-    flatten_join, spawn_audio, spawn_iq, spawn_spectrum, spawn_symbols, spawn_video, text_event,
+    MEDIA_ID_BASE, SPECTRUM_ID_BASE, Session, SpectrumLane, alloc_stream_id, derived, flatten_join,
+    spawn_audio, spawn_iq, spawn_symbols, spawn_video,
+    spectrum::{Line, Publisher, Reduction, Source, forward, spawn_spectrum},
+    text_event,
 };
+use tokio::sync::broadcast;
+
+use crate::supervise::Owned;
 
 const NO_NODE: &str = "No such node";
 const NO_PORT: &str = "No such port";
 const NOT_WIRED: &str = "Not wired";
 const NOT_RUNNING: &str = "Not running";
 const NO_STREAM_IDS: &str = "Too many streams";
+const TOO_MANY: &str = "Too many ports watched";
+pub(super) const MAX_WATCHED: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Tapped {
@@ -71,7 +82,7 @@ pub(super) struct Wanted {
 struct Live {
     id: u16,
     from: Upstream,
-    task: JoinHandle<()>,
+    task: Owned<()>,
 }
 
 struct PortSub {
@@ -105,7 +116,7 @@ impl Ports {
                 let live = Live {
                     id,
                     from: Upstream::default(),
-                    task: tokio::spawn(async {}),
+                    task: crate::supervise::spawn("port stream", async {}),
                 };
                 (tapped, live)
             })
@@ -119,20 +130,38 @@ impl Ports {
             },
         );
     }
+}
 
-    pub(super) fn abort(self) {
-        for sub in self.subs.into_values() {
-            for live in sub.streams.into_values() {
-                live.task.abort();
-            }
-        }
+fn stream_started(
+    key: &(String, String),
+    stream_id: u16,
+    kind: StreamKind,
+    from: &Upstream,
+) -> ServerEvent {
+    ServerEvent::PortStream {
+        stream_id,
+        node: key.0.clone(),
+        port: key.1.clone(),
+        source: from.source.clone(),
+        via: from.via.clone(),
+        index: from.index,
+        kind,
     }
 }
 
-pub(super) fn wanted(patch: &ResolvedPatch, node: &str, port: &str) -> Result<Vec<Wanted>, String> {
+pub(super) fn wanted(
+    patch: &ResolvedPatch,
+    graph: &PatchGraph,
+    node: &str,
+    port: &str,
+) -> Result<Vec<Wanted>, String> {
     let found = patch.node(node).ok_or(NO_NODE)?;
     if let Some(input) = found.input(port) {
-        let wanted: Vec<Wanted> = input.feeds.iter().flat_map(of_feed).collect();
+        let wanted: Vec<Wanted> = input
+            .feeds
+            .iter()
+            .flat_map(|feed| of_feed(feed, graph))
+            .collect();
         if wanted.is_empty() {
             let reason = if input.feeds.is_empty() {
                 NOT_WIRED
@@ -144,14 +173,14 @@ pub(super) fn wanted(patch: &ResolvedPatch, node: &str, port: &str) -> Result<Ve
         return Ok(wanted);
     }
     let output = found.output(port).ok_or(NO_PORT)?;
-    let own = own_output(patch, node, port, output.spec.port_type);
+    let own = own_output(patch, graph, node, port, output.spec.port_type);
     if own.is_empty() {
         return Err(NOT_RUNNING.to_owned());
     }
     Ok(own)
 }
 
-fn of_feed(feed: &Feed) -> Vec<Wanted> {
+fn of_feed(feed: &Feed, graph: &PatchGraph) -> Vec<Wanted> {
     let Some(tap) = &feed.tap else {
         return Vec::new();
     };
@@ -166,11 +195,23 @@ fn of_feed(feed: &Feed) -> Vec<Wanted> {
             from: upstream(0),
         }];
     }
+    if feed.payload.port_type() == PortType::Audio {
+        return (0..)
+            .zip(feed.audio_routes(graph))
+            .flat_map(|(index, route)| {
+                let from = upstream(index);
+                [Tapped::Audio(route.clone()), Tapped::AudioSpectrum(route)].map(|tapped| Wanted {
+                    tapped,
+                    from: from.clone(),
+                })
+            })
+            .collect();
+    }
     (0..)
         .zip(tap.channels())
         .flat_map(|(index, addr)| {
             let from = upstream(index);
-            channel_streams(feed.payload.port_type(), addr, &feed.via)
+            channel_streams(feed.payload.port_type(), addr, graph, &feed.source)
                 .into_iter()
                 .map(move |tapped| Wanted {
                     tapped,
@@ -180,14 +221,16 @@ fn of_feed(feed: &Feed) -> Vec<Wanted> {
         .collect()
 }
 
-fn channel_streams(port_type: PortType, addr: ChannelAddr, via: &[String]) -> Vec<Tapped> {
+fn channel_streams(
+    port_type: PortType,
+    addr: ChannelAddr,
+    graph: &PatchGraph,
+    source: &str,
+) -> Vec<Tapped> {
     match port_type {
         PortType::Audio => {
-            let route = AudioRoute {
-                device_set: addr.device_set,
-                channel: addr.channel,
-                fx: via.to_vec(),
-            };
+            let route =
+                AudioRoute::channel(addr.device_set, addr.channel).through(graph.audio_fx(source));
             vec![Tapped::Audio(route.clone()), Tapped::AudioSpectrum(route)]
         }
         PortType::Baseband => vec![
@@ -200,7 +243,13 @@ fn channel_streams(port_type: PortType, addr: ChannelAddr, via: &[String]) -> Ve
     }
 }
 
-fn own_output(patch: &ResolvedPatch, node: &str, port: &str, port_type: PortType) -> Vec<Wanted> {
+fn own_output(
+    patch: &ResolvedPatch,
+    graph: &PatchGraph,
+    node: &str,
+    port: &str,
+    port_type: PortType,
+) -> Vec<Wanted> {
     let tapped = match port_type {
         PortType::Iq => patch.device_set(node).map(|device_set| {
             vec![Tapped::Spectrum {
@@ -214,7 +263,7 @@ fn own_output(patch: &ResolvedPatch, node: &str, port: &str, port_type: PortType
         }),
         _ => patch
             .channel(node)
-            .map(|addr| channel_streams(port_type, addr, &[])),
+            .map(|addr| channel_streams(port_type, addr, graph, node)),
     };
     tapped
         .unwrap_or_default()
@@ -234,27 +283,51 @@ impl Session {
         params: StreamParams,
     ) {
         let key = (node.clone(), port.clone());
-        let retuned = match self.ports.subs.get_mut(&key) {
-            Some(sub) => std::mem::replace(&mut sub.params, params) != params,
-            None => {
-                self.ports.subs.insert(
-                    key.clone(),
-                    PortSub {
-                        params,
-                        streams: HashMap::new(),
-                        refused: None,
-                    },
-                );
-                false
+        let retuned = if let Some(sub) = self.ports.subs.get_mut(&key) {
+            std::mem::replace(&mut sub.params, params) != params
+        } else {
+            if self.ports.subs.len() >= MAX_WATCHED {
+                self.send_error(TOO_MANY);
+                return;
             }
+            self.ports.subs.insert(
+                key.clone(),
+                PortSub {
+                    params,
+                    streams: HashMap::new(),
+                    refused: None,
+                },
+            );
+            false
         };
+        let held = self.live_ids(&key);
         if retuned {
-            self.drop_spectrum(&key).await;
+            self.drop_spectrum(&key);
         }
         self.sync_port(&node, &port).await;
+        if self.live_ids(&key) == held {
+            self.announce(&key);
+        }
     }
 
-    async fn drop_spectrum(&mut self, key: &(String, String)) {
+    fn live_ids(&self, key: &(String, String)) -> BTreeSet<u16> {
+        self.ports
+            .subs
+            .get(key)
+            .map_or_default(|sub| sub.streams.values().map(|live| live.id).collect())
+    }
+
+    fn announce(&self, key: &(String, String)) {
+        let Some(sub) = self.ports.subs.get(key) else {
+            return;
+        };
+        for (tapped, live) in &sub.streams {
+            let started = stream_started(key, live.id, tapped.kind(), &live.from);
+            let _ = self.out.send(text_event(&started));
+        }
+    }
+
+    fn drop_spectrum(&mut self, key: &(String, String)) {
         let Some(sub) = self.ports.subs.get_mut(key) else {
             return;
         };
@@ -263,16 +336,16 @@ impl Session {
             .extract_if(|tapped, _| tapped.kind() == StreamKind::Spectrum)
             .collect();
         for (tapped, live) in stale {
-            self.stop_stream(&tapped, live).await;
+            self.stop_stream(&tapped, live);
         }
     }
 
-    pub(super) async fn unsubscribe_port(&mut self, node: &str, port: &str) {
+    pub(super) fn unsubscribe_port(&mut self, node: &str, port: &str) {
         let Some(sub) = self.ports.subs.remove(&(node.to_owned(), port.to_owned())) else {
             return;
         };
         for (tapped, live) in sub.streams {
-            self.stop_stream(&tapped, live).await;
+            self.stop_stream(&tapped, live);
         }
     }
 
@@ -286,7 +359,7 @@ impl Session {
     async fn sync_port(&mut self, node: &str, port: &str) {
         let key = (node.to_owned(), port.to_owned());
         let resolved = self.state.resolved.current();
-        let wanted = wanted(&resolved.patch, node, port);
+        let wanted = wanted(&resolved.patch, &resolved.graph, node, port);
         let Some(sub) = self.ports.subs.get_mut(&key) else {
             return;
         };
@@ -307,7 +380,7 @@ impl Session {
             })
             .collect();
         for (tapped, live) in gone {
-            self.stop_stream(&tapped, live).await;
+            self.stop_stream(&tapped, live);
         }
         let mut refusal = wanted.err();
         for want in keep {
@@ -315,10 +388,14 @@ impl Session {
                 refusal = Some(reason);
             }
         }
-        self.refuse(&key, refusal).await;
+        let vanished = refusal.as_deref() == Some(NO_NODE);
+        self.refuse(&key, refusal);
+        if vanished {
+            self.ports.subs.remove(&key);
+        }
     }
 
-    async fn refuse(&mut self, key: &(String, String), refusal: Option<String>) {
+    fn refuse(&mut self, key: &(String, String), refusal: Option<String>) {
         let Some(sub) = self.ports.subs.get_mut(key) else {
             return;
         };
@@ -332,7 +409,7 @@ impl Session {
                 port: key.1.clone(),
                 reason,
             };
-            let _ = self.out.send(text_event(&refused)).await;
+            let _ = self.out.send(text_event(&refused));
         }
     }
 
@@ -347,16 +424,8 @@ impl Session {
         let kind = want.tapped.kind();
         let id = self.port_stream_id(kind).ok_or(NO_STREAM_IDS)?;
         let task = self.spawn_tapped(id, &want.tapped, params).await?;
-        let started = ServerEvent::PortStream {
-            stream_id: id,
-            node: key.0.clone(),
-            port: key.1.clone(),
-            source: want.from.source.clone(),
-            via: want.from.via.clone(),
-            index: want.from.index,
-            kind,
-        };
-        let _ = self.out.send(text_event(&started)).await;
+        let started = stream_started(key, id, kind, &want.from);
+        let _ = self.out.send(text_event(&started));
         if let Some(sub) = self.ports.subs.get_mut(key) {
             sub.streams.insert(
                 want.tapped,
@@ -366,23 +435,23 @@ impl Session {
                     task,
                 },
             );
-        } else {
-            task.abort();
         }
         Ok(())
     }
 
-    async fn stop_stream(&self, tapped: &Tapped, live: Live) {
-        let ended = live.task.is_finished();
-        live.task.abort();
-        if ended {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "stopping ends the stream's ownership"
+    )]
+    fn stop_stream(&self, tapped: &Tapped, live: Live) {
+        if live.task.is_finished() {
             return;
         }
         let stopped = ServerEvent::StreamStopped {
             stream_id: live.id,
             kind: tapped.kind(),
         };
-        let _ = self.out.send(text_event(&stopped)).await;
+        let _ = self.out.send(text_event(&stopped));
     }
 
     fn port_stream_id(&mut self, kind: StreamKind) -> Option<u16> {
@@ -397,19 +466,40 @@ impl Session {
         self.media_stream_id()
     }
 
+    /// Listens to the derived spectrum `reduction`, subscribing its source and starting it only
+    /// when no client runs it yet.
+    async fn derived<B: Send + 'static>(
+        &self,
+        reduction: Reduction,
+        start: fn(Publisher, broadcast::Receiver<B>) -> std::io::Result<()>,
+        subscribe: impl FnOnce() -> Result<broadcast::Receiver<B>, EngineError> + Send + 'static,
+    ) -> Result<broadcast::Receiver<Arc<Line>>, String> {
+        if let Some(lines) = self.state.spectra.listen(&reduction) {
+            return Ok(lines);
+        }
+        let source = flatten_join(tokio::task::spawn_blocking(subscribe).await)?;
+        self.state
+            .spectra
+            .join(reduction, |publisher| start(publisher, source))
+            .map_err(|error| error.to_string())
+    }
+
     async fn spawn_tapped(
         &self,
         id: u16,
         tapped: &Tapped,
         params: StreamParams,
-    ) -> Result<JoinHandle<()>, String> {
+    ) -> Result<Owned<()>, String> {
         let engine = self.engine.clone();
         let out = self.out.clone();
         match tapped.clone() {
             Tapped::Spectrum { device_set, stream } => {
-                let rx = flatten_join(
+                let (rx, claim) = flatten_join(
                     tokio::task::spawn_blocking(move || {
-                        engine.subscribe_spectrum(device_set, stream)
+                        let rx = engine.subscribe_spectrum(device_set, stream)?;
+                        let claim =
+                            engine.claim_spectrum_overlap(device_set, stream, params.overlap)?;
+                        Ok((rx, claim))
                     })
                     .await,
                 )?;
@@ -420,19 +510,20 @@ impl Session {
                 };
                 Ok(spawn_spectrum(
                     lane,
-                    params.fps,
-                    params.bins,
+                    params,
                     rx,
+                    claim,
                     out,
                     self.engine.clone(),
+                    &self.state.spectra,
                 ))
             }
             Tapped::Audio(route) => {
-                let resolved = self.state.resolved.clone();
+                let state = self.state.clone();
                 let rx = flatten_join(
                     tokio::task::spawn_blocking(move || {
-                        if !route.fx.is_empty() {
-                            crate::audio_fx::sync(&engine, &resolved);
+                        if route.fx.is_some() {
+                            crate::audio_fx::sync(&state);
                         }
                         engine.subscribe_route_audio(&route)
                     })
@@ -450,26 +541,26 @@ impl Session {
                 Ok(spawn_iq(id, rx, out))
             }
             Tapped::BasebandSpectrum(at) => {
-                let rx = flatten_join(
-                    tokio::task::spawn_blocking(move || {
+                let reduction = Reduction::new(Source::Baseband(at), params);
+                let lines = self
+                    .derived(reduction, derived::start_baseband, move || {
                         engine.subscribe_iq(at.device_set, at.channel)
                     })
-                    .await,
-                )?;
-                Ok(spawn_iq_spectrum(id, params.fps, params.bins, rx, out))
+                    .await?;
+                Ok(forward(id, lines, out, ()))
             }
             Tapped::AudioSpectrum(route) => {
-                let resolved = self.state.resolved.clone();
-                let rx = flatten_join(
-                    tokio::task::spawn_blocking(move || {
-                        if !route.fx.is_empty() {
-                            crate::audio_fx::sync(&engine, &resolved);
+                let reduction = Reduction::new(Source::Audio(route.clone()), params);
+                let state = self.state.clone();
+                let lines = self
+                    .derived(reduction, derived::start_audio, move || {
+                        if route.fx.is_some() {
+                            crate::audio_fx::sync(&state);
                         }
                         engine.subscribe_route_pcm(&route)
                     })
-                    .await,
-                )?;
-                Ok(spawn_pcm_spectrum(id, params.fps, params.bins, rx, out))
+                    .await?;
+                Ok(forward(id, lines, out, ()))
             }
             Tapped::Symbols(at) => {
                 let rx = flatten_join(
@@ -487,7 +578,7 @@ impl Session {
                     })
                     .await,
                 )?;
-                Ok(spawn_video(id, rx, out))
+                Ok(spawn_video(id, rx, out, self.state.pictures.clone()))
             }
         }
     }

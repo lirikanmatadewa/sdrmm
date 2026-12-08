@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
+import { WORKSPACE_SNAPSHOT_VERSION } from "../src/lib/limits";
 import type { StateSnapshot, WorkspaceSnapshot } from "../src/lib/types";
-import { nodeUrl } from "./canvas";
+import { fitPatch, nodeUrl } from "./canvas";
 
 for (const system of ["dab", "dvbt", "dvbs", "dvbs2", "dvbs2x", "dvbs2sf"] as const) {
   test(`${system} plays recorded broadcast media`, async ({ page }) => {
@@ -29,14 +30,14 @@ for (const system of ["dab", "dvbt", "dvbs", "dvbs2", "dvbs2x", "dvbs2sf"] as co
     const inventory = await page.request.get("/api/devices").then((r) => r.json());
     expect(inventory.devices.find((item: { key: string }) => item.key === key)).toBeDefined();
     const snapshot: WorkspaceSnapshot = {
-      version: 4,
+      version: WORKSPACE_SNAPSHOT_VERSION,
       graph: {
         nodes: [
           {
             id: "source",
-            kind: "recording",
+            kind: "device",
             position: { x: 0, y: 0 },
-            data: { recording: key },
+            data: { device: { backend: "recording", key } },
           },
           {
             id: "broadcast",
@@ -44,7 +45,12 @@ for (const system of ["dab", "dvbt", "dvbs", "dvbs2", "dvbs2x", "dvbs2sf"] as co
             position: { x: 400, y: 0 },
             data: { channel_type: type },
           },
-          { id: "speaker", kind: "speaker", position: { x: 800, y: 0 } },
+          {
+            id: "speaker",
+            kind: "speaker",
+            data: { output: null, volumes: {} },
+            position: { x: 800, y: 0 },
+          },
           { id: "display", kind: sink, position: { x: 800, y: 300 } },
         ],
         edges: [
@@ -103,6 +109,7 @@ for (const system of ["dab", "dvbt", "dvbs", "dvbs2", "dvbs2x", "dvbs2sf"] as co
       await page.goto("/");
       const speaker = page.locator('.react-flow__node[data-id="speaker"]');
       await speaker.locator("header").click();
+      await fitPatch(page);
       await speaker.getByRole("button", { name: "Play", exact: true }).click();
       await expect
         .poll(
@@ -114,7 +121,7 @@ for (const system of ["dab", "dvbt", "dvbs", "dvbs2", "dvbs2x", "dvbs2sf"] as co
       const display = page.locator('.react-flow__node[data-id="display"]');
       await display.locator("header").click();
       if (system === "dab") {
-        await expect(display.getByText("SDR-- live", { exact: true })).toBeVisible({
+        await expect(display.getByText("SDRmm live", { exact: true })).toBeVisible({
           timeout: 30_000,
         });
         await expect(display.getByRole("img")).toBeVisible();

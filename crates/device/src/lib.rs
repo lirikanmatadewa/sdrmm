@@ -4,7 +4,10 @@ use std::sync::{
 };
 
 use num_complex::Complex;
-use sdrmm_wire::{AgcGain, Capabilities, DeviceInfo, DeviceSettings, Readout, StreamScope};
+use sdrmm_wire::{
+    AgcGain, BackendSpec, Capabilities, DeviceInfo, DeviceSettings, DoctorCheck, Readout,
+    StreamScope,
+};
 
 pub type Sample = Complex<f32>;
 
@@ -125,9 +128,18 @@ pub enum SinkItem<'a> {
     Event(LaneEvent),
 }
 
+/// Where a forwarding [`RxSink`] sends everything it is told, so a sink on the far side of a
+/// plugin boundary keeps the same index as the one it mirrors.
+pub trait SinkForward: Send {
+    fn samples(&mut self, samples: &[Sample], index: u64);
+    fn event(&mut self, event: LaneEvent);
+    fn dropped(&mut self, samples: u64);
+}
+
 enum Handler {
     Samples(PushFn),
     Items(ItemFn),
+    Forward(Box<dyn SinkForward>),
 }
 
 impl Handler {
@@ -135,19 +147,28 @@ impl Handler {
         match self {
             Self::Samples(push_fn) => push_fn(samples, index),
             Self::Items(handler) => handler(SinkItem::Samples { samples, index }),
+            Self::Forward(forward) => forward.samples(samples, index),
         }
     }
 
     fn event(&mut self, event: LaneEvent) {
-        if let Self::Items(handler) = self {
-            handler(SinkItem::Event(event));
+        match self {
+            Self::Samples(_) => {}
+            Self::Items(handler) => handler(SinkItem::Event(event)),
+            Self::Forward(forward) => forward.event(event),
+        }
+    }
+
+    fn dropped(&mut self, samples: u64) {
+        if let Self::Forward(forward) = self {
+            forward.dropped(samples);
         }
     }
 }
 
 pub struct RxSink {
     handler: Handler,
-    fatal_fn: Option<FatalFn>,
+    fatal: FatalHandle,
     room: Option<Arc<SinkRoom>>,
     index: u64,
     marks: rtrb::Consumer<LaneMark>,
@@ -159,7 +180,7 @@ impl RxSink {
         let (poster, marks) = MarkPoster::channel();
         Self {
             handler,
-            fatal_fn,
+            fatal: FatalHandle::of(fatal_fn),
             room: None,
             index: 0,
             marks,
@@ -192,6 +213,17 @@ impl RxSink {
     }
 
     #[must_use]
+    pub fn forwarding(
+        forward: impl SinkForward + 'static,
+        fatal_fn: impl FnOnce(DeviceError) + Send + 'static,
+    ) -> Self {
+        Self::build(
+            Handler::Forward(Box::new(forward)),
+            Some(Box::new(fatal_fn)),
+        )
+    }
+
+    #[must_use]
     pub fn with_room(mut self, room: Arc<SinkRoom>) -> Self {
         self.room = Some(room);
         self
@@ -214,11 +246,20 @@ impl RxSink {
     }
 
     pub fn dropped(&mut self, samples: u64) {
+        self.handler.dropped(samples);
+        self.index = self.index.saturating_add(samples);
+    }
+
+    pub fn deaf(&mut self, samples: u64) {
+        self.handler.event(LaneEvent::Deaf {
+            at: self.index,
+            samples,
+        });
         self.index = self.index.saturating_add(samples);
     }
 
     pub fn dropped_estimate(&mut self, samples: u64, error: u64, scope: GapScope) {
-        self.index = self.index.saturating_add(samples);
+        self.dropped(samples);
         self.realigned(Uncertainty::EstimatedGap, error, scope);
     }
 
@@ -254,23 +295,29 @@ impl RxSink {
     }
 
     pub fn fail(&mut self, err: DeviceError) {
-        if let Some(fatal_fn) = self.fatal_fn.take() {
-            fatal_fn(err);
-        }
+        self.fatal.fail(err);
     }
 
+    /// A second way to fail this sink, for a thread that must report a fault after the sink
+    /// itself is gone. Whichever fails first is heard; the rest are no-ops.
     #[must_use]
-    pub fn share_failure(&mut self) -> FatalHandle {
-        FatalHandle(Arc::new(Mutex::new(self.fatal_fn.take())))
+    pub fn fatal_handle(&self) -> FatalHandle {
+        self.fatal.clone()
     }
 }
 
+/// One fatal handler shared by every clone: the first failure reaches it, the rest are no-ops.
 #[derive(Clone)]
 pub struct FatalHandle(Arc<Mutex<Option<FatalFn>>>);
 
 impl FatalHandle {
+    pub(crate) fn of(fatal_fn: Option<FatalFn>) -> Self {
+        Self(Arc::new(Mutex::new(fatal_fn)))
+    }
+
     pub fn fail(&self, err: DeviceError) {
-        if let Some(fatal_fn) = lock(&self.0).take() {
+        let fatal_fn = lock(&self.0).take();
+        if let Some(fatal_fn) = fatal_fn {
             fatal_fn(err);
         }
     }
@@ -289,7 +336,13 @@ impl std::fmt::Debug for RxSink {
 }
 
 pub trait DeviceDriver: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> DeviceBackend;
+
+    /// What every surface shows about this backend. A driver that declares nothing is a local
+    /// radio named by its id.
+    fn spec(&self) -> BackendSpec {
+        BackendSpec::bare(self.id())
+    }
 
     fn probe(&self) -> Vec<DeviceInfo>;
 
@@ -300,6 +353,20 @@ pub trait DeviceDriver: Send + Sync {
     fn open(&self, info: &DeviceInfo) -> Result<Box<dyn SdrDevice>, DeviceError>;
 
     fn resolve(&self, _key: &str) -> Option<DeviceInfo> {
+        None
+    }
+
+    /// The keys [`Self::resolve`] adopted by address, which [`Self::forget`] can drop again.
+    fn adopted(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Drops an adopted key so its radio leaves the listing. False for a key never adopted.
+    fn forget(&self, _key: &str) -> bool {
+        false
+    }
+
+    fn health(&self) -> Option<DoctorCheck> {
         None
     }
 
@@ -329,6 +396,11 @@ pub trait TxStream: Send {
     ) -> Result<usize, DeviceError>;
 
     fn stop(&mut self) -> Result<(), DeviceError>;
+
+    /// Times the radio reported it was fed too late since the stream opened.
+    fn underflows(&self) -> u64 {
+        0
+    }
 }
 
 pub trait SdrDevice: Send {
@@ -370,6 +442,12 @@ pub trait SdrDevice: Send {
         Ok(Vec::new())
     }
 
+    /// Whether a hand that is not ours moved the radio away from where it was opened, a sender
+    /// that retuned its stream, say. The engine opens such a radio again to follow it.
+    fn moved(&self) -> bool {
+        false
+    }
+
     fn set_noise_source(&mut self, _on: bool) -> Result<(), DeviceError> {
         Err(DeviceError::Unsupported(
             "this radio carries no calibration noise source".to_string(),
@@ -397,17 +475,20 @@ pub mod playback;
 pub mod pool;
 pub mod registry;
 pub mod restart;
+pub mod rtl2832;
 pub mod schedule;
 pub mod sweep;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 pub mod usb;
 pub mod worker;
 pub use capture::{
-    BlockGap, Capture, CaptureConfig, CaptureRadio, CaptureStream, Next, StopHandle, StreamFailure,
-    drain_stream,
+    BlockGap, Capture, CaptureConfig, CaptureRadio, CaptureStream, Counter, Loss, Next, RxHold,
+    SequenceGap, Sequenced, Stamped, StopHandle, StreamFailure, TimestampGap, drain_stream,
 };
 pub use clock::{init_clock, now_ns};
 pub use convert::{ByteCoding, ByteConverter, SampleConverter};
-pub use duplex::DuplexState;
+pub use duplex::{DuplexState, TxTurn};
 pub use marks::{
     GapScope, LaneEvent, LaneMark, MARK_SLOTS, MarkPoster, UNKNOWN_ERROR, Uncertainty,
 };
@@ -416,9 +497,9 @@ pub use pool::{Block, BlockPool};
 pub use registry::DeviceRegistry;
 pub use restart::{Recovery, RestartPolicy, SILENT_STREAM_TIMEOUT};
 pub use schedule::Latency;
-pub use sdrmm_wire::{Direction, Duplex};
+pub use sdrmm_wire::{DeviceBackend, Direction, Duplex};
 pub use sweep::{SweepBand, SweepPlan, SweepSink};
-pub use worker::Worker;
+pub use worker::{Claim, Faults, Stop, Supervised, Worker, catch_panic, panic_text};
 
 #[cfg(test)]
 mod tests {
@@ -430,6 +511,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_handle_and_the_sink_reach_the_handler_once() {
+        let failed = Arc::new(AtomicUsize::new(0));
+        let count = failed.clone();
+        let mut sink = RxSink::with_fatal_handler(
+            |_, _| {},
+            move |_| {
+                count.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+        let handle = sink.fatal_handle();
+        sink.fail(DeviceError::Io("first".to_string()));
+        handle.fail(DeviceError::Io("second".to_string()));
+        sink.fail(DeviceError::Io("third".to_string()));
+        assert_eq!(failed.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn room_keeps_debits_when_a_live_producer_beats_a_release_notification() {
         let room = SinkRoom::new(8);
         room.took(8);
@@ -439,6 +537,124 @@ mod tests {
         assert_eq!(room.free(), 5);
         room.freed(3);
         assert_eq!(room.free(), 8);
+    }
+
+    #[test]
+    fn a_deaf_span_is_announced_and_the_next_block_lands_after_it() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut sink = RxSink::with_items(
+            move |item: SinkItem<'_>| {
+                let entry = match item {
+                    SinkItem::Samples { index, .. } => (index, None),
+                    SinkItem::Event(event) => (0, Some(event)),
+                };
+                log.lock().expect("log").push(entry);
+            },
+            |_| {},
+        );
+        let block = [Sample::new(0.0, 0.0); 4];
+        sink.push(&block);
+        sink.deaf(100);
+        sink.push(&block);
+        let seen = seen.lock().expect("log").clone();
+        assert_eq!(
+            seen,
+            vec![
+                (0, None),
+                (
+                    0,
+                    Some(LaneEvent::Deaf {
+                        at: 4,
+                        samples: 100
+                    })
+                ),
+                (104, None),
+            ]
+        );
+    }
+
+    struct Mirror(RxSink);
+
+    impl SinkForward for Mirror {
+        fn samples(&mut self, samples: &[Sample], _index: u64) {
+            self.0.push(samples);
+        }
+
+        fn event(&mut self, event: LaneEvent) {
+            match event {
+                LaneEvent::Mark { mark, .. } => self.0.mark(mark),
+                LaneEvent::Uncertain {
+                    error,
+                    scope,
+                    cause,
+                    ..
+                } => self.0.realigned(cause, error, scope),
+                LaneEvent::HardwareTime { ns, .. } => self.0.stamp_hardware(ns),
+                LaneEvent::Deaf { samples, .. } => self.0.deaf(samples),
+            }
+        }
+
+        fn dropped(&mut self, samples: u64) {
+            self.0.dropped(samples);
+        }
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<(u64, Option<LaneEvent>)>>>;
+
+    fn logged(seen: &Log) -> RxSink {
+        let log = seen.clone();
+        RxSink::with_items(
+            move |item: SinkItem<'_>| {
+                let entry = match item {
+                    SinkItem::Samples { index, .. } => (index, None),
+                    SinkItem::Event(event) => (0, Some(event)),
+                };
+                log.lock().expect("log").push(entry);
+            },
+            |_| {},
+        )
+    }
+
+    fn drive(sink: &mut RxSink) {
+        let block = [Sample::new(0.0, 0.0); 4];
+        sink.push(&block);
+        sink.dropped(10);
+        sink.deaf(5);
+        sink.dropped_estimate(3, 2, GapScope::Lane);
+        sink.mark(LaneMark::Ended);
+        sink.stamp_hardware(42);
+        sink.push(&block);
+    }
+
+    #[test]
+    fn a_forwarded_sink_mirrors_every_index_move() {
+        let direct_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut direct = logged(&direct_log);
+        drive(&mut direct);
+        let mirrored_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut forwarded = RxSink::forwarding(Mirror(logged(&mirrored_log)), |_| {});
+        drive(&mut forwarded);
+        assert_eq!(forwarded.index(), direct.index());
+        assert_eq!(
+            *mirrored_log.lock().expect("log"),
+            *direct_log.lock().expect("log")
+        );
+    }
+
+    #[test]
+    fn a_forwarded_sink_hands_its_failure_to_the_far_side() {
+        let failed = Arc::new(std::sync::Mutex::new(None));
+        let record = failed.clone();
+        let mirror = Mirror(RxSink::new(|_, _| {}));
+        let mut sink = RxSink::forwarding(mirror, move |err| {
+            *record.lock().expect("record") = Some(err.to_string());
+        });
+        sink.fail(DeviceError::Io("gone".to_string()));
+        assert_eq!(
+            failed.lock().expect("record").as_deref(),
+            Some("device I/O error: gone")
+        );
     }
 
     struct NoopTx;
@@ -780,6 +996,7 @@ mod tests {
             retune_keeps_phase: false,
             rx_inputs: Vec::new(),
             clean_fraction: None,
+            bank: None,
         }
     }
 

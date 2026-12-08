@@ -1,4 +1,4 @@
-use sdrmm_wire::AvhrrChannel;
+use crate::apt::AvhrrChannel;
 
 use super::geometry::{
     CHANNEL_WEDGE, FRAME_LINES, RAMP_WEDGES, WEDGE_LINES, ZERO_WEDGE, wedge_level,
@@ -8,6 +8,7 @@ const MIN_RAMP_CORRELATION: f64 = 0.98;
 const ID_WEDGES: usize = 6;
 const RAMP_SPAN: usize = ZERO_WEDGE * WEDGE_LINES;
 const FULL_SCALE: f32 = 255.0;
+const COARSE_STEP: f32 = 64.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Calibration {
@@ -16,6 +17,15 @@ pub(crate) struct Calibration {
 }
 
 impl Calibration {
+    /// Rounded to steps well under a grey level, so the noise of a reading does not move it.
+    pub(crate) fn coarse(self) -> Self {
+        let round = |raw: f32| (raw / COARSE_STEP).round() * COARSE_STEP;
+        Self {
+            black: round(self.black),
+            white: round(self.white),
+        }
+    }
+
     pub(crate) fn level(self, raw: u16) -> u8 {
         let span = (self.white - self.black).max(1.0);
         ((f32::from(raw) - self.black) / span * FULL_SCALE)
@@ -105,8 +115,8 @@ pub(crate) fn read(column_a: &[f32], column_b: &[f32]) -> Option<Reading> {
     if fit_a.correlation.min(fit_b.correlation) < MIN_RAMP_CORRELATION {
         return None;
     }
-    let offset = (fit_a.offset + fit_b.offset) / 2.0;
-    let slope = (fit_a.slope + fit_b.slope) / 2.0;
+    let offset = f64::midpoint(fit_a.offset, fit_b.offset);
+    let slope = f64::midpoint(fit_a.slope, fit_b.slope);
     Some(Reading {
         calibration: Calibration {
             black: offset as f32,

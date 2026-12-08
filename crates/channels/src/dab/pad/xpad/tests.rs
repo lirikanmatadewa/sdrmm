@@ -68,7 +68,7 @@ fn variable_list_of_four_needs_no_end_marker() {
 
 #[test]
 fn variable_list_stops_at_end_marker() {
-    let mut logical = vec![0xe0 | 12, 0xa0];
+    let mut logical = vec![0xe0 | 0x0c, 0xa0];
     logical.resize(2 + 48, 0);
     let layout = variable(&transmitted(&logical), true).unwrap();
     assert_eq!(ranges(&layout), [(Some(12), 2..50)]);
@@ -80,7 +80,7 @@ fn variable_length_must_match_the_carrier() {
     logical.resize(2 + 12, 0);
     let field = transmitted(&logical);
     assert!(variable(&field[1..], true).is_err());
-    let mut padded = field.clone();
+    let mut padded = field;
     padded.insert(0, 0);
     assert!(variable(&padded, true).is_err());
     assert_eq!(variable(&padded, false).unwrap().field_length, 14);

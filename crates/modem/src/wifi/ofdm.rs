@@ -1,32 +1,48 @@
 mod demap;
+mod plateau;
 pub mod tables;
 
 use std::f32::consts::TAU;
 
 use num_complex::Complex;
-use sdrmm_dsp::{ConvCode, Soft, ViterbiK7, depuncture, fft::FftPair};
-
-use self::tables::{
-    CP, FFT, PILOT_CARRIERS, PILOT_VALUES, RATES, Rate, SERVICE_BITS, SHORT, SYMBOL, bin,
-    interleave_table, long_training, polarity, rate_for,
+use sdrmm_dsp::{
+    ConvCode, Soft, ViterbiK7, depuncture,
+    math::{complex::cross_sum, fft::FftPair},
 };
-use super::{Frame, MAX_MPDU_BYTES, Sink, WifiPhy, byte, fcs_ok, level_dbfs};
+
+use self::{
+    plateau::{PLATEAU_SAMPLES, PROBE, Plateau, Probe, WINDOW},
+    tables::{
+        CONV_POLYS, CP, DATA_CARRIERS, EDGE, FFT, Modulation, OCCUPIED, PILOT_CARRIERS,
+        PILOT_VALUES, POLARITY_LEN, RATES, Rate, SERVICE_BITS, SHORT, SYMBOL, bin, data_carriers,
+        interleave_table, long_training, occupied_carriers, polarity, rate_for,
+    },
+};
+use super::{
+    Frame, Grid, MAX_MPDU_BYTES, RATE_HZ, Sink, WifiPhy, byte, fcs_ok, level_dbfs, points::Cloud,
+    scrambler::descramble,
+};
 
 pub use self::demap::map as map_point;
 
-const WINDOW: usize = 48;
-const PLATEAU: f32 = 0.7;
-const PLATEAU_SAMPLES: usize = 24;
-const MIN_POWER: f32 = 1e-10;
 const LTF_SEARCH: usize = 320;
 const BACKOFF: usize = 3;
 const SIGNAL_BITS: usize = 24;
+const RATE_BITS: usize = 4;
+const LENGTH_BITS: usize = 12;
+/// SIGNAL bits the even parity covers: rate, reserved bit and length.
+const PARITY_BITS: usize = RATE_BITS + 1 + LENGTH_BITS + 1;
+const LONG_TRAINING_REPEATS: usize = 2;
+/// The outer pilot pair spans three times the inner pair's carriers.
+const PILOT_SPAN_RATIO: i32 = 3;
 const MIN_LENGTH: usize = 14;
 const LOOKAHEAD: usize = WINDOW + SHORT + LTF_SEARCH + 2 * FFT + SYMBOL;
 const MAX_HISTORY: usize = 600_000;
 const PEEK_BITS: usize = SERVICE_BITS + 16 + 96;
 const MAX_CODED_BITS: usize = 288;
-const MAX_DATA_BITS: usize = 24 * 1_366;
+const MAX_SYMBOLS: usize = 1_366;
+const MAX_DATA_BITS: usize = 24 * MAX_SYMBOLS;
+const POINT_RATE_HZ: f64 = RATE_HZ / SYMBOL as f64 * DATA_CARRIERS as f64;
 const MAX_CODED_STREAM: usize = 66_000;
 
 #[derive(Clone, Copy)]
@@ -43,6 +59,7 @@ enum Outcome {
 }
 
 struct Scratch {
+    derotated: [Complex<f32>; LTF_SEARCH + 2 * FFT],
     scores: [f32; LTF_SEARCH + FFT],
     received: [f32; MAX_CODED_BITS],
     coded: Vec<Soft>,
@@ -50,11 +67,13 @@ struct Scratch {
     bits: Vec<bool>,
     bytes: Vec<u8>,
     tables: Vec<Vec<usize>>,
+    cloud: Cloud,
 }
 
 impl Scratch {
     fn new() -> Self {
         Self {
+            derotated: [Complex::new(0.0, 0.0); LTF_SEARCH + 2 * FFT],
             scores: [0.0; LTF_SEARCH + FFT],
             received: [0.0; MAX_CODED_BITS],
             coded: Vec::with_capacity(MAX_CODED_STREAM),
@@ -62,24 +81,22 @@ impl Scratch {
             bits: Vec::with_capacity(MAX_DATA_BITS + MAX_CODED_BITS),
             bytes: Vec::with_capacity(MAX_MPDU_BYTES),
             tables: RATES.iter().map(|&rate| interleave_table(rate)).collect(),
+            cloud: Cloud::across_carriers(MAX_SYMBOLS * DATA_CARRIERS),
         }
     }
 }
 
 pub struct Ofdm {
     history: Vec<Complex<f32>>,
-    correlation: Complex<f32>,
-    energy: f32,
-    run: usize,
-    holding: bool,
-    primed: bool,
+    plateau: Plateau,
+    probe: Probe,
     consumed: u64,
     cursor: usize,
     ready_at: usize,
     state: State,
     fft: FftPair,
     reference: [Complex<f32>; FFT],
-    polarity: [f32; 127],
+    polarity: [f32; POLARITY_LEN],
     viterbi: ViterbiK7,
     scratch: Scratch,
     rejected: u32,
@@ -90,6 +107,8 @@ struct Lock {
     cfo: f32,
     signal: usize,
     channel: [Complex<f32>; FFT],
+    channel_inv: [Complex<f32>; FFT],
+    channel_power: [f32; FFT],
     gain: f32,
 }
 
@@ -104,17 +123,14 @@ impl Ofdm {
     pub fn new() -> Self {
         let mut fft = FftPair::new(FFT);
         let mut reference = [Complex::new(0.0, 0.0); FFT];
-        for carrier in -26..=26 {
+        for carrier in -EDGE..=EDGE {
             reference[bin(carrier)] = Complex::new(long_training(carrier), 0.0);
         }
         fft.inverse(&mut reference);
         Self {
             history: Vec::with_capacity(MAX_HISTORY),
-            correlation: Complex::new(0.0, 0.0),
-            energy: 0.0,
-            run: 0,
-            holding: false,
-            primed: false,
+            plateau: Plateau::default(),
+            probe: Probe::default(),
             consumed: 0,
             cursor: 0,
             ready_at: 0,
@@ -123,7 +139,7 @@ impl Ofdm {
             reference,
             polarity: polarity(),
             viterbi: ViterbiK7::with_capacity(
-                ConvCode::new(&[0o133, 0o171]),
+                ConvCode::new(&CONV_POLYS),
                 MAX_DATA_BITS + MAX_CODED_BITS,
             ),
             scratch: Scratch::new(),
@@ -142,9 +158,8 @@ impl Ofdm {
         self.cursor = 0;
         self.ready_at = 0;
         self.state = State::Search;
-        self.primed = false;
-        self.run = 0;
-        self.holding = false;
+        self.plateau = Plateau::default();
+        self.probe = Probe::default();
     }
 
     pub fn process(&mut self, iq: &[Complex<f32>], sink: &mut impl Sink) {
@@ -166,6 +181,7 @@ impl Ofdm {
                             level_dbfs: level_dbfs(&self.history[start..end]),
                             sample: self.consumed + start as u64,
                         });
+                        self.scratch.cloud.hand(sink);
                         self.resume(end, false);
                     }
                     Outcome::Skip(end) => self.resume(end, false),
@@ -185,107 +201,123 @@ impl Ofdm {
         self.ready_at = 0;
         if at > self.cursor {
             self.cursor = at;
-            self.primed = false;
+            self.plateau.primed = false;
         }
         self.state = State::Search;
-        self.run = 0;
-        self.holding = holding;
+        self.plateau.run = 0;
+        self.plateau.holding = holding;
     }
 
+    /// Slides the plateau detector on. A fresh run has to pass every sample of its first
+    /// `PLATEAU_SAMPLES`, so one failing grid probe among them lets the search jump past it.
     fn search(&mut self) -> bool {
-        while self.cursor + LOOKAHEAD <= self.history.len() {
-            let at = self.cursor;
-            self.slide(at);
-            self.cursor += 1;
-            let plateau = self.energy > MIN_POWER * WINDOW as f32
-                && self.correlation.norm() > PLATEAU * self.energy;
-            if !plateau {
-                self.run = 0;
-                self.holding = false;
-                continue;
+        let mut plateau = self.plateau;
+        let mut cursor = self.cursor;
+        let mut found = None;
+        while cursor + LOOKAHEAD <= self.history.len() {
+            if plateau.run == 0 {
+                let absolute = self.consumed + cursor as u64;
+                let grid = absolute.next_multiple_of(PROBE as u64);
+                let probe = cursor + (grid - absolute) as usize;
+                if !self.probe.on(&self.history, probe, grid) {
+                    cursor = probe + 1;
+                    plateau.primed = false;
+                    plateau.holding = false;
+                    continue;
+                }
             }
-            if self.holding {
-                continue;
-            }
-            self.run += 1;
-            if self.run == PLATEAU_SAMPLES {
-                self.state = State::Pending((at + 1).saturating_sub(PLATEAU_SAMPLES));
-                return true;
+            let at = cursor;
+            plateau.slide(&self.history, at);
+            cursor += 1;
+            if plateau.step() {
+                found = Some((at + 1).saturating_sub(PLATEAU_SAMPLES));
+                break;
             }
         }
-        false
-    }
-
-    fn slide(&mut self, at: usize) {
-        let h = &self.history;
-        if self.primed {
-            let (leaving, entering) = (at - 1, at + WINDOW - 1);
-            self.correlation +=
-                h[entering] * h[entering + SHORT].conj() - h[leaving] * h[leaving + SHORT].conj();
-            self.energy += h[entering + SHORT].norm_sqr() - h[leaving + SHORT].norm_sqr();
-        } else {
-            self.correlation = (0..WINDOW)
-                .map(|k| h[at + k] * h[at + k + SHORT].conj())
-                .sum();
-            self.energy = (0..WINDOW).map(|k| h[at + k + SHORT].norm_sqr()).sum();
-            self.primed = true;
-        }
-    }
-
-    fn sample(&self, origin: usize, cfo: f32, at: usize) -> Complex<f32> {
-        let phase = -TAU * cfo * (at as f32 - origin as f32);
-        self.history[at] * Complex::from_polar(1.0, phase)
+        self.plateau = plateau;
+        self.cursor = cursor;
+        let Some(start) = found else {
+            return false;
+        };
+        self.state = State::Pending(start);
+        true
     }
 
     fn lock(&mut self, origin: usize) -> Option<Lock> {
-        let coarse: Complex<f32> = (0..WINDOW)
-            .map(|k| self.history[origin + k] * self.history[origin + k + SHORT].conj())
-            .sum();
-        let coarse_cfo = -coarse.arg() / (TAU * SHORT as f32);
+        let coarse = cross_sum(
+            &self.history[origin..origin + WINDOW],
+            &self.history[origin + SHORT..origin + SHORT + WINDOW],
+        );
+        let coarse_cfo = -coarse.arg() as f32 / (TAU * SHORT as f32);
+        let step = Complex::from_polar(1.0f32, -TAU * coarse_cfo);
+        let mut rot = Complex::new(1.0f32, 0.0);
+        for (dst, &sample) in self
+            .scratch
+            .derotated
+            .iter_mut()
+            .zip(&self.history[origin..origin + LTF_SEARCH + 2 * FFT])
+        {
+            *dst = sample * rot;
+            rot *= step;
+        }
         for offset in 0..LTF_SEARCH + FFT {
-            self.scratch.scores[offset] = (0..FFT)
-                .map(|k| {
-                    self.sample(origin, coarse_cfo, origin + offset + k) * self.reference[k].conj()
-                })
-                .sum::<Complex<f32>>()
-                .norm();
+            self.scratch.scores[offset] = cross_sum(
+                &self.scratch.derotated[offset..offset + FFT],
+                &self.reference,
+            )
+            .norm() as f32;
         }
         let scores = &self.scratch.scores;
-        let first = (0..LTF_SEARCH).max_by(|&a, &b| {
+        let earliest = BACKOFF.saturating_sub(origin);
+        let first = (earliest..LTF_SEARCH).max_by(|&a, &b| {
             (scores[a] + scores[a + FFT]).total_cmp(&(scores[b] + scores[b + FFT]))
         })?;
         let ltf = origin + first;
-        let fine: Complex<f32> = (0..FFT)
-            .map(|k| {
-                self.sample(origin, coarse_cfo, ltf + k)
-                    * self.sample(origin, coarse_cfo, ltf + FFT + k).conj()
-            })
-            .sum();
-        let cfo = coarse_cfo - fine.arg() / (TAU * FFT as f32);
+        let fine = cross_sum(
+            &self.scratch.derotated[first..first + FFT],
+            &self.scratch.derotated[first + FFT..first + 2 * FFT],
+        );
+        let cfo = coarse_cfo - fine.arg() as f32 / (TAU * FFT as f32);
         let mut channel = [Complex::new(0.0, 0.0); FFT];
-        for repeat in 0..2 {
+        for repeat in 0..LONG_TRAINING_REPEATS {
             let spectrum = self.spectrum(origin, cfo, ltf + repeat * FFT - BACKOFF);
-            for carrier in (-26..=26).filter(|&carrier| carrier != 0) {
+            for carrier in occupied_carriers() {
                 channel[bin(carrier)] += spectrum[bin(carrier)] * 0.5 * long_training(carrier);
             }
         }
-        let gain = (-26..=26)
-            .filter(|&carrier| carrier != 0)
-            .map(|carrier| channel[bin(carrier)].norm_sqr())
+        let mut channel_inv = [Complex::new(0.0, 0.0); FFT];
+        let mut channel_power = [0.0f32; FFT];
+        for k in 0..FFT {
+            let p = channel[k].norm_sqr();
+            channel_power[k] = p;
+            if p > 0.0 {
+                channel_inv[k] = channel[k].conj() / p;
+            }
+        }
+        let gain = occupied_carriers()
+            .map(|carrier| channel_power[bin(carrier)])
             .sum::<f32>()
-            / 52.0;
+            / OCCUPIED as f32;
         (gain > 0.0).then_some(Lock {
             origin,
             cfo,
-            signal: ltf + 2 * FFT,
+            signal: ltf + LONG_TRAINING_REPEATS * FFT,
             channel,
+            channel_inv,
+            channel_power,
             gain,
         })
     }
 
     fn spectrum(&mut self, origin: usize, cfo: f32, at: usize) -> [Complex<f32>; FFT] {
-        let mut buffer: [Complex<f32>; FFT] =
-            std::array::from_fn(|k| self.sample(origin, cfo, at + k));
+        let mut buffer = [Complex::new(0.0f32, 0.0); FFT];
+        let phase0 = -TAU * cfo * (at as f32 - origin as f32);
+        let mut rot = Complex::from_polar(1.0f32, phase0);
+        let step = Complex::from_polar(1.0f32, -TAU * cfo);
+        for (dst, &sample) in buffer.iter_mut().zip(&self.history[at..at + FFT]) {
+            *dst = sample * rot;
+            rot *= step;
+        }
         self.fft.forward(&mut buffer);
         buffer
     }
@@ -293,26 +325,25 @@ impl Ofdm {
     fn equalized(&mut self, lock: &Lock, index: usize) -> [Complex<f32>; FFT] {
         let at = lock.signal + index * SYMBOL + CP - BACKOFF;
         let mut points = self.spectrum(lock.origin, lock.cfo, at);
-        for (point, h) in points.iter_mut().zip(&lock.channel) {
-            *point = if h.norm_sqr() > 0.0 {
-                *point / h
-            } else {
-                Complex::default()
-            };
+        for (point, &h_inv) in points.iter_mut().zip(&lock.channel_inv) {
+            *point *= h_inv;
         }
         let sign = self.polarity[index % self.polarity.len()];
         let pilot = |carrier: i32, value: f32| {
-            points[bin(carrier)] * (value * sign) * lock.channel[bin(carrier)].norm_sqr()
+            points[bin(carrier)] * (value * sign) * lock.channel_power[bin(carrier)]
         };
         let pilots: [Complex<f32>; 4] =
             std::array::from_fn(|i| pilot(PILOT_CARRIERS[i], PILOT_VALUES[i]));
         let common = pilots.iter().sum::<Complex<f32>>().arg();
         let unit = |z: Complex<f32>| z / z.norm().max(f32::EPSILON);
         let outer = unit(pilots[3] * pilots[0].conj());
-        let inner = unit(pilots[2] * pilots[1].conj()).powi(3);
-        let slope = (outer + inner).arg() / 42.0;
-        for carrier in -26..=26 {
-            points[bin(carrier)] *= Complex::from_polar(1.0, -(common + slope * carrier as f32));
+        let inner = unit(pilots[2] * pilots[1].conj()).powi(PILOT_SPAN_RATIO);
+        let slope = (outer + inner).arg() / (PILOT_CARRIERS[3] - PILOT_CARRIERS[0]) as f32;
+        let mut rot = Complex::from_polar(1.0f32, -(common - slope * EDGE as f32));
+        let step = Complex::from_polar(1.0f32, -slope);
+        for carrier in -EDGE..=EDGE {
+            points[bin(carrier)] *= rot;
+            rot *= step;
         }
         points
     }
@@ -333,15 +364,25 @@ impl Ofdm {
                 .iter()
                 .map(|&position| demap::soft(scratch.received[position])),
         );
+        if index > 0 {
+            scratch
+                .cloud
+                .extend(data_carriers().map(|carrier| points[bin(carrier)]));
+        }
     }
 
-    fn decode(&mut self, lock: &Lock, rate: Rate, symbols: usize, first: usize) {
+    fn decode(&mut self, lock: &Lock, rate: Rate, symbols: usize, first: usize, already: usize) {
         let table = RATES
             .iter()
             .position(|candidate| candidate.code == rate.code)
             .unwrap_or(0);
-        self.scratch.coded.clear();
-        for index in first..first + symbols {
+        if already == 0 {
+            self.scratch.coded.clear();
+            self.scratch
+                .cloud
+                .start(grid(rate.modulation), POINT_RATE_HZ);
+        }
+        for index in first + already..first + symbols {
             self.soft_symbol(lock, index, rate, table);
         }
         let scratch = &mut self.scratch;
@@ -353,19 +394,19 @@ impl Ofdm {
     }
 
     fn signal(&mut self, lock: &Lock) -> Option<(Rate, usize)> {
-        self.decode(lock, RATES[0], 1, 0);
+        self.decode(lock, RATES[0], 1, 0, 0);
         let bits = self.scratch.bits.get(..SIGNAL_BITS)?;
-        let parity = bits[..18].iter().filter(|&&bit| bit).count() % 2 == 0;
-        let tail = bits[18..].iter().all(|&bit| !bit);
-        let code = bits[..4]
+        let parity = bits[..PARITY_BITS].iter().filter(|&&bit| bit).count() % 2 == 0;
+        let tail = bits[PARITY_BITS..].iter().all(|&bit| !bit);
+        let code = bits[..RATE_BITS]
             .iter()
             .fold(0u8, |acc, &bit| acc << 1 | u8::from(bit));
-        let length = bits[5..17]
+        let length = bits[RATE_BITS + 1..RATE_BITS + 1 + LENGTH_BITS]
             .iter()
             .enumerate()
             .fold(0usize, |acc, (bit, &value)| acc | usize::from(value) << bit);
         let rate = rate_for(code)?;
-        (parity && tail && !bits[4] && length >= MIN_LENGTH).then_some((rate, length))
+        (parity && tail && !bits[RATE_BITS] && length >= MIN_LENGTH).then_some((rate, length))
     }
 
     fn demodulate(&mut self, start: usize, sink: &impl Sink) -> Outcome {
@@ -387,7 +428,7 @@ impl Ofdm {
             return Outcome::Wait(end);
         }
         let peek = PEEK_BITS.div_ceil(rate.data_bits).min(symbols);
-        self.decode(&lock, rate, peek, 1);
+        self.decode(&lock, rate, peek, 1, 0);
         descramble(&mut self.scratch.bits);
         let frame_control = self
             .scratch
@@ -397,9 +438,11 @@ impl Ofdm {
         if !frame_control.is_some_and(|control| sink.accepts(control)) {
             return Outcome::Skip(end);
         }
-        self.decode(&lock, rate, symbols, 1);
+        if peek < symbols {
+            self.decode(&lock, rate, symbols, 1, peek);
+            descramble(&mut self.scratch.bits);
+        }
         let scratch = &mut self.scratch;
-        descramble(&mut scratch.bits);
         scratch.bytes.clear();
         scratch.bytes.extend(
             scratch.bits[SERVICE_BITS.min(scratch.bits.len())..]
@@ -413,6 +456,7 @@ impl Ofdm {
             self.rejected = self.rejected.saturating_add(1);
             return Outcome::Skip(end);
         }
+        scratch.cloud.heard_at(f64::from(lock.cfo) * RATE_HZ);
         Outcome::Frame(rate, end)
     }
 
@@ -435,16 +479,12 @@ impl Ofdm {
     }
 }
 
-pub(crate) fn descramble(bits: &mut [bool]) {
-    let seed = bits.len().min(7);
-    let mut register = bits[..seed]
-        .iter()
-        .fold(0u8, |acc, &bit| acc << 1 | u8::from(bit));
-    bits[..seed].fill(false);
-    for bit in bits.iter_mut().skip(seed) {
-        let next = (register >> 6 ^ register >> 3) & 1;
-        register = (register << 1 | next) & 0x7F;
-        *bit ^= next == 1;
+fn grid(modulation: Modulation) -> Grid {
+    match modulation {
+        Modulation::Bpsk => Grid::Bpsk,
+        Modulation::Qpsk => Grid::Qpsk,
+        Modulation::Qam16 => Grid::Qam16,
+        Modulation::Qam64 => Grid::Qam64,
     }
 }
 

@@ -11,12 +11,46 @@ async fn get_state_returns_empty_snapshot() {
 async fn nmea_device_catalog_is_available_over_http() {
     let (status, body) = request(test_router(), "GET", "/api/position/nmea-devices", None).await;
     assert_eq!(status, StatusCode::OK);
-    let response: NmeaDevicesResponse = serde_json::from_slice(&body).expect("NMEA devices");
+    let response: SerialDevicesResponse = serde_json::from_slice(&body).expect("NMEA devices");
     assert!(
         response
             .devices
             .iter()
             .all(|device| !device.path.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn the_serial_port_list_is_not_narrowed_to_receivers() {
+    let (status, body) = request(test_router(), "GET", "/api/serial/ports", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ports: SerialDevicesResponse = serde_json::from_slice(&body).expect("serial ports");
+    assert!(ports.devices.iter().all(|port| !port.path.is_empty()));
+    let (status, body) = request(test_router(), "GET", "/api/position/nmea-devices", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let receivers: SerialDevicesResponse = serde_json::from_slice(&body).expect("NMEA devices");
+    assert!(
+        receivers.devices.len() <= ports.devices.len(),
+        "the receiver list is a narrowing of the port list, {receivers:?} against {ports:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_device_list_states_whether_synthetic_radios_are_offered() {
+    let (status, body) = request(test_router(), "GET", "/api/devices", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let response: DevicesResponse = serde_json::from_slice(&body).expect("devices");
+    assert_eq!(
+        response.synthetic,
+        sdrmm_engine::synthetic_devices_offered()
+    );
+    assert_eq!(
+        response.synthetic,
+        response
+            .devices
+            .iter()
+            .any(|device| device.driver == DeviceBackend::VIRTUAL),
+        "the flag and the list agree on synthetic radios"
     );
 }
 
@@ -63,6 +97,35 @@ async fn channeltypes_lists_every_demod_exactly_once() {
 }
 
 #[tokio::test]
+async fn channel_band_is_where_the_decoder_puts_the_settings() {
+    let band = |sideband: &'static str| async move {
+        let body = format!(
+            r#"{{"type":"ssb","settings":{{"sideband":"{sideband}","bandwidth_hz":2700}}}}"#
+        );
+        let (status, bytes) =
+            request(test_router(), "POST", "/api/channeltypes/band", Some(&body)).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<sdrmm_wire::ChannelBand>(&bytes).expect("band")
+    };
+    assert_eq!(
+        band("usb").await,
+        sdrmm_wire::ChannelBand::new(100.0, 2_700.0)
+    );
+    assert_eq!(
+        band("lsb").await,
+        sdrmm_wire::ChannelBand::new(-2_700.0, -100.0)
+    );
+    let (status, _) = request(
+        test_router(),
+        "POST",
+        "/api/channeltypes/band",
+        Some(r#"{"type":"no-such-decoder","settings":{}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn channel_settings_go_to_a_channel_node_and_open_only_where_it_is_wired() {
     let app = test_router();
     let ds = open_virtual_radio(&app).await;
@@ -73,6 +136,7 @@ async fn channel_settings_go_to_a_channel_node_and_open_only_where_it_is_wired()
         body: sdrmm_wire::NodeBody::Channel(sdrmm_wire::ChannelNode {
             channel_type: "nfm".to_string(),
             tuning_locked: false,
+            audio: Default::default(),
         }),
         position: sdrmm_wire::Position { x: 400.0, y: 600.0 },
         size: None,
@@ -201,10 +265,10 @@ async fn dab_transmission_modes_round_trip_over_http() {
     )
     .await;
     for (name, expected) in [
-        ("i", sdrmm_wire::DabTransmissionMode::I),
-        ("ii", sdrmm_wire::DabTransmissionMode::Ii),
-        ("iii", sdrmm_wire::DabTransmissionMode::Iii),
-        ("iv", sdrmm_wire::DabTransmissionMode::Iv),
+        ("i", sdrmm_channels::DabTransmissionMode::I),
+        ("ii", sdrmm_channels::DabTransmissionMode::Ii),
+        ("iii", sdrmm_channels::DabTransmissionMode::Iii),
+        ("iv", sdrmm_channels::DabTransmissionMode::Iv),
     ] {
         let body = serde_json::json!({"settings": {"params": {"type": "dab", "settings": {"transmission_mode": name, "service_id": 49569}}}}).to_string();
         let (status, _) = request(
@@ -216,11 +280,11 @@ async fn dab_transmission_modes_round_trip_over_http() {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let snapshot = get_state(&app).await;
-        let sdrmm_wire::ChannelParams::Dab(params) =
-            snapshot.device_sets[0].channels[0].settings.params
-        else {
-            panic!("DAB params");
-        };
+        let params: sdrmm_channels::DabParams = snapshot.device_sets[0].channels[0]
+            .settings
+            .params
+            .parse()
+            .expect("DAB params");
         assert_eq!(params.transmission_mode, expected);
         assert_eq!(params.service_id, Some(49569));
     }
@@ -318,11 +382,11 @@ async fn satellite_superframes_and_stream_selection_round_trip_over_http() {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let snapshot = get_state(&app).await;
-        let sdrmm_wire::ChannelParams::Datv(params) =
-            snapshot.device_sets[0].channels[0].settings.params
-        else {
-            panic!("DATV params");
-        };
+        let params: sdrmm_channels::DatvParams = snapshot.device_sets[0].channels[0]
+            .settings
+            .params
+            .parse()
+            .expect("DATV params");
         assert_eq!(params.superframes, enabled);
         assert_eq!(params.input_stream, Some(7));
         assert_eq!(params.program, Some(42));

@@ -1,12 +1,19 @@
 import { useState } from "react";
 import { FaceStats, Stat } from "../../components/face/Stats";
-import { type VideoSignal, VideoView, videoSignalText } from "../../components/VideoView";
+import {
+  IdleVideo,
+  useVideoDrops,
+  type VideoSignal,
+  VideoView,
+  videoSignalText,
+} from "../../components/VideoView";
 import { capturedImageUrl } from "../../lib/api";
 import { useInputs } from "../../lib/resolved";
 import { useSinkFeed } from "../../lib/sinks";
 import type { CapturedImage, PatchNode } from "../../lib/types";
-import { FaceBody, FaceEmpty, FaceFooter, NodeShell } from "./NodeShell";
-import { useInputName } from "./sinkInputs";
+import type { VideoInput } from "../../lib/video";
+import { FaceBody, FaceFooter, NodeShell } from "./NodeShell";
+import { inputKey, useInputName } from "./sinkInputs";
 
 export function VideoFace({ node }: { node: PatchNode }) {
   const inputs = useInputs(node.id, "video");
@@ -17,38 +24,59 @@ export function VideoFace({ node }: { node: PatchNode }) {
     <NodeShell node={node} title="Video" category="output">
       <FaceBody>
         {inputs.length === 0 ? (
-          <FaceEmpty hint="Wire a video channel's picture in" />
+          <IdleVideo />
         ) : (
           inputs.map((input) => (
             <VideoView
-              key={input.source}
+              key={inputKey(input)}
               scope={{ node: node.id, port: "video", source: input.source }}
-              onSignal={(signal) => setSignals((held) => ({ ...held, [input.node]: signal }))}
+              onSignal={(signal) => setSignals((held) => ({ ...held, [inputKey(input)]: signal }))}
             />
           ))
         )}
         {pictures.length > 0 && <Gallery pictures={pictures} />}
       </FaceBody>
-      {inputs.length > 0 && (
-        <FaceFooter>
-          <FaceStats>
-            {inputs.map((input) => {
-              const signal = signals[input.node] ?? null;
-              return (
-                <Stat
-                  key={input.node}
-                  label={inputs.length > 1 ? nameOf(input) : "Picture"}
-                  title="Decoded picture size and sync"
-                  tone={signal?.live === true ? undefined : "warn"}
-                >
-                  {videoSignalText(signal)}
-                </Stat>
-              );
-            })}
-          </FaceStats>
-        </FaceFooter>
-      )}
+      <FaceFooter>
+        <FaceStats>
+          {inputs.length === 0 && (
+            <Stat label="Picture" title="Decoded picture size and sync">
+              –
+            </Stat>
+          )}
+          {inputs.map((input) => {
+            const signal = signals[inputKey(input)] ?? null;
+            return (
+              <Stat
+                key={inputKey(input)}
+                label={inputs.length > 1 ? nameOf(input) : "Picture"}
+                title="Decoded picture size and sync"
+                tone={signal?.live === true ? undefined : "warn"}
+              >
+                {videoSignalText(signal)}
+              </Stat>
+            );
+          })}
+          {inputs.map((input) => (
+            <DroppedPictures
+              key={inputKey(input)}
+              scope={{ node: node.id, port: "video", source: input.source }}
+            />
+          ))}
+        </FaceStats>
+      </FaceFooter>
     </NodeShell>
+  );
+}
+
+function DroppedPictures({ scope }: { scope: VideoInput }) {
+  const dropped = useVideoDrops(scope);
+  if (dropped === 0) {
+    return null;
+  }
+  return (
+    <Stat label="Dropped" tone="warn" title="Pictures that arrived faster than this face drew them">
+      {dropped}
+    </Stat>
   );
 }
 

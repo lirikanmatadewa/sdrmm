@@ -1,12 +1,13 @@
 use sdrmm_cps::{convert::fit, merge::merge, model, models};
-use sdrmm_wire::cps::{
-    CpsCodeplugDetail, CpsCodeplugRequest, CpsConvertRequest, CpsConvertResponse, CpsDevice,
-    CpsDeviceRequest, CpsIdentifyRequest, CpsJob, CpsJobsResponse, CpsLibraryResponse,
-    CpsMergeRequest, CpsPortsResponse, CpsReadRequest, CpsUser, CpsUserRequest, CpsWriteRequest,
-    RadioIdent, RadioModelsResponse,
+use sdrmm_wire::{
+    cps::CpsCodeplugDetail, cps::CpsCodeplugRequest, cps::CpsConvertRequest,
+    cps::CpsConvertResponse, cps::CpsDevice, cps::CpsDeviceRequest, cps::CpsIdentifyRequest,
+    cps::CpsJob, cps::CpsJobsResponse, cps::CpsLibraryResponse, cps::CpsMergeRequest,
+    cps::CpsPortsResponse, cps::CpsReadRequest, cps::CpsUser, cps::CpsUserRequest,
+    cps::CpsWriteRequest, cps::RadioIdent, cps::RadioModelsResponse,
 };
 
-use super::*;
+use super::{ApiError, AppError, AppState, CreatedRowId, ErrorCode, Json, Path, State, StatusCode};
 use crate::cps::CpsJobError;
 
 impl From<CpsJobError> for AppError {
@@ -19,6 +20,7 @@ impl From<CpsJobError> for AppError {
             }
             CpsJobError::Unconfirmed => Self::bad_request(err.to_string()),
             CpsJobError::NoStoredImage(_) => Self::bad_request(err.to_string()),
+            CpsJobError::Crashed(_) | CpsJobError::Unstarted(_) => Self::internal(err.to_string()),
             CpsJobError::Radio(error) if error.is_not_found() => Self::not_found(error.to_string()),
             CpsJobError::Radio(error) => Self::new(
                 StatusCode::BAD_GATEWAY,
@@ -215,6 +217,7 @@ pub(super) async fn create_cps_codeplug(
     if model(&req.model_id).is_none() {
         return Err(unknown_model(&req.model_id));
     }
+    req.codeplug.check().map_err(AppError::bad_request)?;
     let store = state.store.clone();
     let id = tokio::task::spawn_blocking(move || store.store_cps_codeplug(&req, None)).await??;
     Ok(Json(CreatedRowId { id }))
@@ -254,6 +257,7 @@ pub(super) async fn update_cps_codeplug(
     if model(&req.model_id).is_none() {
         return Err(unknown_model(&req.model_id));
     }
+    req.codeplug.check().map_err(AppError::bad_request)?;
     let store = state.store.clone();
     let detail = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
         store.update_cps_codeplug(id, &req)?;
@@ -355,7 +359,7 @@ pub(super) async fn merge_cps_codeplug(
         };
         let (fitted, mut report) = fit(&merged, &target.info.model_id, &radio.limits());
         report.issues.extend(notes);
-        report.source_model = Some(source.info.model_id.clone());
+        report.source_model = Some(source.info.model_id);
         store.update_cps_codeplug(
             id,
             &CpsCodeplugRequest {
@@ -411,18 +415,21 @@ pub(super) async fn read_radio(
 ) -> Result<Json<CpsJob>, AppError> {
     let hub = state.cps.clone();
     let store = state.store.clone();
-    let name = req
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("Read from {}", req.model_id));
-    let job = hub.read(
-        &store,
-        &req.model_id,
-        &req.port,
-        &name,
-        req.device_id,
-        req.user_id,
-    )?;
+    let job = tokio::task::spawn_blocking(move || {
+        let name = req
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Read from {}", req.model_id));
+        hub.read(
+            &store,
+            &req.model_id,
+            &req.port,
+            &name,
+            req.device_id,
+            req.user_id,
+        )
+    })
+    .await??;
     Ok(Json(job))
 }
 
@@ -442,20 +449,23 @@ pub(super) async fn write_radio(
 ) -> Result<Json<CpsJob>, AppError> {
     let hub = state.cps.clone();
     let store = state.store.clone();
-    let user = match req.user_id {
-        Some(id) => Some(store.cps_user(id)?),
-        None => None,
-    };
-    let job = hub.write(
-        &store,
-        &req.model_id,
-        &req.port,
-        req.codeplug_id,
-        user,
-        req.device_id,
-        req.confirm,
-        req.restore_image,
-    )?;
+    let job = tokio::task::spawn_blocking(move || {
+        let user = match req.user_id {
+            Some(id) => Some(store.cps_user(id)?),
+            None => None,
+        };
+        hub.write(
+            &store,
+            &req.model_id,
+            &req.port,
+            req.codeplug_id,
+            user,
+            req.device_id,
+            req.confirm,
+            req.restore_image,
+        )
+    })
+    .await??;
     Ok(Json(job))
 }
 

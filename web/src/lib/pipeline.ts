@@ -1,18 +1,15 @@
-import { create } from "zustand";
+import { defineLiveStore } from "./liveStore";
 import type { ServerEvent } from "./types";
 
 type Health = Extract<ServerEvent, { type: "PipelineHealth" }>["data"];
-export const usePipelineHealth = create<{
-  health: Health | null;
-  observe: (event: ServerEvent) => void;
-  reset: () => void;
-}>((set) => ({
-  health: null,
-  observe: (event) => {
+export const usePipelineHealth = defineLiveStore<{ health: Health | null }>({
+  name: "pipeline",
+  lifetime: "connection",
+  initial: () => ({ health: null }),
+  observe: (event, set) => {
     if (event.type === "PipelineHealth") set({ health: event.data });
   },
-  reset: () => set({ health: null }),
-}));
+});
 
 type Queue = Health["queues"][number];
 
@@ -55,4 +52,52 @@ function summarize(queues: readonly Queue[]): QueueSummary | null {
       )
       .join("\n"),
   };
+}
+
+export const LINK_SLOW_MS = 250;
+export const LINK_LOSSY = 0.02;
+
+export interface LinkTrouble {
+  label: string;
+  detail: string;
+}
+
+export function linkTrouble(health: Health | null): LinkTrouble | null {
+  if (health === null) return null;
+  const { link, websocket } = health;
+  const found: string[] = [];
+  if (link != null && link.loss >= LINK_LOSSY) found.push(`${(link.loss * 100).toFixed(0)}% loss`);
+  if (link != null && link.rtt_ms >= LINK_SLOW_MS) found.push(`${link.rtt_ms.toFixed(0)} ms`);
+  if (websocket.oldest_ms >= QUEUE_LAG_MS)
+    found.push(`${websocket.oldest_ms.toFixed(0)} ms behind`);
+  const label = found[0];
+  if (label === undefined) return null;
+  const path =
+    link == null
+      ? []
+      : [
+          `Round trip ${link.rtt_ms.toFixed(0)} ms`,
+          `${(link.loss * 100).toFixed(1)}% of packets lost`,
+        ];
+  return {
+    label,
+    detail: [
+      ...path,
+      `Sending ${websocket.oldest_ms.toFixed(0)} ms behind`,
+      `${websocket.dropped} frames dropped`,
+    ].join("\n"),
+  };
+}
+
+/** Every engine thread that panicked, one per line, or null while none has. */
+export function threadFaults(health: Health | null): string | null {
+  const threads = health?.threads ?? [];
+  if (threads.length === 0) return null;
+  return threads
+    .map((fault) => {
+      const where = fault.node == null ? fault.thread : `${fault.thread} (${fault.node})`;
+      const times = fault.panics > 1 ? `, ${fault.panics} times` : "";
+      return `${where}${times}: ${fault.error}`;
+    })
+    .join("\n");
 }

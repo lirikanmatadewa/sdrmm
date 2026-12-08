@@ -1,40 +1,77 @@
+use sdrmm_wire::FilterSpec;
 use std::sync::LazyLock;
 
+use crate::datv::DatvCodeRate;
+use crate::datv::DatvParams;
+use crate::datv::DatvRollOff;
+use crate::datv::DatvStandard;
+use crate::datv::{SUPERFRAME_KEY, SuperframeStatus};
 use num_complex::Complex;
-use sdrmm_dsp::{Decimator, FracResampler, design_lowpass, flat_bandwidth_hz};
+use sdrmm_decoder::broadcast::{
+    BroadcastService, BroadcastServiceKind, BroadcastStatus, LossLedger, publish_status,
+};
+use sdrmm_dsp::{FracResampler, flat_bandwidth_hz};
 use sdrmm_modem::{
-    constellation::tables,
+    constellation::{Constellation, tables},
     linear::{CarrierLoop, LinearDemod, LinearParams, LinearTiming, PhaseDetector},
     pulse::{self, Norm},
 };
 use sdrmm_wire::{
-    BroadcastService, BroadcastServiceKind, BroadcastStatus, BroadcastSystem, ChannelDescriptor,
-    ChannelParams, ChannelSettings, DatvParams, DatvRollOff, DatvStandard, DecoderEvent,
-    DecoderFamily, EventKind, MAX_DATV_SYMBOL_RATE, MAX_SUPERFRAME_CODE, MIN_DATV_SYMBOL_RATE,
-    SuperframeStatus,
+    ChannelDescriptor, ChannelSettings, ClickProfile, DecoderEvent, DecoderFamily, EventContract,
+    EventKind,
 };
 
 use super::{
     acquire::{Acquired, Acquisition},
-    dvbs::{DvbsDecoder, PACKET},
     dvbs2::{
-        bb::StreamKind,
+        frame::Constellation as FrameConstellation,
         gse::protocol_name,
         receiver::{Dvbs2Decoder, Dvbs2Output},
         superframe::Settings as SuperframeSettings,
     },
-    ts::{PesUnit, StreamKind as ElementaryKind, TsDemux},
 };
-use crate::{
-    ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx,
-    broadcast_media::{BroadcastMedia, Kind as MediaKind},
-    check_rate,
+use sdrmm_decoder::{Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_rate};
+use sdrmm_media::ProgramPlayer;
+use sdrmm_modem::dvb::{
+    PACKET,
+    bb::StreamKind,
+    dvbs::{DvbsDecoder, DvbsMetrics},
 };
 
 const MIN_INPUT_RATE_HZ: f64 = 2_000_000.0;
 const SPS: usize = 4;
 const PULSE_SPAN: usize = 8;
 const MAX_PROTOCOLS: usize = 8;
+/// About this many symbols a second reach the scope, whatever the symbol rate.
+const TAP_POINTS_PER_S: f64 = 16_000.0;
+
+/// A DVB-S2 frame constellation as the scope's table, with the scale that brings the frame's
+/// symbols to the table's unit power.
+struct SecondTable {
+    source: Box<FrameConstellation>,
+    table: Constellation,
+    scale: f32,
+}
+
+impl SecondTable {
+    fn of(source: Box<FrameConstellation>) -> Option<Self> {
+        let count = source.count();
+        let points: Vec<Complex<f32>> = (0..count).map(|label| source.point(label)).collect();
+        let power = points.iter().map(Complex::norm_sqr).sum::<f32>() / count as f32;
+        let labels = (0..count as u32).collect();
+        let table = Constellation::from_points(points, labels).ok()?;
+        Some(Self {
+            source,
+            table,
+            scale: power.sqrt().recip(),
+        })
+    }
+
+    fn matches(&self, other: &FrameConstellation) -> bool {
+        self.source.count() == other.count()
+            && (0..other.count()).all(|label| self.source.point(label) == other.point(label))
+    }
+}
 
 const fn superframe_settings(params: &DatvParams) -> SuperframeSettings {
     SuperframeSettings {
@@ -60,40 +97,19 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "datv".to_owned(),
     name: "DATV (DVB-S / S2)".to_owned(),
     summary: "Digital amateur TV over DVB-S and S2".to_owned(),
-    family: DecoderFamily::Broadcast,
+    family: DecoderFamily::BROADCAST,
+    verification: sdrmm_wire::Verification::Experimental,
     bandwidth_hz: occupied_hz(&DatvParams::default()),
     input_rate_hz: input_rate_hz(&DatvParams::default()),
     has_audio: true,
     has_video: true,
-    emits: vec![EventKind::BroadcastData, EventKind::Broadcast],
+    emits: vec![EventKind::BROADCAST_DATA, BroadcastStatus::KIND],
+    click: ClickProfile::Vocoder,
     ..ChannelDescriptor::default()
 });
 
 fn params(settings: &ChannelSettings) -> Result<DatvParams, ChannelError> {
-    match settings.params {
-        ChannelParams::Datv(p) => {
-            if p.superframe_reference > MAX_SUPERFRAME_CODE
-                || p.superframe_payload > MAX_SUPERFRAME_CODE
-            {
-                Err(ChannelError::InvalidSettings(format!(
-                    "DATV superframe codes must be at most {MAX_SUPERFRAME_CODE}"
-                )))
-            } else if p.symbol_rate.is_finite()
-                && (MIN_DATV_SYMBOL_RATE..=MAX_DATV_SYMBOL_RATE).contains(&p.symbol_rate)
-            {
-                Ok(p)
-            } else {
-                Err(ChannelError::InvalidSettings(format!(
-                    "DATV symbol rate must be in [{MIN_DATV_SYMBOL_RATE}, {MAX_DATV_SYMBOL_RATE}] baud, got {}",
-                    p.symbol_rate
-                )))
-            }
-        }
-        ref other => Err(ChannelError::InvalidSettings(format!(
-            "datv channel got {} params",
-            other.type_id()
-        ))),
-    }
+    sdrmm_decoder::settings_within(settings, super::datv_form)
 }
 
 pub fn occupied_band(p: &DatvParams) -> (f64, f64) {
@@ -101,20 +117,26 @@ pub fn occupied_band(p: &DatvParams) -> (f64, f64) {
     (-half, half)
 }
 
-pub fn channel_filter(p: &DatvParams) -> Result<ChannelFilter, ChannelError> {
-    let p = params(&ChannelSettings {
-        frequency_hz: 0.0,
-        squelch: sdrmm_wire::Squelch::Off,
-        params: ChannelParams::Datv(*p),
-        blanker: Default::default(),
-    })?;
-    let (_, half) = occupied_band(&p);
-    let rate = input_rate_hz(&p);
-    let pass = half.min(flat_bandwidth_hz(rate) / 2.0);
-    Ok(ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(127, pass / rate),
-        1,
-    )))
+pub fn channel_filter(p: &DatvParams) -> FilterSpec {
+    let (_, half) = occupied_band(p);
+    let rate = input_rate_hz(p);
+    FilterSpec::lowpass(127, half.min(flat_bandwidth_hz(rate) / 2.0))
+}
+
+/// The samples a resampled block may run over its nominal length.
+const RESAMPLER_SLACK: usize = 2;
+/// Acquisition reports once a second, so a block ends one report at most; room for two.
+const REPORTS_A_BLOCK: usize = 2;
+/// Transport packets a block completes at most: those a DVB-S search releases at once, or
+/// those of the DVB-S2 frames it ends.
+const PACKETS_A_BLOCK: usize = 256;
+/// The DVB-S receiver, with room to search and follow a carrier where it is the one in use.
+fn first_decoder(params: &DatvParams) -> DvbsDecoder {
+    let decoder = DvbsDecoder::new(params.code_rate.puncture(), params.symbol_rate);
+    match params.standard {
+        DatvStandard::DvbS => decoder.holding(),
+        DatvStandard::DvbS2 => decoder,
+    }
 }
 
 fn demodulator(standard: DatvStandard, roll_off: DatvRollOff) -> Result<LinearDemod, ChannelError> {
@@ -135,28 +157,8 @@ fn demodulator(standard: DatvStandard, roll_off: DatvRollOff) -> Result<LinearDe
     ))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MediaSelection {
-    program: u16,
-    audio: Option<(u16, ElementaryKind)>,
-    video: Option<(u16, ElementaryKind)>,
-}
-
-pub(super) fn media_kind(kind: ElementaryKind) -> Option<MediaKind> {
-    match kind {
-        ElementaryKind::Mpeg1Audio | ElementaryKind::Mpeg2Audio => Some(MediaKind::Mp2),
-        ElementaryKind::Eac3Audio => Some(MediaKind::Eac3),
-        ElementaryKind::AacAudio => Some(MediaKind::Aac),
-        ElementaryKind::LatmAudio => Some(MediaKind::Latm),
-        ElementaryKind::Ac3Audio => Some(MediaKind::Ac3),
-        ElementaryKind::Mpeg2Video => Some(MediaKind::Mpeg2),
-        ElementaryKind::H264Video => Some(MediaKind::H264),
-        ElementaryKind::H265Video => Some(MediaKind::H265),
-        _ => None,
-    }
-}
-
 pub struct DatvChannel {
+    ctx: ChannelCtx,
     params: DatvParams,
     acquisition: Acquisition,
     reports: Vec<Acquired>,
@@ -164,116 +166,136 @@ pub struct DatvChannel {
     demod: LinearDemod,
     decoder: DvbsDecoder,
     second: Dvbs2Decoder,
-    demux: TsDemux,
+    player: ProgramPlayer,
     resampled: Vec<Complex<f32>>,
     symbols: Vec<Complex<f32>>,
     packets: Vec<[u8; PACKET]>,
     second_out: Dvbs2Output,
     protocols: Vec<u16>,
-    units: Vec<PesUnit>,
     last: Acquired,
-    video_units: u64,
-    audio_units: u64,
-    media: BroadcastMedia,
-    media_selection: Option<MediaSelection>,
+    reported: DvbsMetrics,
+    ledger: LossLedger,
+    points: Vec<Complex<f32>>,
+    second_table: Option<SecondTable>,
 }
 
 impl DatvChannel {
+    fn tap_every(&self) -> usize {
+        (self.params.symbol_rate / TAP_POINTS_PER_S).ceil().max(1.0) as usize
+    }
+
+    fn tap_symbols(&mut self, out: &mut ChannelOutputs) {
+        if !out.symbols.wanted() {
+            return;
+        }
+        let rate = self.params.symbol_rate;
+        let offset = f64::from(self.frequency_error_hz(self.last));
+        if self.params.standard == DatvStandard::DvbS2 {
+            self.tap_second(rate, offset, out);
+            return;
+        }
+        self.points.clear();
+        self.points
+            .extend(self.symbols.iter().step_by(self.tap_every()).copied());
+        out.symbols.linear(
+            &self.points,
+            self.demod.params().constellation(),
+            rate,
+            offset,
+        );
+    }
+
+    /// The payload of the frames read, on the active MODCOD's constellation.
+    fn tap_second(&mut self, rate: f64, offset: f64, out: &mut ChannelOutputs) {
+        let Some(source) = self.second.constellation() else {
+            return;
+        };
+        if self.second.points().is_empty() {
+            return;
+        }
+        if !self
+            .second_table
+            .as_ref()
+            .is_some_and(|table| table.matches(source))
+        {
+            self.second_table = SecondTable::of(Box::new(*source));
+        }
+        let Some(table) = &self.second_table else {
+            return;
+        };
+        self.points.clear();
+        self.points
+            .extend(self.second.points().iter().map(|point| point * table.scale));
+        out.symbols.linear(&self.points, &table.table, rate, offset);
+    }
+
+    /// The most symbol-spaced samples one block becomes, and the slack of the resampler.
+    fn widest(&self) -> usize {
+        self.ctx
+            .largest_block_at(SPS as f64 * self.params.symbol_rate)
+            + RESAMPLER_SLACK
+    }
+
+    /// Readies the DVB-S2 receiver where it is the one in use: every codec built and room
+    /// for a frame and the packets it carries held, so no frame builds or grows anything.
+    fn hold_second(&mut self) {
+        if self.params.standard == DatvStandard::DvbS2 {
+            self.second.hold(self.widest());
+            self.second_out = Dvbs2Output::holding();
+        }
+    }
+
     fn rebuild(&mut self) -> Result<(), ChannelError> {
         let rate = input_rate_hz(&self.params);
         self.acquisition = Acquisition::new(self.params.symbol_rate, rate);
         self.resampler = FracResampler::new(SPS as f64 * self.params.symbol_rate / rate);
         self.demod = demodulator(self.params.standard, self.params.roll_off)?;
-        self.decoder = DvbsDecoder::new(self.params.code_rate, self.params.symbol_rate);
+        self.decoder = first_decoder(&self.params);
         self.second = Dvbs2Decoder::new();
-        self.demux = TsDemux::new();
-        self.demux.select(self.params.program);
+        self.hold_second();
+        self.player.reset();
+        self.player.select(self.params.program);
         self.second.select(self.params.input_stream);
         self.second.superframes(self.params.superframes);
         self.second
             .configure_superframes(superframe_settings(&self.params));
         self.protocols.clear();
         self.last = Acquired::default();
-        self.video_units = 0;
-        self.audio_units = 0;
-        self.media.reset();
-        self.media_selection = None;
+        self.reported = DvbsMetrics::default();
         Ok(())
     }
 
-    fn system(&self) -> BroadcastSystem {
-        match self.params.standard {
-            DatvStandard::DvbS => BroadcastSystem::DvbS,
-            DatvStandard::DvbS2 => BroadcastSystem::DvbS2,
+    /// Hands on what the DVB-S2 receiver read: its packets to the demultiplexer and its
+    /// datagrams as events.
+    fn hand_on(&mut self, second: &Dvbs2Output, out: &mut ChannelOutputs) {
+        self.packets.extend_from_slice(&second.packets);
+        for (index, pdu) in second.pdus.iter().enumerate() {
+            out.events
+                .push(DecoderEvent::of(&sdrmm_wire::BroadcastData {
+                    service_id: self.params.input_stream.map(u32::from),
+                    protocol: Some(pdu.protocol),
+                    label: pdu.label.clone(),
+                    name: format!("GSE-{}-{index}.bin", self.second.metrics.frames_ok),
+                    media_type: "application/octet-stream".to_owned(),
+                    bytes: pdu.data.clone(),
+                }));
+            if !self.protocols.contains(&pdu.protocol) && self.protocols.len() < MAX_PROTOCOLS {
+                self.protocols.push(pdu.protocol);
+                self.protocols.sort_unstable();
+            }
         }
     }
 
-    fn count(&mut self) {
-        let Some(program) = self.demux.program() else {
-            return;
-        };
-        let video: Vec<u16> = program
-            .streams
-            .iter()
-            .filter(|stream| stream.kind.is_video())
-            .map(|stream| stream.pid)
-            .collect();
-        let audio: Vec<u16> = program
-            .streams
-            .iter()
-            .filter(|stream| stream.kind.is_audio())
-            .map(|stream| stream.pid)
-            .collect();
-        for unit in &self.units {
-            if video.contains(&unit.pid) {
-                self.video_units += 1;
-            } else if audio.contains(&unit.pid) {
-                self.audio_units += 1;
-            }
-        }
+    /// Demultiplexes the packets read and plays the programme they carry.
+    fn play(&mut self, out: &mut ChannelOutputs) {
+        self.player.push(&self.packets);
+        self.player.drain(out);
     }
 
     fn encapsulated(&self) -> Option<StreamKind> {
         self.second
             .stream
             .filter(|kind| self.params.standard == DatvStandard::DvbS2 && kind.is_encapsulated())
-    }
-
-    fn read_audio(&mut self, out: &mut ChannelOutputs) {
-        let selection = self.demux.program().map(|program| MediaSelection {
-            program: program.number,
-            audio: program
-                .streams
-                .iter()
-                .find(|s| s.kind.is_audio())
-                .map(|s| (s.pid, s.kind)),
-            video: program
-                .streams
-                .iter()
-                .find(|s| s.kind.is_video())
-                .map(|s| (s.pid, s.kind)),
-        });
-        if selection != self.media_selection {
-            self.media.reset();
-            self.media_selection = selection;
-        }
-        if let Some(selection) = &self.media_selection {
-            for unit in &self.units {
-                if let Some((pid, kind)) = selection.audio
-                    && unit.pid == pid
-                    && let Some(kind) = media_kind(kind)
-                {
-                    self.media.push(kind, &unit.payload, unit.pts, None);
-                }
-                if let Some((pid, kind)) = selection.video
-                    && unit.pid == pid
-                    && let Some(kind) = media_kind(kind)
-                {
-                    self.media.push(kind, &unit.payload, unit.pts, None);
-                }
-            }
-        }
-        self.media.drain(out);
     }
 
     fn streams(&self) -> Vec<BroadcastService> {
@@ -295,33 +317,7 @@ impl DatvChannel {
         if self.encapsulated().is_some() {
             return self.streams();
         }
-        let chosen = self.demux.program().map(|program| program.number);
-        self.demux
-            .programs()
-            .map(|program| {
-                let kind = if program.streams.iter().any(|stream| stream.kind.is_video()) {
-                    BroadcastServiceKind::Video
-                } else if program.streams.iter().any(|stream| stream.kind.is_audio()) {
-                    BroadcastServiceKind::Audio
-                } else {
-                    BroadcastServiceKind::Data
-                };
-                BroadcastService {
-                    id: u32::from(program.number),
-                    label: program
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("Program {}", program.number)),
-                    kind,
-                    bitrate_kbps: None,
-                    language: program
-                        .streams
-                        .iter()
-                        .find_map(|stream| stream.language.clone()),
-                    selected: chosen == Some(program.number),
-                }
-            })
-            .collect()
+        self.player.services()
     }
 
     fn text(&self) -> Option<String> {
@@ -337,7 +333,7 @@ impl DatvChannel {
                 format!("{} + {}", kind.label(), parts.join(" + "))
             });
         }
-        let program = self.demux.program()?;
+        let program = self.player.demux().program()?;
         let mut parts: Vec<&'static str> = program
             .streams
             .iter()
@@ -352,7 +348,11 @@ impl DatvChannel {
             DatvStandard::DvbS => self
                 .decoder
                 .running()
-                .then(|| self.decoder.lock().map(|lock| lock.rate.label().to_owned()))
+                .then(|| {
+                    self.decoder
+                        .lock()
+                        .map(|lock| DatvCodeRate::from(lock.rate).label().to_owned())
+                })
                 .flatten(),
             DatvStandard::DvbS2 => self.second.very_low_mode().map_or_else(
                 || {
@@ -371,14 +371,26 @@ impl DatvChannel {
                 let metrics = self.decoder.metrics();
                 (metrics.packets_ok, metrics.packets_bad)
             }
-            DatvStandard::DvbS2 => (
-                self.second.metrics.frames_ok,
-                self.second
-                    .metrics
-                    .frames_bad
-                    .saturating_add(self.second.metrics.transport_errors),
-            ),
+            DatvStandard::DvbS2 => {
+                let metrics = &self.second.metrics;
+                (
+                    metrics.frames_ok,
+                    metrics
+                        .frames_bad
+                        .saturating_add(metrics.transport_errors)
+                        .saturating_add(metrics.gse.dropped)
+                        .saturating_add(metrics.gse.crc_errors),
+                )
+            }
         }
+    }
+
+    /// Frames and packets lost so far: failed codewords, broken transport packets and gaps.
+    fn frames_bad(&self) -> u32 {
+        self.frames()
+            .1
+            .saturating_add(self.player.demux().dropped)
+            .saturating_add(self.player.demux().discontinuities)
     }
 
     fn frequency_error_hz(&self, acquired: Acquired) -> f32 {
@@ -391,95 +403,138 @@ impl DatvChannel {
         }
     }
 
+    /// The DVB-S2X superframe found, under the `superframe` key the status carries it in.
+    fn superframe(&self) -> Option<(String, serde_json::Value)> {
+        let identity = self.second.superframe_identity()?;
+        let found = SuperframeStatus {
+            format: identity.format?,
+            sosf: identity.sosf,
+            pilot: identity.pilot,
+            trailer: identity.trailer,
+            reference: identity.reference,
+            payload: identity.payload,
+        };
+        serde_json::to_value(found)
+            .ok()
+            .map(|found| (SUPERFRAME_KEY.to_owned(), found))
+    }
+
+    /// The SNR off the S2 frame headers while frames decode: the power coherence acquisition
+    /// reads stays near 1 dB on an APSK carrier, whatever its real SNR.
+    fn snr_db(&self, acquired: Acquired) -> f32 {
+        match self.params.standard {
+            DatvStandard::DvbS => acquired.snr_db,
+            DatvStandard::DvbS2 => self
+                .second
+                .snr_db()
+                .filter(|_| self.second.locked())
+                .unwrap_or(acquired.snr_db),
+        }
+    }
+
+    fn bit_error_rate(&mut self) -> Option<f32> {
+        let now = self.decoder.metrics();
+        let rate = window_bit_error_rate(now, self.reported);
+        self.reported = now;
+        rate
+    }
+
     fn report(&mut self, acquired: Acquired, out: &mut ChannelOutputs) {
         self.last = acquired;
-        let metrics = self.decoder.metrics();
-        let program = self.demux.program();
-        out.broadcast = Some(BroadcastStatus {
-            system: self.system(),
-            audio_frames_ok: self.media.audio_frames,
-            audio_frames_bad: self.media.audio_errors,
-            audio_error: self.media.audio_error.clone(),
-            video_frames_ok: self.media.video_frames,
-            video_frames_bad: self.media.video_errors,
-            video_error: self.media.video_error.clone(),
-            locked: match self.params.standard {
-                DatvStandard::DvbS => acquired.locked,
-                DatvStandard::DvbS2 => acquired.locked || self.second.locked(),
-            },
-            snr_db: acquired.snr_db,
-            frequency_error_hz: self.frequency_error_hz(acquired),
-            symbol_rate: Some(self.params.symbol_rate),
-            service_id: program.map(|program| u32::from(program.number)),
-            label: program.and_then(|program| program.name.clone()),
-            ensemble_label: program.and_then(|program| program.provider.clone()),
-            code_rate: self.coding(),
-            bit_error_rate: (self.params.standard == DatvStandard::DvbS)
-                .then(|| metrics.byte_error_rate())
-                .flatten(),
-            frames_ok: self.frames().0,
-            frames_bad: self
-                .frames()
-                .1
-                .saturating_add(self.demux.dropped)
-                .saturating_add(self.demux.discontinuities),
-            data_error: self
-                .second
-                .superframe_format()
-                .filter(|format| *format > 7)
-                .map(|format| format!("Unsupported superframe format {format}"))
-                .or_else(|| {
-                    (self.demux.scrambled > 0).then(|| "Selected programme is scrambled".to_owned())
-                }),
-            text: self.text(),
-            services: self.services(),
-            superframe: self.second.superframe_identity().and_then(|identity| {
-                Some(SuperframeStatus {
-                    format: identity.format?,
-                    sosf: identity.sosf,
-                    pilot: identity.pilot,
-                    trailer: identity.trailer,
-                    reference: identity.reference,
-                    payload: identity.payload,
-                })
-            }),
-            ..BroadcastStatus::default()
-        });
+        let bit_error_rate = match self.params.standard {
+            DatvStandard::DvbS => self.bit_error_rate(),
+            DatvStandard::DvbS2 => None,
+        };
+        let program = self.player.demux().program();
+        publish_status(
+            out,
+            &BroadcastStatus {
+                audio_frames_ok: self.player.media().audio_frames,
+                audio_frames_bad: self.player.media().audio_errors,
+                audio_error: self.player.media().audio_error.clone(),
+                video_frames_ok: self.player.media().video_frames,
+                video_frames_bad: self.player.media().video_errors,
+                video_error: self.player.media().video_error.clone(),
+                locked: match self.params.standard {
+                    DatvStandard::DvbS => acquired.locked,
+                    DatvStandard::DvbS2 => acquired.locked || self.second.locked(),
+                },
+                snr_db: self.snr_db(acquired),
+                frequency_error_hz: self.frequency_error_hz(acquired),
+                symbol_rate: Some(self.params.symbol_rate),
+                service_id: program.map(|program| u32::from(program.number)),
+                label: program.and_then(|program| program.name.clone()),
+                ensemble_label: program.and_then(|program| program.provider.clone()),
+                code_rate: self.coding(),
+                bit_error_rate,
+                frames_ok: self.frames().0,
+                frames_bad: self.frames_bad(),
+                data_error: self
+                    .second
+                    .superframe_format()
+                    .filter(|format| *format > 7)
+                    .map(|format| format!("Unsupported superframe format {format}"))
+                    .or_else(|| {
+                        (self.player.demux().scrambled > 0)
+                            .then(|| "Selected programme is scrambled".to_owned())
+                    }),
+                text: self.text(),
+                services: self.services(),
+                extra: self.superframe().into_iter().collect(),
+                ..BroadcastStatus::default()
+            }
+            .with_system(self.params.standard),
+            "program",
+            &mut self.ledger,
+        );
     }
 }
 
-impl ChannelRx for DatvChannel {
+/// Bytes Reed-Solomon corrected between two readings of the metrics, per bit sent: a bit error
+/// rate that takes one wrong bit for each wrong byte, as holds at the low rates that matter.
+fn window_bit_error_rate(now: DvbsMetrics, before: DvbsMetrics) -> Option<f32> {
+    DvbsMetrics {
+        packets_ok: now.packets_ok.saturating_sub(before.packets_ok),
+        packets_bad: now.packets_bad.saturating_sub(before.packets_bad),
+        corrected_symbols: now
+            .corrected_symbols
+            .saturating_sub(before.corrected_symbols),
+    }
+    .byte_error_rate()
+    .map(|rate| rate / 8.0)
+}
+
+impl NativeChannel for DatvChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         let params = params(&settings)?;
         let rate = input_rate_hz(&params);
         check_rate(ctx, &DESCRIPTOR, rate)?;
+        let widest = ctx.largest_block_at(SPS as f64 * params.symbol_rate) + RESAMPLER_SLACK;
         let mut channel = Self {
+            ctx,
             params,
             acquisition: Acquisition::new(params.symbol_rate, rate),
-            reports: Vec::new(),
+            reports: Vec::with_capacity(REPORTS_A_BLOCK),
             resampler: FracResampler::new(SPS as f64 * params.symbol_rate / rate),
-            demod: demodulator(params.standard, params.roll_off)?,
-            decoder: DvbsDecoder::new(params.code_rate, params.symbol_rate),
+            demod: demodulator(params.standard, params.roll_off)?.holding(widest),
+            decoder: first_decoder(&params),
             second: Dvbs2Decoder::new(),
-            demux: TsDemux::new(),
-            resampled: Vec::new(),
-            symbols: Vec::new(),
-            packets: Vec::new(),
+            player: ProgramPlayer::new(params.program)?,
+            resampled: Vec::with_capacity(widest),
+            symbols: Vec::with_capacity(widest),
+            packets: Vec::with_capacity(PACKETS_A_BLOCK),
             second_out: Dvbs2Output::default(),
-            protocols: Vec::new(),
-            units: Vec::new(),
+            protocols: Vec::with_capacity(MAX_PROTOCOLS),
             last: Acquired::default(),
-            video_units: 0,
-            audio_units: 0,
-            media: BroadcastMedia::new()?,
-            media_selection: None,
+            reported: DvbsMetrics::default(),
+            ledger: LossLedger::default(),
+            points: Vec::new(),
+            second_table: None,
         };
-        channel.media.enable_clock();
-        channel.demux.select(params.program);
+        channel.hold_second();
         channel.second.select(params.input_stream);
         channel.second.superframes(params.superframes);
         channel
@@ -487,8 +542,14 @@ impl ChannelRx for DatvChannel {
             .configure_superframes(superframe_settings(&params));
         Ok(channel)
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for DatvChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let wanted = params(&settings)?;
         let rebuild = wanted.symbol_rate != self.params.symbol_rate
             || wanted.standard != self.params.standard
@@ -498,7 +559,7 @@ impl ChannelRx for DatvChannel {
         if rebuild {
             self.rebuild()?;
         } else {
-            self.demux.select(wanted.program);
+            self.player.select(wanted.program);
             self.second.select(wanted.input_stream);
             self.second.superframes(wanted.superframes);
             self.second
@@ -507,22 +568,27 @@ impl ChannelRx for DatvChannel {
         Ok(())
     }
 
-    fn retuned(&mut self) {
-        self.acquisition.reset();
-        self.resampler.reset();
-        self.demod.reset();
-        self.decoder.reset();
-        self.second.reset();
-        self.demux.reset();
-        self.protocols.clear();
-        self.video_units = 0;
-        self.audio_units = 0;
-        self.media.reset();
-        self.media_selection = None;
+    /// The stream ends here: the DVB-S2 receiver reads the frames it held back for ones to
+    /// follow, and what they carry is handed on.
+    fn retuned(&mut self, out: &mut ChannelOutputs) {
+        if self.params.standard != DatvStandard::DvbS2 {
+            return;
+        }
+        let before = self.second.metrics.frames_ok;
+        self.packets.clear();
+        let mut second = std::mem::take(&mut self.second_out);
+        second.clear();
+        self.second.finish(&mut second);
+        self.hand_on(&second, out);
+        self.second_out = second;
+        self.play(out);
+        if self.second.metrics.frames_ok != before {
+            self.report(self.last, out);
+        }
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
-        self.media.advance(iq.len(), input_rate_hz(&self.params));
+        self.player.advance(iq.len(), input_rate_hz(&self.params));
         let mut reports = std::mem::take(&mut self.reports);
         reports.clear();
         self.acquisition.push(iq, &mut reports);
@@ -532,6 +598,12 @@ impl ChannelRx for DatvChannel {
         self.demod.process(&resampled, &mut self.symbols);
         self.resampled = resampled;
         self.packets.clear();
+        let tap_every = if out.symbols.wanted() {
+            self.tap_every()
+        } else {
+            0
+        };
+        self.second.tap(tap_every);
         let symbols = std::mem::take(&mut self.symbols);
         match self.params.standard {
             DatvStandard::DvbS => self.decoder.push(&symbols, &mut self.packets),
@@ -539,36 +611,13 @@ impl ChannelRx for DatvChannel {
                 let mut second = std::mem::take(&mut self.second_out);
                 second.clear();
                 self.second.push(&symbols, &mut second);
-                self.packets.extend_from_slice(&second.packets);
-                for (index, pdu) in second.pdus.iter().enumerate() {
-                    out.events
-                        .push(DecoderEvent::BroadcastData(sdrmm_wire::BroadcastData {
-                            service_id: self.params.input_stream.map(u32::from),
-                            protocol: Some(pdu.protocol),
-                            label: pdu.label.clone(),
-                            name: format!("GSE-{}-{index}.bin", self.second.metrics.frames_ok),
-                            media_type: "application/octet-stream".to_owned(),
-                            bytes: pdu.data.clone(),
-                        }));
-                    if !self.protocols.contains(&pdu.protocol)
-                        && self.protocols.len() < MAX_PROTOCOLS
-                    {
-                        self.protocols.push(pdu.protocol);
-                        self.protocols.sort_unstable();
-                    }
-                }
+                self.hand_on(&second, out);
                 self.second_out = second;
             }
         }
         self.symbols = symbols;
-        self.units.clear();
-        let mut units = std::mem::take(&mut self.units);
-        for packet in &self.packets {
-            self.demux.push(packet, &mut units);
-        }
-        self.units = units;
-        self.count();
-        self.read_audio(out);
+        self.tap_symbols(out);
+        self.play(out);
         for acquired in &reports {
             self.report(*acquired, out);
         }
@@ -579,25 +628,24 @@ impl ChannelRx for DatvChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{synth, testutil::realtime_budget};
+    use crate::synth;
+    use sdrmm_decoder::broadcast::latest_status;
+    use sdrmm_decoder_test_support::realtime_budget;
+    use sdrmm_wire::ChannelParams;
 
     fn settings_of(params: DatvParams) -> ChannelSettings {
         ChannelSettings {
             frequency_hz: 0.0,
             squelch: sdrmm_wire::Squelch::Off,
-            params: ChannelParams::Datv(params),
+            params: ChannelParams::new("datv", &params).expect("datv settings"),
             blanker: Default::default(),
+            if_filter: Default::default(),
         }
     }
 
     fn open(params: DatvParams) -> DatvChannel {
-        DatvChannel::new(
-            ChannelCtx {
-                input_rate: input_rate_hz(&params),
-            },
-            settings_of(params),
-        )
-        .expect("a DATV channel at its own input rate")
+        DatvChannel::new(ChannelCtx::at(input_rate_hz(&params)), settings_of(params))
+            .expect("a DATV channel at its own input rate")
     }
 
     fn channel(program: Option<u16>) -> DatvChannel {
@@ -607,15 +655,34 @@ mod tests {
         })
     }
 
-    fn drive(channel: &mut DatvChannel, iq: &[Complex<f32>]) -> Vec<BroadcastStatus> {
+    fn drive(channel: &mut impl Channel, iq: &[Complex<f32>]) -> Vec<BroadcastStatus> {
         let mut statuses = Vec::new();
         let mut out = ChannelOutputs::default();
         for block in iq.chunks(16_384) {
             out.reset();
             channel.process(block, &mut out);
-            statuses.extend(out.broadcast.take());
+            statuses.extend(latest_status(&out));
         }
         statuses
+    }
+
+    #[test]
+    fn a_block_that_completes_many_units_borrows_no_buffer_past_its_packet() {
+        let mut channel = channel(None);
+        let stream = synth::datv::transport(4_000);
+        channel.packets.extend_from_slice(&stream[..2_000]);
+        channel.player.push(&channel.packets);
+        let before = channel.player.audio_units + channel.player.video_units;
+        channel.packets.clear();
+        channel.packets.extend_from_slice(&stream[2_000..]);
+        let allocations =
+            sdrmm_test_support::measure_allocs(|| channel.player.push(&channel.packets));
+        let completed = channel.player.audio_units + channel.player.video_units - before;
+        assert!(completed > 100, "{completed} units in one block");
+        assert_eq!(
+            allocations, 0,
+            "{completed} units took buffers of their own"
+        );
     }
 
     #[test]
@@ -633,7 +700,7 @@ mod tests {
         assert_eq!(input_rate_hz(&wide), 4_000_000.0);
         assert_eq!(
             input_rate_hz(&DatvParams {
-                symbol_rate: MAX_DATV_SYMBOL_RATE,
+                symbol_rate: crate::datv::MAX_DATV_SYMBOL_RATE,
                 ..DatvParams::default()
             }),
             8_000_000.0
@@ -662,7 +729,7 @@ mod tests {
         let statuses = drive(&mut channel, &iq);
         let status = statuses.last().expect("a broadcast status");
         assert!(status.locked, "{status:?}");
-        assert_eq!(status.system, BroadcastSystem::DvbS);
+        assert_eq!(status.system, "dvb_s");
         assert_eq!(status.code_rate.as_deref(), Some("3/4"));
         assert_eq!(status.label.as_deref(), Some(synth::datv::PROGRAM_NAME));
         assert_eq!(
@@ -671,26 +738,32 @@ mod tests {
         );
         assert_eq!(status.services.len(), 1);
         assert!(status.frames_ok > 20, "{status:?}");
-        assert!(channel.video_units > 0, "no video access unit arrived");
-        assert!(channel.audio_units > 0, "no audio access unit arrived");
+        assert!(
+            channel.player.video_units > 0,
+            "no video access unit arrived"
+        );
+        assert!(
+            channel.player.audio_units > 0,
+            "no audio access unit arrived"
+        );
         let mut out = ChannelOutputs::default();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while channel.media.video_frames == 0 && std::time::Instant::now() < until {
+        while channel.player.media().video_frames == 0 && std::time::Instant::now() < until {
             channel
-                .media
+                .player
                 .advance(16384, input_rate_hz(&synth::datv::params()));
-            channel.media.drain(&mut out);
+            channel.player.drain(&mut out);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(
-            channel.media.video_frames > 0,
+            channel.player.media().video_frames > 0,
             "{:?}",
-            channel.media.video_error
+            channel.player.media().video_error
         );
         assert!(
-            channel.media.audio_frames > 0,
+            channel.player.media().audio_frames > 0,
             "{:?}",
-            channel.media.audio_error
+            channel.player.media().audio_error
         );
     }
 
@@ -714,32 +787,75 @@ mod tests {
 
     #[test]
     fn a_generated_second_generation_stream_reaches_the_program_table() {
-        let iq = synth::datv::dvbs2(3);
+        let iq = synth::datv::dvbs2(3).expect("a synthetic signal");
         let mut channel = second_generation();
         let statuses = drive(&mut channel, &iq);
         let status = statuses.last().expect("a broadcast status");
-        assert_eq!(status.system, BroadcastSystem::DvbS2);
+        assert_eq!(status.system, "dvb_s2");
         assert_eq!(status.code_rate.as_deref(), Some("QPSK 3/4"));
         assert_eq!(status.label.as_deref(), Some(synth::datv::PROGRAM_NAME));
         assert!(status.frames_ok > 3, "{status:?}");
         assert_eq!(status.frames_bad, 0, "{status:?}");
-        assert!(channel.video_units > 0, "no video access unit arrived");
+        assert!(
+            channel.player.video_units > 0,
+            "no video access unit arrived"
+        );
+    }
+
+    /// One faint frame in noise at `es_n0_db`, as a recording that ends just after it.
+    fn faint_burst(es_n0_db: f64, seed: u64) -> Vec<Complex<f32>> {
+        use crate::datv::dvbs2::frame::Modulation;
+        use sdrmm_modem::dvb::ldpc::Rate;
+        use sdrmm_modem_test_support::ber::{
+            impair::{Awgn, Impairment},
+            rng::Rng,
+        };
+
+        let burst = synth::datv::dvbs2_burst(1, Modulation::Qpsk, Rate::R1_4, false, true)
+            .expect("a synthetic signal");
+        let mut iq = vec![Complex::new(0.0, 0.0); 40_000];
+        iq.extend(burst);
+        iq.resize(iq.len() + 8_000, Complex::new(0.0, 0.0));
+        let sigma = (10f64.powf(-es_n0_db / 10.0) / 2.0).sqrt();
+        Awgn::with_sigma(sigma).apply(&mut iq, &mut Rng::new(seed));
+        iq
+    }
+
+    #[test]
+    fn a_faint_frame_a_stream_ends_on_is_read_when_the_stream_ends() {
+        let mut held = 0;
+        for seed in 7..=12 {
+            let mut channel = second_generation();
+            drive(&mut channel, &faint_burst(1.0, seed));
+            let before = channel.second.metrics.frames_ok;
+            let mut out = ChannelOutputs::default();
+            channel.retuned(&mut out);
+            assert_eq!(channel.second.metrics.frames_ok, 1, "seed {seed}");
+            if before == 0 {
+                held += 1;
+                let status = latest_status(&out).expect("a status for the frame read");
+                assert_eq!(status.frames_ok, 1, "seed {seed}: {status:?}");
+            }
+        }
+        assert!(held > 0, "no frame waited for the end");
     }
 
     #[test]
     fn the_higher_order_constellations_reach_the_program_table() {
-        use crate::datv::dvbs2::{frame::Modulation, ldpc::Rate};
+        use crate::datv::dvbs2::frame::Modulation;
+        use sdrmm_modem::dvb::ldpc::Rate;
 
         for (modulation, rate, label) in [
             (Modulation::Psk8, Rate::R3_5, "8PSK 3/5"),
             (Modulation::Apsk16, Rate::R3_4, "16APSK 3/4"),
             (Modulation::Apsk32, Rate::R5_6, "32APSK 5/6"),
         ] {
-            let iq = synth::datv::dvbs2_mode(3, modulation, rate, false, true);
+            let iq = synth::datv::dvbs2_mode(3, modulation, rate, false, true)
+                .expect("a synthetic signal");
             let mut channel = second_generation();
             let statuses = drive(&mut channel, &iq);
             let status = statuses.last().expect("a broadcast status");
-            assert_eq!(status.system, BroadcastSystem::DvbS2);
+            assert_eq!(status.system, "dvb_s2");
             assert_eq!(status.code_rate.as_deref(), Some(label));
             assert!(status.frames_ok > 0, "{label}: {status:?}");
             assert_eq!(status.frames_bad, 0, "{label}: {status:?}");
@@ -748,20 +864,58 @@ mod tests {
                 Some(synth::datv::PROGRAM_NAME),
                 "{status:?}"
             );
-            assert!(channel.video_units > 0, "{label} carried no video");
+            assert!(channel.player.video_units > 0, "{label} carried no video");
+            assert!(status.snr_db > 15.0, "{label}: {status:?}");
         }
     }
 
     #[test]
+    fn the_bit_error_rate_covers_only_the_last_report_window() {
+        let before = DvbsMetrics {
+            packets_ok: 1_000,
+            packets_bad: 10,
+            corrected_symbols: 5_000,
+        };
+        let clean = DvbsMetrics {
+            packets_ok: 1_100,
+            ..before
+        };
+        assert_eq!(window_bit_error_rate(clean, before), Some(0.0));
+        let noisy = DvbsMetrics {
+            packets_ok: 1_100,
+            packets_bad: 10,
+            corrected_symbols: 5_204,
+        };
+        let rate = window_bit_error_rate(noisy, before).expect("packets arrived");
+        assert!(
+            (rate - 204.0 / (100.0 * 204.0 * 8.0)).abs() < 1e-7,
+            "{rate}"
+        );
+        assert_eq!(window_bit_error_rate(before, before), None);
+        assert_eq!(
+            window_bit_error_rate(DvbsMetrics::default(), before),
+            None,
+            "a reset decoder starts a fresh window"
+        );
+    }
+
+    #[test]
     fn s2x_high_order_iq_reaches_programmes_at_a_bounded_cost() {
-        use crate::datv::dvbs2::{frame::Modulation, ldpc::Rate};
+        use crate::datv::dvbs2::frame::Modulation;
+        use sdrmm_modem::dvb::ldpc::Rate;
+        /// Four times the signal's own duration, not once: these are the heaviest modcods
+        /// the standard defines, and a hosted runner's speed moves by nearly two to one
+        /// between runs. A tighter bound would report which machine picked up the job; this
+        /// one still catches a decoder that has halved in speed.
+        const HEAVIEST_MODCOD_BUDGET_SECONDS: f64 = 8.0;
         for (modulation, rate) in [
             (Modulation::Apsk8, Rate::R100_180),
             (Modulation::Apsk64, Rate::R128_180),
             (Modulation::Apsk128, Rate::R135_180),
             (Modulation::Apsk256, Rate::R116_180),
         ] {
-            let iq = synth::datv::dvbs2_mode(2, modulation, rate, false, true);
+            let iq = synth::datv::dvbs2_mode(2, modulation, rate, false, true)
+                .expect("a synthetic signal");
             let mut channel = second_generation();
             let started = std::time::Instant::now();
             let statuses = drive(&mut channel, &iq);
@@ -773,12 +927,8 @@ mod tests {
                 "{modulation:?}: {status:?}"
             );
             assert!(status.frames_ok > 0, "{modulation:?}: {status:?}");
-            // Four times the signal's own duration, not once: these are the heaviest modcods
-            // the standard defines, and a hosted runner's speed moves by nearly two to one
-            // between runs. A tighter bound reports which machine picked up the job; this one
-            // still catches a decoder that has halved in speed.
             assert!(
-                elapsed < realtime_budget(8.0),
+                elapsed < realtime_budget(HEAVIEST_MODCOD_BUDGET_SECONDS),
                 "{modulation:?}: {elapsed:.3}s for two seconds of IQ"
             );
         }
@@ -786,11 +936,11 @@ mod tests {
 
     #[test]
     fn an_encapsulated_stream_is_named_and_its_input_streams_listed() {
-        let iq = synth::datv::dvbs2_generic(3, &[4, 11]);
+        let iq = synth::datv::dvbs2_generic(3, &[4, 11]).expect("a synthetic signal");
         let mut channel = second_generation();
         let statuses = drive(&mut channel, &iq);
         let status = statuses.last().expect("a broadcast status");
-        assert_eq!(status.system, BroadcastSystem::DvbS2);
+        assert_eq!(status.system, "dvb_s2");
         assert_eq!(status.text.as_deref(), Some("GSE + IPv4"));
         assert_eq!(status.code_rate.as_deref(), Some("16APSK 3/4"));
         assert!(status.frames_ok > 4, "{status:?}");
@@ -807,7 +957,7 @@ mod tests {
 
     #[test]
     fn only_the_chosen_input_stream_is_read() {
-        let iq = synth::datv::dvbs2_generic(3, &[4, 11]);
+        let iq = synth::datv::dvbs2_generic(3, &[4, 11]).expect("a synthetic signal");
         let mut channel = open(DatvParams {
             standard: DatvStandard::DvbS2,
             symbol_rate: synth::datv::SYMBOL_RATE,
@@ -829,11 +979,11 @@ mod tests {
     #[test]
     fn a_very_low_signal_stream_reaches_the_program_table() {
         for (header, label) in [(9u8, "VL-SNR BPSK 1/5"), (0, "VL-SNR QPSK 2/9")] {
-            let iq = synth::datv::dvbs2_very_low(8, header);
+            let iq = synth::datv::dvbs2_very_low(8, header).expect("a synthetic signal");
             let mut channel = second_generation();
             let statuses = drive(&mut channel, &iq);
             let status = statuses.last().expect("a broadcast status");
-            assert_eq!(status.system, BroadcastSystem::DvbS2);
+            assert_eq!(status.system, "dvb_s2");
             assert_eq!(status.code_rate.as_deref(), Some(label));
             assert!(status.frames_ok > 0, "{label}: {status:?}");
             assert_eq!(status.frames_bad, 0, "{label}: {status:?}");
@@ -842,24 +992,14 @@ mod tests {
                 Some(synth::datv::PROGRAM_NAME),
                 "{status:?}"
             );
-            assert!(channel.video_units > 0, "{label} carried no video");
+            assert!(channel.player.video_units > 0, "{label} carried no video");
         }
     }
 
     #[test]
     fn noise_reports_neither_a_lock_nor_a_program() {
-        let mut state = 0x0bad_c0deu32;
-        let iq: Vec<Complex<f32>> = (0..2 * input_rate_hz(&synth::datv::params()) as usize)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                Complex::new(
-                    (state >> 16) as f32 / 32_768.0 - 1.0,
-                    (state & 0xFFFF) as f32 / 32_768.0 - 1.0,
-                )
-            })
-            .collect();
+        let len = 2 * input_rate_hz(&synth::datv::params()) as usize;
+        let iq = sdrmm_decoder_test_support::complex_noise(0x0bad_c0de, 1.0, len);
         let mut channel = channel(None);
         let statuses = drive(&mut channel, &iq);
         assert!(statuses.iter().all(|status| !status.locked));
@@ -868,9 +1008,11 @@ mod tests {
 
     #[test]
     fn the_higher_order_constellations_keep_ahead_of_the_channel_rate() {
-        use crate::datv::dvbs2::{frame::Modulation, ldpc::Rate};
+        use crate::datv::dvbs2::frame::Modulation;
+        use sdrmm_modem::dvb::ldpc::Rate;
 
-        let iq = synth::datv::dvbs2_mode(2, Modulation::Apsk32, Rate::R5_6, false, true);
+        let iq = synth::datv::dvbs2_mode(2, Modulation::Apsk32, Rate::R5_6, false, true)
+            .expect("a synthetic signal");
         let mut channel = second_generation();
         let started = std::time::Instant::now();
         let statuses = drive(&mut channel, &iq);
@@ -888,7 +1030,7 @@ mod tests {
 
     #[test]
     fn a_very_low_signal_frame_keeps_ahead_of_the_channel_rate() {
-        let iq = synth::datv::dvbs2_very_low(2, 0);
+        let iq = synth::datv::dvbs2_very_low(2, 0).expect("a synthetic signal");
         let mut channel = second_generation();
         let started = std::time::Instant::now();
         let statuses = drive(&mut channel, &iq);
@@ -918,34 +1060,23 @@ mod tests {
         );
     }
 
+    /// `clean` turned `turn` radians a sample, `esn0_db` above the noise at four samples a symbol.
+    fn in_noise(clean: &[Complex<f32>], esn0_db: f64, turn: f64, seed: u64) -> Vec<Complex<f32>> {
+        let turned =
+            sdrmm_decoder_test_support::frequency_shift(clean, turn / std::f64::consts::TAU, 1.0);
+        sdrmm_decoder_test_support::at_snr_in(&turned, esn0_db, 0.25, seed)
+    }
+
     fn s2_frames(
         modulation: crate::datv::dvbs2::frame::Modulation,
-        rate: crate::datv::dvbs2::ldpc::Rate,
+        rate: sdrmm_modem::dvb::ldpc::Rate,
         pilots: bool,
         esn0_db: f32,
         offset: f32,
     ) -> (u32, u32) {
-        let clean = synth::datv::dvbs2_mode(2, modulation, rate, false, pilots);
-        let power = clean.iter().map(|s| s.norm_sqr()).sum::<f32>() / clean.len() as f32;
-        let deviation = (power * 4.0 / 10f32.powf(esn0_db / 10.0) / 2.0).sqrt();
-        let mut state = 0x2468_ace1u32;
-        let mut uniform = move || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            (state as f32 + 0.5) / 4_294_967_296.0
-        };
-        let iq: Vec<_> = clean
-            .iter()
-            .enumerate()
-            .map(|(n, &sample)| {
-                let (a, b) = (uniform(), uniform());
-                let radius = (-2.0 * a.ln()).sqrt() * deviation;
-                let noise = Complex::from_polar(radius, std::f32::consts::TAU * b);
-                let turn = (offset * n as f32).rem_euclid(std::f32::consts::TAU);
-                sample * Complex::from_polar(1.0, turn) + noise
-            })
-            .collect();
+        let clean = synth::datv::dvbs2_mode(2, modulation, rate, false, pilots)
+            .expect("a synthetic signal");
+        let iq = in_noise(&clean, f64::from(esn0_db), f64::from(offset), 0x2468_ace1);
         let mut channel = second_generation();
         let statuses = drive(&mut channel, &iq);
         statuses
@@ -955,7 +1086,8 @@ mod tests {
 
     #[test]
     fn second_generation_decodes_near_threshold_with_a_carrier_offset() {
-        use crate::datv::dvbs2::{frame::Modulation, ldpc::Rate};
+        use crate::datv::dvbs2::frame::Modulation;
+        use sdrmm_modem::dvb::ldpc::Rate;
         for (name, modulation, rate, pilots, esn0_db, offset) in [
             (
                 "QPSK 1/2 with pilots",
@@ -999,30 +1131,23 @@ mod tests {
     }
 
     #[test]
+    fn every_bad_frame_the_status_reports_is_booked_as_rejected() {
+        let iq = in_noise(&synth::datv::dvbs(2), 3.0, 0.002, 0x1357_9bdf);
+        let mut channel = sdrmm_decoder_test_support::Tallied::new(channel(None));
+        let statuses = drive(&mut channel, &iq);
+        let reported = statuses.last().map_or(0, |status| status.frames_bad);
+        assert!(reported > 0, "the noise was too kind to test anything");
+        assert!(
+            channel.losses().rejected() >= reported,
+            "{} booked, {reported} reported",
+            channel.losses().rejected()
+        );
+    }
+
+    #[test]
     fn first_generation_decodes_in_noise_with_a_carrier_offset() {
         let clean = synth::datv::dvbs(2);
-        let power = clean.iter().map(|s| s.norm_sqr()).sum::<f32>() / clean.len() as f32;
-        let deviation = (power * 4.0 / 10f32.powf(0.5) / 2.0).sqrt();
-        let mut state = 0x1357_9bdfu32;
-        let mut uniform = move || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            (state as f32 + 0.5) / 4_294_967_296.0
-        };
-        let iq: Vec<_> = clean
-            .iter()
-            .enumerate()
-            .map(|(n, &sample)| {
-                let (a, b) = (uniform(), uniform());
-                let noise = Complex::from_polar(
-                    (-2.0 * a.ln()).sqrt() * deviation,
-                    std::f32::consts::TAU * b,
-                );
-                let turn = (0.002 * n as f32).rem_euclid(std::f32::consts::TAU);
-                sample * Complex::from_polar(1.0, turn) + noise
-            })
-            .collect();
+        let iq = in_noise(&clean, 5.0, 0.002, 0x1357_9bdf);
         let mut channel = channel(None);
         let statuses = drive(&mut channel, &iq);
         let (ok, bad) = statuses
@@ -1033,7 +1158,7 @@ mod tests {
 
     #[test]
     fn superframed_second_generation_keeps_decoding() {
-        let iq = synth::datv::dvbs2_superframes(4);
+        let iq = synth::datv::dvbs2_superframes(4).expect("a synthetic signal");
         let mut channel = open(DatvParams {
             standard: DatvStandard::DvbS2,
             superframes: true,
@@ -1048,7 +1173,8 @@ mod tests {
     #[test]
     fn every_annex_e_format_decodes_through_the_channel() {
         for format in 2..=7u8 {
-            let iq = synth::datv::dvbs2_annex_e(format, if format < 6 { 3 } else { 6 });
+            let iq = synth::datv::dvbs2_annex_e(format, if format < 6 { 3 } else { 6 })
+                .expect("a synthetic signal");
             let mut channel = open(DatvParams {
                 standard: DatvStandard::DvbS2,
                 superframes: true,
@@ -1060,10 +1186,83 @@ mod tests {
             assert!(status.frames_ok >= 8, "format {format}: {status:?}");
             assert_eq!(status.frames_bad, 0, "format {format}: {status:?}");
             assert_eq!(
-                status.superframe.map(|superframe| superframe.format),
+                SuperframeStatus::of(status).map(|superframe| superframe.format),
                 Some(format)
             );
             assert!(status.data_error.is_none(), "format {format}: {status:?}");
         }
+    }
+
+    fn scope(channel: &mut DatvChannel, iq: &[Complex<f32>]) -> sdrmm_decoder::SymbolTap {
+        let mut out = ChannelOutputs::default();
+        out.symbols.set_wanted(true);
+        let mut tap = sdrmm_decoder::SymbolTap::default();
+        for block in iq.as_chunks::<16_384>().0 {
+            out.reset();
+            channel.process(block, &mut out);
+            if out.symbols.plane.is_some() {
+                tap = std::mem::take(&mut out.symbols);
+                out.symbols.set_wanted(true);
+            }
+        }
+        tap
+    }
+
+    #[test]
+    fn the_scope_sees_four_tight_dvbs_qpsk_clusters() {
+        let iq = synth::datv::dvbs(1);
+        let tap = scope(&mut channel(None), &iq);
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+        assert_eq!(tap.reference.len(), 8);
+        assert!(tap.symbols.len() >= 2 * 100, "{} values", tap.symbols.len());
+        assert_eq!(tap.symbol_rate, synth::datv::params().symbol_rate);
+        assert!(tap.evm < 0.1, "EVM {}", tap.evm);
+    }
+
+    #[test]
+    fn the_scope_draws_the_active_modcod_constellation() {
+        use crate::datv::dvbs2::frame::Modulation;
+        use sdrmm_modem::dvb::ldpc::Rate;
+
+        let iq = synth::datv::dvbs2_mode(1, Modulation::Apsk16, Rate::R3_4, false, true)
+            .expect("a synthetic signal");
+        let tap = scope(&mut second_generation(), &iq);
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+        assert_eq!(tap.reference.len(), 2 * 16);
+        assert!(tap.symbols.len() >= 2 * 100, "{} values", tap.symbols.len());
+        assert_eq!(tap.symbol_rate, synth::datv::SYMBOL_RATE);
+        assert!(tap.evm < 0.1, "EVM {}", tap.evm);
+    }
+
+    #[test]
+    fn the_scope_draws_very_low_signal_frames_on_their_own_constellation() {
+        for (header, points) in [(9u8, 2), (4, 2), (0, 4)] {
+            let iq = synth::datv::dvbs2_very_low(2, header).expect("a synthetic signal");
+            let tap = scope(&mut second_generation(), &iq);
+            assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+            assert_eq!(tap.reference.len(), 2 * points, "header {header}");
+            assert!(
+                tap.symbols.len() >= 2 * 100,
+                "header {header}: {} values",
+                tap.symbols.len()
+            );
+            assert!(tap.evm < 0.1, "header {header}: EVM {}", tap.evm);
+        }
+    }
+
+    #[test]
+    fn the_scope_draws_superframe_bursts() {
+        let iq = synth::datv::dvbs2_annex_e(2, 3).expect("a synthetic signal");
+        let mut channel = open(DatvParams {
+            standard: DatvStandard::DvbS2,
+            superframes: true,
+            symbol_rate: synth::datv::SYMBOL_RATE,
+            ..DatvParams::default()
+        });
+        let tap = scope(&mut channel, &iq);
+        assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+        assert_eq!(tap.reference.len(), 2 * 4);
+        assert!(tap.symbols.len() >= 2 * 100, "{} values", tap.symbols.len());
+        assert!(tap.evm < 0.1, "EVM {}", tap.evm);
     }
 }

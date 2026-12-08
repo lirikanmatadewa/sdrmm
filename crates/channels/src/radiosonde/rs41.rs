@@ -1,10 +1,12 @@
 pub(crate) mod ptu;
 
+use crate::radiosonde::RadiosondeFrame;
+use crate::radiosonde::SondeType;
+use sdrmm_decoder::Tally;
 use sdrmm_dsp::{ReedSolomon, crc16_msb};
-use sdrmm_wire::{DecoderEvent, RadiosondeFrame, SondeType};
 
 use super::{
-    demod::{Polarity, SymbolClock, SyncMatcher},
+    demod::{Polarity, Recorder, SymbolClock, SyncMatcher},
     fields::{
         GPS_UTC_LEAP_SECONDS, Motion, ecef_to_geodetic, ecef_velocity_to_enu, empty_frame,
         finite_f32, gps_time, plausible, set_motion, set_position,
@@ -26,6 +28,7 @@ pub(crate) const PARITY_POS: usize = 8;
 pub(crate) const PARITY_LEN: usize = 24;
 pub(crate) const MESSAGE_POS: usize = 56;
 pub(crate) const FRAME_TYPE_POS: usize = 56;
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const STANDARD_TYPE: u8 = 0x0F;
 pub(crate) const BLOCKS_POS: usize = 0x39;
 pub(crate) const RS_PRIMITIVE: u16 = 0x11D;
@@ -34,10 +37,14 @@ pub(crate) const BLOCK_STATUS: u8 = 0x79;
 pub(crate) const BLOCK_PTU: u8 = 0x7A;
 pub(crate) const BLOCK_GPS_POSITION: u8 = 0x7B;
 pub(crate) const BLOCK_GPS_INFO: u8 = 0x7C;
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const BLOCK_GPS_RAW: u8 = 0x7D;
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const BLOCK_EMPTY: u8 = 0x76;
 
 pub(crate) const STATUS_CALIBRATION_INDEX: usize = 23;
+const GPS_INFO_FIELDS_LEN: usize = 6;
+const GPS_POSITION_FIELDS_LEN: usize = 19;
 pub(crate) const PTU_SENSOR_TEMPERATURE: usize = 38;
 
 const SYNC_TOLERANCE: u32 = 4;
@@ -45,6 +52,16 @@ const SMOOTHING: f64 = 0.5;
 const MAX_CODEWORD: usize = 255;
 const CRC_POLY: u16 = 0x1021;
 const CRC_INIT: u16 = 0xFFFF;
+
+const fn fields_len(id: u8) -> usize {
+    match id {
+        BLOCK_STATUS => STATUS_CALIBRATION_INDEX + 1 + ptu::SUBFRAME_LEN,
+        BLOCK_PTU => PTU_SENSOR_TEMPERATURE + 2,
+        BLOCK_GPS_POSITION => GPS_POSITION_FIELDS_LEN,
+        BLOCK_GPS_INFO => GPS_INFO_FIELDS_LEN,
+        _ => 0,
+    }
+}
 
 pub(crate) fn crc(data: &[u8]) -> u16 {
     crc16_msb(CRC_POLY, CRC_INIT, data)
@@ -69,9 +86,13 @@ pub(crate) fn message_len(len: usize) -> usize {
     (len - MESSAGE_POS) / 2
 }
 
-pub(crate) fn gather(frame: &[u8; EXTENDED_LEN], len: usize, lane: usize) -> [u8; MAX_CODEWORD] {
+pub(crate) fn gather<T: Copy + Default>(
+    frame: &[T; EXTENDED_LEN],
+    len: usize,
+    lane: usize,
+) -> [T; MAX_CODEWORD] {
     let k = message_len(len);
-    let mut codeword = [0u8; MAX_CODEWORD];
+    let mut codeword = [T::default(); MAX_CODEWORD];
     for j in 0..k {
         codeword[j] = frame[MESSAGE_POS + 2 * (k - 1 - j) + lane];
     }
@@ -134,7 +155,6 @@ struct Blocks {
 pub(crate) struct Rs41Frames {
     code: ReedSolomon,
     calibration: Calibration,
-    rejected: u32,
 }
 
 impl Rs41Frames {
@@ -142,29 +162,28 @@ impl Rs41Frames {
         Self {
             code: reed_solomon(),
             calibration: Calibration::new(),
-            rejected: 0,
         }
     }
 
-    pub(crate) fn rejected(&self) -> u32 {
-        self.rejected
-    }
-
+    /// Reads a frame of `len` bytes, `reliability` the distance of each byte's least sure
+    /// symbol from the threshold, booking a frame or block it cannot read in `losses`.
     pub(crate) fn decode(
         &mut self,
         frame: &mut [u8; EXTENDED_LEN],
+        reliability: &[f32; EXTENDED_LEN],
         len: usize,
+        losses: &mut Tally,
     ) -> Option<RadiosondeFrame> {
         whiten(&mut frame[..len]);
         frame[len..].fill(0);
-        let corrected = self.correct(frame, len);
-        let blocks = self.blocks(frame, len);
+        let corrected = self.correct(frame, reliability, len);
+        let blocks = Self::blocks(frame, len, losses);
         let Some(status) = blocks.status else {
-            self.rejected += 1;
+            losses.reject(1);
             return None;
         };
         let Some(mut out) = self.status(frame, status) else {
-            self.rejected += 1;
+            losses.reject(1);
             return None;
         };
         out.errors_corrected = corrected;
@@ -173,12 +192,18 @@ impl Rs41Frames {
         Some(out)
     }
 
-    fn correct(&self, frame: &mut [u8; EXTENDED_LEN], len: usize) -> u32 {
+    fn correct(
+        &self,
+        frame: &mut [u8; EXTENDED_LEN],
+        reliability: &[f32; EXTENDED_LEN],
+        len: usize,
+    ) -> u32 {
         let n = message_len(len) + PARITY_LEN;
         (0..2)
             .map(|lane| {
                 let mut codeword = gather(frame, len, lane);
-                match self.code.decode(&mut codeword[..n]) {
+                let weights = gather(reliability, len, lane);
+                match self.code.decode_gmd(&mut codeword[..n], &weights[..n]) {
                     Some(errors) => {
                         scatter(frame, len, lane, &codeword);
                         errors
@@ -189,7 +214,7 @@ impl Rs41Frames {
             .sum()
     }
 
-    fn blocks(&mut self, frame: &[u8; EXTENDED_LEN], len: usize) -> Blocks {
+    fn blocks(frame: &[u8; EXTENDED_LEN], len: usize, losses: &mut Tally) -> Blocks {
         let mut found = Blocks::default();
         let mut pos = BLOCKS_POS;
         while pos + 4 <= len {
@@ -199,7 +224,12 @@ impl Rs41Frames {
                 break;
             }
             if crc(&frame[pos + 2..end]) != u16_le(frame, end) {
-                self.rejected += u32::from(id != BLOCK_STATUS);
+                losses.reject(u32::from(id != BLOCK_STATUS));
+                pos = end + 2;
+                continue;
+            }
+            if end - (pos + 2) < fields_len(id) {
+                losses.reject(1);
                 pos = end + 2;
                 continue;
             }
@@ -291,41 +321,49 @@ enum Receive {
         expected: usize,
         byte: u8,
         bits: u8,
+        sure: f32,
     },
 }
 
 pub(crate) struct Rs41 {
+    pub(super) recorder: Recorder,
     clock: SymbolClock,
     sync: SyncMatcher,
     receive: Receive,
     frame: [u8; EXTENDED_LEN],
+    reliability: [f32; EXTENDED_LEN],
     frames: Rs41Frames,
 }
 
 impl Rs41 {
     pub(crate) fn new() -> Self {
         Self {
+            recorder: Recorder::new(),
             clock: SymbolClock::new(BAUD, SMOOTHING),
             sync: SyncMatcher::from_bytes_lsb_first(&HEADER, SYNC_TOLERANCE),
             receive: Receive::Hunt,
             frame: [0; EXTENDED_LEN],
+            reliability: [f32::INFINITY; EXTENDED_LEN],
             frames: Rs41Frames::new(),
         }
     }
 
-    pub(crate) fn rejected(&self) -> u32 {
-        self.frames.rejected()
-    }
-
-    pub(crate) fn push(&mut self, audio: &[f32], out: &mut Vec<DecoderEvent>) {
+    pub(crate) fn push(
+        &mut self,
+        audio: &[f32],
+        out: &mut Vec<RadiosondeFrame>,
+        losses: &mut Tally,
+    ) {
         for &sample in audio {
             if let Some(symbol) = self.clock.push(sample) {
-                self.bit(symbol > 0.0, out);
+                self.recorder.push(symbol);
+                self.symbol(symbol, out, losses);
             }
         }
     }
 
-    fn bit(&mut self, bit: bool, out: &mut Vec<DecoderEvent>) {
+    fn symbol(&mut self, symbol: f32, out: &mut Vec<RadiosondeFrame>, losses: &mut Tally) {
+        let bit = symbol > 0.0;
         match &mut self.receive {
             Receive::Hunt => {
                 if let Some(polarity) = self.sync.push(bit) {
@@ -336,6 +374,7 @@ impl Rs41 {
                         expected: EXTENDED_LEN,
                         byte: 0,
                         bits: 0,
+                        sure: f32::INFINITY,
                     };
                 }
             }
@@ -345,16 +384,20 @@ impl Rs41 {
                 expected,
                 byte,
                 bits,
+                sure,
             } => {
                 *byte |= u8::from(polarity.apply(bit)) << *bits;
+                *sure = sure.min(symbol.abs());
                 *bits += 1;
                 if *bits < 8 {
                     return;
                 }
                 self.frame[*len] = *byte;
+                self.reliability[*len] = *sure;
                 *len += 1;
                 *byte = 0;
                 *bits = 0;
+                *sure = f32::INFINITY;
                 if *len == FRAME_TYPE_POS + 1 {
                     *expected = frame_len(self.frame[FRAME_TYPE_POS] ^ MASK[FRAME_TYPE_POS]);
                 }
@@ -362,11 +405,96 @@ impl Rs41 {
                     let len = *len;
                     self.receive = Receive::Hunt;
                     self.sync.clear();
-                    if let Some(frame) = self.frames.decode(&mut self.frame, len) {
-                        out.push(DecoderEvent::Radiosonde(frame));
+                    let frame = self
+                        .frames
+                        .decode(&mut self.frame, &self.reliability, len, losses);
+                    if let Some(frame) = frame {
+                        out.push(frame);
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PUBLISHED_HEADER: [u8; 8] = [0x10, 0xB6, 0xCA, 0x11, 0x22, 0x96, 0x12, 0xF8];
+    const PUBLISHED_MASK_HEAD: [u8; 8] = [0x96, 0x83, 0x3E, 0x51, 0xB1, 0x49, 0x08, 0x98];
+    const PUBLISHED_MASK_TAIL: [u8; 2] = [0x4C, 0xC1];
+    const PUBLISHED_MASK_LEN: usize = 64;
+    const PUBLISHED_PARITY_FIRST: usize = 0x008;
+    const PUBLISHED_PARITY_LAST: usize = 0x037;
+    const PUBLISHED_BAUD: f64 = 4_800.0;
+    const PUBLISHED_STANDARD_LEN: usize = 320;
+    const CRC16_CCITT_FALSE_CATALOGUE_INPUT: &[u8] = b"123456789";
+    const CRC16_CCITT_FALSE_CATALOGUE_CHECK: u16 = 0x29B1;
+    const PUBLISHED_CORRECTABLE_BYTES_PER_LANE: usize = 24 / 2;
+
+    #[test]
+    fn the_frame_layout_matches_the_published_rs41_description() {
+        assert_eq!(HEADER, PUBLISHED_HEADER);
+        assert_eq!(MASK.len(), PUBLISHED_MASK_LEN);
+        assert_eq!(MASK[..PUBLISHED_MASK_HEAD.len()], PUBLISHED_MASK_HEAD);
+        assert_eq!(
+            MASK[MASK.len() - PUBLISHED_MASK_TAIL.len()..],
+            PUBLISHED_MASK_TAIL
+        );
+        assert_eq!(PARITY_POS, PUBLISHED_PARITY_FIRST);
+        assert_eq!(PARITY_POS + 2 * PARITY_LEN - 1, PUBLISHED_PARITY_LAST);
+        assert_eq!(STANDARD_LEN, PUBLISHED_STANDARD_LEN);
+        assert!((BAUD - PUBLISHED_BAUD).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn the_block_crc_reproduces_the_crc16_ccitt_false_catalogue_check_value() {
+        assert_eq!(
+            crc(CRC16_CCITT_FALSE_CATALOGUE_INPUT),
+            CRC16_CCITT_FALSE_CATALOGUE_CHECK
+        );
+    }
+
+    #[test]
+    fn a_lane_corrects_the_published_byte_limit_and_no_more() {
+        let code = reed_solomon();
+        let n = message_len(STANDARD_LEN) + PARITY_LEN;
+        for errors in [
+            PUBLISHED_CORRECTABLE_BYTES_PER_LANE,
+            PUBLISHED_CORRECTABLE_BYTES_PER_LANE + 1,
+        ] {
+            let mut frame = [0u8; EXTENDED_LEN];
+            for index in 0..errors {
+                frame[MESSAGE_POS + 2 * index] = 0x5A + index as u8;
+            }
+            let mut codeword = gather(&frame, STANDARD_LEN, 0);
+            let outcome = code.decode(&mut codeword[..n]);
+            let recovered = codeword[..n].iter().all(|&byte| byte == 0);
+            if errors <= PUBLISHED_CORRECTABLE_BYTES_PER_LANE {
+                assert_eq!(outcome, Some(errors as u32), "{errors} errors");
+                assert!(recovered, "{errors} errors left the lane damaged");
+            } else {
+                assert!(
+                    outcome.is_none() || !recovered,
+                    "{errors} errors were silently corrected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_too_short_for_its_fields_is_rejected_instead_of_read() {
+        let mut losses = Tally::default();
+        let mut frame = [0u8; EXTENDED_LEN];
+        let pos = BLOCKS_POS;
+        frame[pos] = BLOCK_STATUS;
+        frame[pos + 1] = 0;
+        frame[pos + 2..pos + 4].copy_from_slice(&crc(&[]).to_le_bytes());
+
+        let found = Rs41Frames::blocks(&frame, pos + 4, &mut losses);
+
+        assert_eq!(found.status, None);
+        assert_eq!(losses.rejected(), 1);
     }
 }

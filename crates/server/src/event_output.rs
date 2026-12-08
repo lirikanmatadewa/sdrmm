@@ -1,10 +1,15 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::body::Bytes;
+use futures::FutureExt;
 use reqwest::{Client, Response, Url, multipart};
 use rumqttc::{
-    AsyncClient, AsyncClientBuilder, Event, EventLoop, MqttOptions, Outgoing, Packet,
-    PublishOptions, Transport,
+    AsyncClient, AsyncClientBuilder, Event, EventLoop, MqttOptions, Outgoing, PublishOptions,
+    Transport,
 };
 use sdrmm_engine::Engine;
 use sdrmm_recorder::{AUDIO_SUFFIX, audio_stem, save_unique};
@@ -19,13 +24,24 @@ use tokio::sync::{
     mpsc, watch,
 };
 
-use crate::{NativeShell, calls::Calls, decoded::Decoded, resolved::Resolved};
+use crate::{
+    NativeShell, Store,
+    calls::Calls,
+    decoded::Decoded,
+    resolved::Resolved,
+    supervise::{self, Ended, Owned},
+};
+use login::Login;
 
-mod beast;
-mod csv;
+pub(crate) mod csv;
+mod feed;
+mod file;
 mod influx;
+mod layout;
+mod login;
 mod postgres;
 mod status;
+pub(crate) mod text;
 mod tunnel;
 
 const DELIVERY_QUEUE: usize = 64;
@@ -47,6 +63,20 @@ const MQTTS_PORT: u16 = 8_883;
 struct Binding {
     node: String,
     target: EventOutputTarget,
+    message: String,
+    login: Result<Arc<Login>, String>,
+}
+
+#[cfg(test)]
+impl Binding {
+    fn plain(node: &str, target: EventOutputTarget) -> Self {
+        Self {
+            node: node.to_owned(),
+            target,
+            message: String::new(),
+            login: Ok(Arc::new(Login::None)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -57,6 +87,7 @@ struct Routing {
 struct Delivery {
     node: String,
     target: EventOutputTarget,
+    login: Result<Arc<Login>, String>,
     event: String,
     message: OutputMessage,
 }
@@ -69,11 +100,13 @@ struct OutputMessage {
     audio: Option<OutputAudio>,
     audio_error: Option<String>,
     facts: EventFacts,
+    /// The body follows the operator's layout rather than the usual one.
+    laid_out: bool,
 }
 
 struct EventFacts {
     at: String,
-    kind: &'static str,
+    kind: String,
     device_set: u32,
     channel: u32,
     freq_hz: f64,
@@ -115,7 +148,10 @@ pub(crate) async fn run(
     mut patch: watch::Receiver<Arc<Resolved>>,
     calls: Arc<Calls>,
     shell: Option<Arc<dyn NativeShell>>,
+    store: Arc<Store>,
 ) {
+    let mut secret_changes = store.subscribe_secrets();
+    let mut account_changes = store.subscribe_accounts();
     let mut decoded = decoded;
     let client = match Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -129,69 +165,143 @@ pub(crate) async fn run(
         }
     };
     let statuses = status::Statuses::default();
-    let (delivery_tx, delivery_rx) = mpsc::channel(DELIVERY_QUEUE);
-    let worker = tokio::spawn(deliver_all(
-        Senders {
-            client,
-            engine: engine.clone(),
-            shell,
-        },
-        delivery_rx,
-        statuses.clone(),
-    ));
+    let senders = Senders {
+        client,
+        engine: engine.clone(),
+        shell,
+    };
+    let mut workers = Workers::default();
     let mut routing = routing_of(&patch.borrow_and_update());
     let mut tunnels = tunnel::Outputs::new(statuses.clone());
-    let mut beasts = beast::Outputs::default();
-    configure(&routing, &mut tunnels, &mut beasts, &statuses);
+    let mut feeds = feed::Outputs::default();
+    configure(&routing, &mut workers, &mut tunnels, &mut feeds, &statuses);
+    resolve_logins(&store, &mut routing.bindings, &statuses).await;
     let mut status_tick = tokio::time::interval(Duration::from_secs(1));
     let mut decoded_open = true;
     let mut decoded_sequence = 0_u64;
     loop {
         tokio::select! {
             _ = status_tick.tick() => {
+                feeds.retry();
                 if let Some(engine) = engine.upgrade() {
-                    beasts.publish_status(&engine);
+                    feeds.publish_status(&engine);
                     statuses.publish(&engine);
                 }
             },
             changed = patch.changed() => match changed {
                 Ok(()) => {
                     routing = routing_of(&patch.borrow_and_update());
-                    configure(&routing, &mut tunnels, &mut beasts, &statuses);
+                    configure(&routing, &mut workers, &mut tunnels, &mut feeds, &statuses);
+                    resolve_logins(&store, &mut routing.bindings, &statuses).await;
                 }
                 Err(_) => break,
+            },
+            Ok(()) = secret_changes.changed() => {
+                resolve_logins(&store, &mut routing.bindings, &statuses).await;
+            },
+            Ok(()) = account_changes.changed() => {
+                resolve_logins(&store, &mut routing.bindings, &statuses).await;
             },
             record = decoded.recv(), if decoded_open => match record {
                 Ok(Decoded::Record(routed)) => {
                     tunnels.push(&routing.bindings, &routed.record);
-                    beasts.push(&routed.record);
+                    feeds.push(&routed.record);
                     decoded_sequence = decoded_sequence.wrapping_add(1);
                     for delivery in decoded_deliveries(&routing, &routed.record, decoded_sequence, &calls) {
-                        enqueue(&delivery_tx, &statuses, delivery);
+                        workers.enqueue(&senders, &statuses, delivery);
                     }
                 }
                 Ok(Decoded::Lost(count)) | Err(RecvError::Lagged(count)) => {
                     tracing::error!(count, "event output missed decoded events");
-                    beasts.lost(count);
+                    feeds.lost(count);
                     statuses.lost(count);
                 }
                 Err(RecvError::Closed) => decoded_open = false,
             },
         }
     }
-    drop(delivery_tx);
-    let _ = worker.await;
+    workers.stop().await;
+}
+
+/// Each output delivers through a queue and worker of its own, so one that is slow or rate
+/// limited fills and drops only its own events.
+#[derive(Default)]
+struct Workers {
+    running: HashMap<String, Worker>,
+}
+
+struct Worker {
+    deliveries: mpsc::Sender<Delivery>,
+    task: Owned<()>,
+}
+
+impl Workers {
+    /// Lets go of the workers of outputs that are gone. Each still delivers what it holds.
+    fn configure(&mut self, bindings: &[Binding]) {
+        self.running
+            .retain(|node, _| bindings.iter().any(|binding| binding.node == *node));
+    }
+
+    fn enqueue(&mut self, senders: &Senders, statuses: &status::Statuses, delivery: Delivery) {
+        let worker = self
+            .running
+            .entry(delivery.node.clone())
+            .or_insert_with(|| spawn_worker(senders, statuses));
+        if let Some(ended) = (&mut worker.task).now_or_never() {
+            worker_ended(&delivery.node, ended, statuses);
+            *worker = spawn_worker(senders, statuses);
+        }
+        enqueue(&worker.deliveries, statuses, delivery);
+    }
+
+    async fn stop(self) {
+        for Worker { deliveries, task } in self.running.into_values() {
+            drop(deliveries);
+            let _ = task.await;
+        }
+    }
+}
+
+fn spawn_worker(senders: &Senders, statuses: &status::Statuses) -> Worker {
+    let (deliveries, receiver) = mpsc::channel(DELIVERY_QUEUE);
+    let task = supervise::spawn(
+        "event output delivery",
+        deliver_all(senders.clone(), receiver, statuses.clone()),
+    );
+    Worker { deliveries, task }
+}
+
+/// A worker only ends on its own when something escaped the per-batch guard. Its output hears
+/// why, and its next event starts a fresh worker.
+fn worker_ended(node: &str, ended: Result<(), Ended>, statuses: &status::Statuses) {
+    let reason = match ended {
+        Ok(()) => "Delivery worker stopped, restarted".to_owned(),
+        Err(error) => format!("Delivery worker failed, restarted: {error}"),
+    };
+    tracing::error!(output = %node, %reason, "event output delivery worker ended");
+    statuses.failed(node, 0, reason);
 }
 
 fn configure(
     routing: &Routing,
+    workers: &mut Workers,
     tunnels: &mut tunnel::Outputs,
-    beasts: &mut beast::Outputs,
+    feeds: &mut feed::Outputs,
     statuses: &status::Statuses,
 ) {
     statuses.configure(&routing.bindings);
+    workers.configure(&routing.bindings);
     tunnels.configure(&routing.bindings);
-    beasts.configure(&routing.bindings);
+    feeds.configure(&routing.bindings);
+}
+
+/// Reads each output's account again. One that cannot sign in says why before an event finds
+/// out, and its deliveries fail with that reason.
+async fn resolve_logins(store: &Arc<Store>, bindings: &mut [Binding], statuses: &status::Statuses) {
+    for binding in bindings {
+        binding.login = login::resolve(store, &binding.target).await.map(Arc::new);
+        statuses.unresolved(&binding.node, binding.login.as_ref().err().cloned());
+    }
 }
 
 fn enqueue(delivery_tx: &mpsc::Sender<Delivery>, statuses: &status::Statuses, delivery: Delivery) {
@@ -216,7 +326,7 @@ fn decoded_deliveries(
         .filter(|binding| {
             !matches!(
                 binding.target,
-                EventOutputTarget::Tunnel { .. } | EventOutputTarget::Beast { .. }
+                EventOutputTarget::Tunnel { .. } | EventOutputTarget::Feed { .. }
             )
         })
         .filter(|binding| record.sinks.contains(&binding.node))
@@ -226,8 +336,16 @@ fn decoded_deliveries(
             Delivery {
                 node: binding.node.clone(),
                 target: binding.target.clone(),
+                login: binding.login.clone(),
                 event: event_label(record, &view),
-                message: decoded_message(&binding.node, record, sequence, view, clip),
+                message: decoded_message(
+                    &binding.node,
+                    record,
+                    sequence,
+                    view,
+                    clip,
+                    &binding.message,
+                ),
             }
         })
         .filter(recordable)
@@ -304,16 +422,23 @@ fn routing_of(resolved: &Resolved) -> Routing {
             };
             let connected = !resolved.patch.feeds(&node.id, EVENTS_PORT).is_empty();
             (settings.target.configured()
-                && (!matches!(settings.target, EventOutputTarget::Beast { .. }) || connected))
+                && (!matches!(settings.target, EventOutputTarget::Feed { .. }) || connected))
                 .then(|| Binding {
                     node: node.id.clone(),
                     target: settings.target.clone(),
+                    message: if settings.target.takes_message() {
+                        settings.message.clone()
+                    } else {
+                        String::new()
+                    },
+                    login: Ok(Arc::new(Login::None)),
                 })
         })
         .collect();
     Routing { bindings }
 }
 
+#[derive(Clone)]
 struct Senders {
     client: Client,
     engine: std::sync::Weak<Engine>,
@@ -326,25 +451,39 @@ async fn deliver_all(
     statuses: status::Statuses,
 ) {
     let mut databases = postgres::Connections::default();
+    let mut brokers = MqttSessions::default();
     let mut pending = Vec::with_capacity(DELIVERY_QUEUE);
     while deliveries.recv_many(&mut pending, DELIVERY_QUEUE).await > 0 {
         for batch in pending.chunk_by(same_batch) {
             let outputs = Outputs {
                 client: &senders.client,
                 databases: &mut databases,
+                brokers: &mut brokers,
                 engine: &senders.engine,
                 shell: senders.shell.as_ref(),
             };
             let Some(first) = batch.first() else {
                 continue;
             };
-            match deliver_with_retries(outputs, batch).await {
+            match guarded(deliver_with_retries(outputs, batch)).await {
                 Ok(()) => statuses.delivered(&first.node, batch.len()),
                 Err(error) => statuses.failed(&first.node, batch.len(), error.to_string()),
             }
         }
         pending.clear();
     }
+    brokers.close().await;
+}
+
+/// A panic while delivering one batch fails that batch and leaves the worker serving the rest.
+async fn guarded(
+    delivery: impl std::future::Future<Output = Result<(), DeliveryError>>,
+) -> Result<(), DeliveryError> {
+    supervise::catch(delivery).await.unwrap_or_else(|panicked| {
+        Err(DeliveryError::Failed(format!(
+            "Delivery crashed: {panicked}"
+        )))
+    })
 }
 
 fn same_batch(first: &Delivery, next: &Delivery) -> bool {
@@ -353,6 +492,7 @@ fn same_batch(first: &Delivery, next: &Delivery) -> bool {
         EventOutputTarget::Postgres { .. }
             | EventOutputTarget::Influx { .. }
             | EventOutputTarget::Csv { .. }
+            | EventOutputTarget::Text { .. }
     ) && first.node == next.node
         && first.target == next.target
 }
@@ -367,6 +507,7 @@ fn batch_name(batch: &[Delivery]) -> String {
 struct Outputs<'a> {
     client: &'a Client,
     databases: &'a mut postgres::Connections,
+    brokers: &'a mut MqttSessions,
     engine: &'a std::sync::Weak<Engine>,
     shell: Option<&'a Arc<dyn NativeShell>>,
 }
@@ -416,75 +557,102 @@ async fn deliver(outputs: &mut Outputs<'_>, batch: &[Delivery]) -> Result<(), De
     let Some(delivery) = batch.first() else {
         return Ok(());
     };
-    let client = outputs.client;
+    let login = delivery
+        .login
+        .as_deref()
+        .map_err(|problem| DeliveryError::Failed(problem.clone()))?;
     match &delivery.target {
         EventOutputTarget::Recordings => save_recording(outputs.engine, &delivery.message).await,
         EventOutputTarget::Desktop => notify(outputs.shell, &delivery.message).await,
-        EventOutputTarget::Csv { file } => csv::append(outputs.engine, file, batch).await,
-        EventOutputTarget::Tunnel { .. } | EventOutputTarget::Beast { .. } => Err(
+        EventOutputTarget::Csv { file: name } => {
+            file::append(outputs.engine, file::Format::Csv, name, batch).await
+        }
+        EventOutputTarget::Text { file: name } => {
+            file::append(outputs.engine, file::Format::Text, name, batch).await
+        }
+        EventOutputTarget::Tunnel { .. } | EventOutputTarget::Feed { .. } => Err(
             DeliveryError::Failed("Network streams use the dedicated writer".to_owned()),
         ),
-        EventOutputTarget::Webhook { url, format } => {
+        _ => sign_in_and_deliver(outputs, batch, delivery, login).await,
+    }
+}
+
+async fn sign_in_and_deliver(
+    outputs: &mut Outputs<'_>,
+    batch: &[Delivery],
+    delivery: &Delivery,
+    login: &Login,
+) -> Result<(), DeliveryError> {
+    let client = outputs.client;
+    match (&delivery.target, login) {
+        (EventOutputTarget::Webhook { format, .. }, Login::Webhook { url }) => {
             send_webhook(client, url, *format, &delivery.message).await
         }
-        EventOutputTarget::Matrix {
-            homeserver_url,
-            room_id,
-            access_token,
-        } => {
-            send_matrix(
-                client,
-                MatrixTarget {
-                    homeserver_url,
-                    room_id,
-                    access_token,
-                },
-                &delivery.message,
-            )
-            .await
+        (
+            EventOutputTarget::Matrix { room_id, .. },
+            Login::Matrix {
+                homeserver_url,
+                access_token,
+            },
+        ) => {
+            let target = MatrixTarget {
+                homeserver_url,
+                room_id,
+                access_token,
+            };
+            send_matrix(client, target, &delivery.message).await
         }
-        EventOutputTarget::Mqtt {
-            broker_url,
-            topic,
-            username,
-            password,
-        } => {
-            send_mqtt(
-                MqttTarget {
-                    broker_url,
-                    topic,
-                    username,
-                    password,
-                    client_id: &mqtt_client_id(&delivery.node),
-                },
-                &delivery.message,
-            )
-            .await
-        }
-        EventOutputTarget::Postgres { .. } => {
+        (
+            EventOutputTarget::Mqtt { topic, .. },
+            Login::Mqtt {
+                broker_url,
+                username,
+                password,
+            },
+        ) => {
+            let target = MqttTarget {
+                broker_url,
+                topic,
+                username,
+                password,
+                client_id: &mqtt_client_id(&delivery.node),
+            };
             outputs
-                .databases
-                .insert(&delivery.node, &delivery.target, batch)
+                .brokers
+                .publish(&delivery.node, target, &delivery.message)
                 .await
         }
-        EventOutputTarget::Influx {
-            url,
-            bucket,
-            org,
-            token,
-        } => {
-            influx::send(
-                client,
-                influx::InfluxTarget {
-                    url,
-                    bucket,
-                    org,
-                    token,
-                },
-                batch,
-            )
-            .await
+        (
+            EventOutputTarget::Postgres { table, .. },
+            Login::Postgres {
+                url,
+                username,
+                password,
+            },
+        ) => {
+            let settings = postgres::PostgresTarget {
+                url,
+                table,
+                username,
+                password,
+            };
+            outputs
+                .databases
+                .insert(&delivery.node, &settings, batch)
+                .await
         }
+        (EventOutputTarget::Influx { bucket, .. }, Login::Influx { url, org, token }) => {
+            let target = influx::InfluxTarget {
+                url,
+                bucket,
+                org,
+                token,
+            };
+            influx::send(client, target, batch).await
+        }
+        _ => Err(DeliveryError::Failed(
+            "The account does not fit this output".to_owned(),
+        )),
     }
 }
 
@@ -684,7 +852,7 @@ fn endpoint_url(base: &Url, segments: &[&str]) -> Result<Url, String> {
     url.set_query(None);
     url.set_fragment(None);
     url.path_segments_mut()
-        .map_err(|_| "homeserver cannot be used as a base URL".to_owned())?
+        .map_err(|()| "homeserver cannot be used as a base URL".to_owned())?
         .pop_if_empty()
         .extend(segments);
     Ok(url)
@@ -698,38 +866,157 @@ struct MqttTarget<'a> {
     client_id: &'a str,
 }
 
-async fn send_mqtt(target: MqttTarget<'_>, message: &OutputMessage) -> Result<(), DeliveryError> {
-    let payload = serde_json::to_vec(&message.payload)
-        .map_err(|error| DeliveryError::Failed(format!("MQTT payload: {error}")))?;
-    let (client, mut eventloop) = AsyncClientBuilder::new(mqtt_options(&target)?)
-        .capacity(MQTT_CAPACITY)
-        .try_build()
-        .map_err(|error| DeliveryError::Failed(format!("MQTT client: {error}")))?;
-    let acknowledged = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        client
-            .publish(target.topic, payload, PublishOptions::at_least_once())
-            .await
-            .map_err(|error| DeliveryError::Failed(format!("MQTT publish: {error}")))?;
-        loop {
-            match eventloop.poll().await {
-                Ok(Event::Incoming(Packet::PubAck(_))) => return Ok(()),
-                Ok(_) => {}
-                Err(error) => return Err(DeliveryError::Failed(format!("MQTT broker: {error}"))),
-            }
+/// One broker connection per output, kept open across events so each publish costs one round
+/// trip. A connection that failed or whose settings changed is closed and the next event opens a
+/// fresh one.
+#[derive(Default)]
+struct MqttSessions {
+    open: HashMap<String, MqttSession>,
+}
+
+impl MqttSessions {
+    async fn publish(
+        &mut self,
+        node: &str,
+        target: MqttTarget<'_>,
+        message: &OutputMessage,
+    ) -> Result<(), DeliveryError> {
+        let payload = serde_json::to_vec(&message.payload)
+            .map_err(|error| DeliveryError::Failed(format!("MQTT payload: {error}")))?;
+        let stale = self
+            .open
+            .get(node)
+            .is_some_and(|session| !session.serves(&target) || session.eventloop.is_finished());
+        if stale && let Some(session) = self.open.remove(node) {
+            session.close().await;
         }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(DeliveryError::Failed(
-            "MQTT broker did not acknowledge the publish in time".to_owned(),
-        ))
-    });
-    mqtt_disconnect(&client, &mut eventloop).await;
-    acknowledged
+        let session = match self.open.entry(node.to_owned()) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(slot) => slot.insert(MqttSession::open(&target)?),
+        };
+        let published = session.publish(target.topic, payload).await;
+        if published.is_err()
+            && let Some(session) = self.open.remove(node)
+        {
+            session.close().await;
+        }
+        published
+    }
+
+    async fn close(self) {
+        for session in self.open.into_values() {
+            session.close().await;
+        }
+    }
+}
+
+/// A client whose event loop runs in a task of its own, which answers keep-alives between events
+/// and ends with the reason the connection failed.
+struct MqttSession {
+    broker_url: String,
+    username: String,
+    password: String,
+    client_id: String,
+    client: AsyncClient,
+    eventloop: Owned<String>,
+}
+
+impl MqttSession {
+    fn open(target: &MqttTarget<'_>) -> Result<Self, DeliveryError> {
+        let (client, eventloop) = AsyncClientBuilder::new(mqtt_options(target)?)
+            .capacity(MQTT_CAPACITY)
+            .try_build()
+            .map_err(|error| DeliveryError::Failed(format!("MQTT client: {error}")))?;
+        Ok(Self {
+            broker_url: target.broker_url.to_owned(),
+            username: target.username.to_owned(),
+            password: target.password.to_owned(),
+            client_id: target.client_id.to_owned(),
+            client,
+            eventloop: supervise::spawn("MQTT connection", drive_mqtt(eventloop)),
+        })
+    }
+
+    fn serves(&self, target: &MqttTarget<'_>) -> bool {
+        self.broker_url == target.broker_url
+            && self.username == target.username
+            && self.password == target.password
+            && self.client_id == target.client_id
+    }
+
+    async fn publish(&mut self, topic: &str, payload: Vec<u8>) -> Result<(), DeliveryError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let notice = self
+                .client
+                .publish_tracked(topic, payload, PublishOptions::at_least_once())
+                .await
+                .map_err(|error| DeliveryError::Failed(format!("MQTT publish: {error}")))?;
+            let ended = tokio::select! {
+                acked = notice.wait_completion_async() => match acked {
+                    Ok(()) => return Ok(()),
+                    Err(_) => None,
+                },
+                ended = &mut self.eventloop => Some(mqtt_ended(ended)),
+            };
+            let reason = match ended {
+                Some(reason) => reason,
+                None => self.ended().await,
+            };
+            Err(DeliveryError::Failed(format!("MQTT broker: {reason}")))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(DeliveryError::Failed(
+                "MQTT broker did not acknowledge the publish in time".to_owned(),
+            ))
+        })
+    }
+
+    async fn ended(&mut self) -> String {
+        match tokio::time::timeout(MQTT_DISCONNECT_TIMEOUT, &mut self.eventloop).await {
+            Ok(ended) => mqtt_ended(ended),
+            Err(_) => "the connection dropped the publish".to_owned(),
+        }
+    }
+
+    async fn close(mut self) {
+        if !self.eventloop.is_finished() && self.client.disconnect().await.is_ok() {
+            let _ = tokio::time::timeout(MQTT_DISCONNECT_TIMEOUT, &mut self.eventloop).await;
+        }
+    }
+}
+
+fn mqtt_ended(ended: Result<String, Ended>) -> String {
+    ended.unwrap_or_else(|error| error.to_string())
+}
+
+async fn drive_mqtt(mut eventloop: EventLoop) -> String {
+    loop {
+        match eventloop.poll().await {
+            Ok(Event::Outgoing(Outgoing::Disconnect)) => return "disconnected".to_owned(),
+            Ok(_) => {}
+            Err(error) => return error.to_string(),
+        }
+    }
 }
 
 fn mqtt_options(target: &MqttTarget<'_>) -> Result<MqttOptions, DeliveryError> {
-    let url = Url::parse(target.broker_url)
+    let (host, port, secure) = mqtt_broker(target.broker_url)?;
+    let mut options = MqttOptions::new(target.client_id, (host, port));
+    options.set_keep_alive(MQTT_KEEP_ALIVE_SECS);
+    if secure {
+        options.set_transport(mqtt_tls()?);
+    }
+    if !target.username.is_empty() {
+        options.set_credentials(target.username, target.password.to_owned());
+    }
+    Ok(options)
+}
+
+/// Where a broker URL points and whether it asks for TLS, with the port its scheme implies when
+/// the URL names none.
+fn mqtt_broker(broker_url: &str) -> Result<(String, u16, bool), DeliveryError> {
+    let url = Url::parse(broker_url)
         .map_err(|error| DeliveryError::Failed(format!("MQTT broker URL: {error}")))?;
     let secure = match url.scheme() {
         "mqtts" => true,
@@ -746,31 +1033,20 @@ fn mqtt_options(target: &MqttTarget<'_>) -> Result<MqttOptions, DeliveryError> {
     let port = url
         .port()
         .unwrap_or(if secure { MQTTS_PORT } else { MQTT_PORT });
-    let mut options = MqttOptions::new(target.client_id, (host, port));
-    options.set_keep_alive(MQTT_KEEP_ALIVE_SECS);
-    if secure {
-        let transport = Transport::try_tls_with_default_config()
-            .map_err(|error| DeliveryError::Failed(format!("MQTT TLS: {error}")))?;
-        options.set_transport(transport);
-    }
-    if !target.username.is_empty() {
-        options.set_credentials(target.username, target.password.to_owned());
-    }
-    Ok(options)
+    Ok((host.to_owned(), port, secure))
 }
 
-async fn mqtt_disconnect(client: &AsyncClient, eventloop: &mut EventLoop) {
-    if client.disconnect().await.is_err() {
-        return;
+/// Reading the platform trust store takes seconds and asks the operating system for every root
+/// it holds, so the first secure broker pays for it and the rest share what it found. A read
+/// that failed is not kept, leaving the next publish free to try again.
+fn mqtt_tls() -> Result<Transport, DeliveryError> {
+    static TLS: OnceLock<Transport> = OnceLock::new();
+    if let Some(transport) = TLS.get() {
+        return Ok(transport.clone());
     }
-    let _ = tokio::time::timeout(MQTT_DISCONNECT_TIMEOUT, async {
-        while let Ok(event) = eventloop.poll().await {
-            if matches!(event, Event::Outgoing(Outgoing::Disconnect)) {
-                break;
-            }
-        }
-    })
-    .await;
+    let transport = Transport::try_tls_with_default_config()
+        .map_err(|error| DeliveryError::Failed(format!("MQTT TLS: {error}")))?;
+    Ok(TLS.get_or_init(|| transport).clone())
 }
 
 fn mqtt_client_id(output_node: &str) -> String {
@@ -825,12 +1101,14 @@ fn escape_html(text: &str) -> String {
     escaped
 }
 
+fn headline(record: &DecodedRecord, view: &Presentation) -> String {
+    view.headline
+        .clone()
+        .unwrap_or_else(|| format!("{} decode", record.event.kind().name()))
+}
+
 fn message_lines(record: &DecodedRecord, view: &Presentation) -> Vec<String> {
-    let mut lines = vec![
-        view.headline
-            .clone()
-            .unwrap_or_else(|| format!("{} decode", record.event.kind().name())),
-    ];
+    let mut lines = vec![headline(record, view)];
     if !view.summary.trim().is_empty() {
         lines.push(view.summary.clone());
     }
@@ -860,11 +1138,19 @@ fn format_html(lines: &[String]) -> String {
     html
 }
 
-fn event_payload(output_node: &str, record: &DecodedRecord, text: &str) -> serde_json::Value {
-    let encoded = serde_json::to_value(record).unwrap_or_else(|error| {
+fn encoded_record(record: &DecodedRecord) -> serde_json::Value {
+    serde_json::to_value(record).unwrap_or_else(|error| {
         tracing::error!(%error, "could not encode a decoded record for an event output");
         serde_json::Value::Null
-    });
+    })
+}
+
+fn event_payload(
+    output_node: &str,
+    record: &DecodedRecord,
+    text: &str,
+    encoded: &serde_json::Value,
+) -> serde_json::Value {
     json!({
         "output": output_node,
         "kind": record.event.kind(),
@@ -880,7 +1166,7 @@ fn event_facts(
 ) -> EventFacts {
     EventFacts {
         at: record.at.clone(),
-        kind: record.event.kind().as_str(),
+        kind: record.event.kind.as_str().to_owned(),
         device_set: record.device_set,
         channel: record.channel,
         freq_hz: record.freq_hz,
@@ -896,27 +1182,28 @@ fn decoded_message(
     sequence: u64,
     view: Presentation,
     audio: Option<OutputAudio>,
+    layout: &str,
 ) -> OutputMessage {
-    let lines = message_lines(record, &view);
-    let body = bounded_message(lines.join("\n"));
-    let payload = event_payload(output_node, record, &body);
-    let encoded = payload_record(&payload);
+    let encoded = encoded_record(record);
+    let laid_out = !layout.trim().is_empty();
+    let (body, html) = if laid_out {
+        let body = layout::written(layout, record, &view, &encoded);
+        (bounded_message(body), None)
+    } else {
+        let lines = message_lines(record, &view);
+        let html = bounded_message(format_html(&lines));
+        (bounded_message(lines.join("\n")), Some(html))
+    };
     OutputMessage {
-        html: Some(bounded_message(format_html(&lines))),
-        payload,
+        payload: event_payload(output_node, record, &body, &encoded),
+        html,
         body,
         transaction: decoded_transaction(output_node, record, sequence),
         audio,
         audio_error: view.audio_error.clone(),
         facts: event_facts(record, view, &encoded),
+        laid_out,
     }
-}
-
-fn payload_record(payload: &serde_json::Value) -> serde_json::Value {
-    payload
-        .get("record")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null)
 }
 
 fn bounded_message(message: String) -> String {
@@ -994,8 +1281,10 @@ fn retry_after_body(body: &str) -> Option<Duration> {
         .and_then(seconds_to_delay)
 }
 
+/// Clamps before converting: a server may ask for more seconds than a `Duration` holds.
 fn seconds_to_delay(seconds: f64) -> Option<Duration> {
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+    (seconds.is_finite() && seconds >= 0.0)
+        .then(|| Duration::from_secs_f64(seconds.min(MAX_RETRY_DELAY.as_secs_f64())))
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::store::{Store, parse_workspace_snapshot};
 
+#[expect(clippy::needless_pass_by_value, reason = "json! borrows its fields")]
 fn with_filter(kinds: Value) -> Value {
     let mut snapshot =
         serde_json::to_value(WorkspaceSnapshot::starter()).expect("the starter encodes");
@@ -38,22 +39,22 @@ fn filter_kinds(snapshot: &WorkspaceSnapshot) -> Vec<EventKind> {
 }
 
 #[test]
-fn unknown_filter_kinds_are_dropped_with_one_notice() {
-    let mut snapshot = with_filter(json!(["adsb", "teletext", "call", 7]));
+fn malformed_filter_kinds_are_dropped_and_unregistered_ones_kept() {
+    let mut snapshot = with_filter(json!(["probe_station", "teletext", "call", 7, ""]));
     let notices = run(&mut snapshot);
-    assert_eq!(notices, vec![dropped(&["teletext", "7"])]);
+    assert_eq!(notices, vec![dropped(&["7", ""])]);
     assert_eq!(
         snapshot["graph"]["nodes"]
             .as_array()
             .and_then(|nodes| nodes.last())
             .map(|node| node["data"]["kinds"].clone()),
-        Some(json!(["adsb", "call"]))
+        Some(json!(["probe_station", "teletext", "call"]))
     );
 }
 
 #[test]
 fn running_the_steps_twice_equals_once() {
-    let mut once = with_filter(json!(["teletext", "rtty"]));
+    let mut once = with_filter(json!([7, "probe_text"]));
     run(&mut once);
     let mut twice = once.clone();
     assert!(run(&mut twice).is_empty());
@@ -61,10 +62,13 @@ fn running_the_steps_twice_equals_once() {
 }
 
 #[test]
-fn a_parsed_snapshot_reads_without_unknown_kinds() {
-    let json = with_filter(json!(["teletext", "rtty"])).to_string();
+fn a_parsed_snapshot_reads_without_malformed_kinds() {
+    let json = with_filter(json!([7, "probe_text"])).to_string();
     let snapshot = parse_workspace_snapshot(&json).expect("parses");
-    assert_eq!(filter_kinds(&snapshot), vec![EventKind::Rtty]);
+    assert_eq!(
+        filter_kinds(&snapshot),
+        vec![EventKind::named("probe_text")]
+    );
 }
 
 #[test]
@@ -96,17 +100,20 @@ fn a_stored_workspace_is_cleaned_once_at_startup() {
             .lock()
             .execute(
                 "UPDATE workspaces SET snapshot = ?2 WHERE id = ?1",
-                params![id, with_filter(json!(["teletext", "ais"])).to_string()],
+                params![id, with_filter(json!([7, "probe_station"])).to_string()],
             )
             .expect("plant the old filter");
         id
     };
     let store = Store::open(Some(file.path())).expect("reopen");
     let detail = store.workspace(id).expect("opens");
-    assert_eq!(filter_kinds(&detail.snapshot), vec![EventKind::Ais]);
+    assert_eq!(
+        filter_kinds(&detail.snapshot),
+        vec![EventKind::named("probe_station")]
+    );
     let notices: Vec<&WorkspaceNoticeKind> =
         detail.notices.iter().map(|notice| &notice.notice).collect();
-    assert_eq!(notices, vec![&dropped(&["teletext"])]);
+    assert_eq!(notices, vec![&dropped(&["7"])]);
     drop(store);
     let again = Store::open(Some(file.path())).expect("reopen again");
     assert_eq!(again.workspace(id).expect("opens").notices.len(), 1);
@@ -117,10 +124,10 @@ fn an_import_reports_the_kinds_it_dropped() {
     let mut export = json!({
         "version": 1,
         "name": "Old",
-        "snapshot": with_filter(json!(["teletext"])),
+        "snapshot": with_filter(json!([7])),
     });
     let notices = upgrade_import(&mut export);
-    assert_eq!(notices, vec![dropped(&["teletext"])]);
+    assert_eq!(notices, vec![dropped(&["7"])]);
     assert_eq!(
         export["snapshot"]["graph"]["nodes"]
             .as_array()
@@ -130,6 +137,7 @@ fn an_import_reports_the_kinds_it_dropped() {
     );
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "json! borrows its fields")]
 fn with_wires(nodes: Value, edges: Value) -> Value {
     json!({
         "version": sdrmm_wire::WORKSPACE_SNAPSHOT_VERSION,
@@ -137,6 +145,7 @@ fn with_wires(nodes: Value, edges: Value) -> Value {
     })
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "json! borrows its fields")]
 fn at(id: &str, kind: &str, data: Value) -> Value {
     json!({ "id": id, "kind": kind, "position": { "x": 0.0, "y": 0.0 }, "data": data })
 }
@@ -184,6 +193,23 @@ fn a_steer_wire_moves_to_the_bearing_port() {
 }
 
 #[test]
+fn a_radar_truth_wire_moves_from_the_adsb_port() {
+    let old = with_wires(
+        json!([
+            decoder("planes", "adsb"),
+            at("radar", "passive_radar", json!({}))
+        ]),
+        json!([wire(("planes", "events"), ("radar", "adsb"))]),
+    );
+    let (snapshot, notices) = twice_equals_once(old);
+    assert!(notices.is_empty());
+    assert_eq!(
+        snapshot["graph"]["edges"],
+        json!([wire(("planes", "events"), ("radar", "truth"))])
+    );
+}
+
+#[test]
 fn wires_the_contracts_refuse_are_dropped_with_their_reason() {
     let old = with_wires(
         json!([
@@ -214,7 +240,7 @@ fn wires_the_contracts_refuse_are_dropped_with_their_reason() {
                 notice_wire(
                     ("text", "events"),
                     ("only", "events"),
-                    "Passive radar takes ADS-B"
+                    "Passive radar takes tracks"
                 ),
             ]
         }]
@@ -223,7 +249,7 @@ fn wires_the_contracts_refuse_are_dropped_with_their_reason() {
         snapshot["graph"]["edges"],
         json!([
             wire(("planes", "events"), ("map", "events")),
-            wire(("only", "events"), ("radar", "adsb")),
+            wire(("only", "events"), ("radar", "truth")),
         ])
     );
     parse_workspace_snapshot(&snapshot.to_string()).expect("the cleaned workspace loads");
@@ -273,8 +299,7 @@ fn watching() -> Value {
 fn edge_count(snapshot: &Value) -> usize {
     snapshot["graph"]["edges"]
         .as_array()
-        .map(Vec::len)
-        .unwrap_or_default()
+        .map_or_default(Vec::len)
 }
 
 #[test]
@@ -542,5 +567,398 @@ fn a_picture_channel_shown_in_a_readout_gets_one_video_node_once() {
             .filter(|node| node.body.kind() == sdrmm_wire::NodeKind::Video)
             .count(),
         2
+    );
+}
+
+fn bank(id: &str) -> Value {
+    at(
+        id,
+        "device",
+        json!({ "device": { "backend": "kraken", "serial": "01" } }),
+    )
+}
+
+fn dongle(key: &str) -> Value {
+    json!({ "backend": "rtlsdr", "key": key })
+}
+
+fn banked() -> Value {
+    let mut edges: Vec<Value> = (0..5)
+        .map(|lane| {
+            wire(
+                ("kraken", &sdrmm_wire::stream_port("iq", lane)),
+                ("arr", &sdrmm_wire::stream_port("lane", lane)),
+            )
+        })
+        .collect();
+    edges.push(wire(("gps", "position"), ("kraken", "position")));
+    with_wires(
+        json!([
+            bank("kraken"),
+            at("arr", "array", json!({})),
+            at(
+                "gps",
+                "gps",
+                json!({ "source": { "type": "fixed", "lat": 48.1, "lon": 11.5 } })
+            ),
+        ]),
+        json!(edges),
+    )
+}
+
+fn lane_keys(snapshot: &Value) -> Vec<Value> {
+    snapshot["graph"]["nodes"]
+        .as_array()
+        .map_or_default(|nodes| {
+            nodes
+                .iter()
+                .filter(|node| node["kind"] == json!("device"))
+                .map(|node| node["data"]["device"].clone())
+                .collect()
+        })
+}
+
+fn array_lanes(snapshot: &Value, array: &str) -> Vec<(String, String)> {
+    snapshot["graph"]["edges"]
+        .as_array()
+        .map_or_default(|edges| {
+            edges
+                .iter()
+                .filter(|edge| edge["to"]["node"] == json!(array))
+                .filter_map(|edge| {
+                    Some((
+                        edge["from"]["node"].as_str()?.to_owned(),
+                        edge["to"]["port"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+}
+
+fn kinds_added(notices: &[WorkspaceNoticeKind]) -> Vec<String> {
+    notices
+        .iter()
+        .flat_map(|notice| match notice {
+            WorkspaceNoticeKind::AddedNodes { nodes } => {
+                nodes.iter().map(|node| node.id.clone()).collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_stored_bank_becomes_five_dongles_on_the_array_it_already_had() {
+    let mut snapshot = banked();
+    let notices = banks::split_kraken_banks(&mut snapshot);
+    assert_eq!(
+        kinds_added(&notices),
+        vec![
+            "kraken-lane2",
+            "kraken-lane3",
+            "kraken-lane4",
+            "kraken-lane5"
+        ]
+    );
+    assert!(
+        !notices
+            .iter()
+            .any(|notice| matches!(notice, WorkspaceNoticeKind::AddedWires { .. })),
+        "the array it had keeps its wires"
+    );
+    assert_eq!(
+        lane_keys(&snapshot),
+        (0..5)
+            .map(|lane| dongle(&(1000 + lane).to_string()))
+            .collect::<Vec<Value>>()
+    );
+    assert_eq!(
+        array_lanes(&snapshot, "arr"),
+        vec![
+            ("kraken".to_owned(), "lane".to_owned()),
+            ("kraken-lane2".to_owned(), "lane2".to_owned()),
+            ("kraken-lane3".to_owned(), "lane3".to_owned()),
+            ("kraken-lane4".to_owned(), "lane4".to_owned()),
+            ("kraken-lane5".to_owned(), "lane5".to_owned()),
+        ]
+    );
+    assert!(
+        snapshot["graph"]["edges"]
+            .as_array()
+            .is_some_and(|edges| edges.contains(&wire(("gps", "position"), ("kraken", "position")))),
+        "the position wire stays on the node that kept the id"
+    );
+    assert_eq!(
+        snapshot["graph"]["nodes"].as_array().map(|nodes| nodes
+            .iter()
+            .filter(|node| node["kind"] == json!("array"))
+            .count()),
+        Some(1),
+        "no second array for the same bank"
+    );
+    parse_workspace_snapshot(&snapshot.to_string()).expect("the split workspace loads");
+}
+
+#[test]
+fn an_unwired_bank_gains_five_dongles_and_an_array_in_lane_order() {
+    let mut snapshot = with_wires(json!([bank("kraken")]), json!([]));
+    let notices = banks::split_kraken_banks(&mut snapshot);
+    assert_eq!(
+        kinds_added(&notices),
+        vec![
+            "kraken-lane2",
+            "kraken-lane3",
+            "kraken-lane4",
+            "kraken-lane5",
+            "kraken-array"
+        ]
+    );
+    assert_eq!(
+        notices.last(),
+        Some(&WorkspaceNoticeKind::AddedWires {
+            wires: (0..5)
+                .map(|lane| {
+                    let from = if lane == 0 {
+                        "kraken".to_owned()
+                    } else {
+                        format!("kraken-lane{}", lane + 1)
+                    };
+                    notice_wire(
+                        (from.as_str(), "iq"),
+                        ("kraken-array", &sdrmm_wire::stream_port("lane", lane)),
+                        "One dongle per antenna",
+                    )
+                })
+                .collect()
+        })
+    );
+    assert_eq!(
+        array_lanes(&snapshot, "kraken-array"),
+        vec![
+            ("kraken".to_owned(), "lane".to_owned()),
+            ("kraken-lane2".to_owned(), "lane2".to_owned()),
+            ("kraken-lane3".to_owned(), "lane3".to_owned()),
+            ("kraken-lane4".to_owned(), "lane4".to_owned()),
+            ("kraken-lane5".to_owned(), "lane5".to_owned()),
+        ]
+    );
+    let places: Vec<Value> = snapshot["graph"]["nodes"]
+        .as_array()
+        .map_or_default(|nodes| nodes.iter().map(|node| node["position"].clone()).collect());
+    assert_eq!(places.len(), 6);
+    assert!(
+        places
+            .iter()
+            .enumerate()
+            .all(|(n, place)| !places[..n].contains(place)),
+        "{places:?}"
+    );
+    let parsed =
+        parse_workspace_snapshot(&snapshot.to_string()).expect("the split workspace loads");
+    assert_eq!(
+        parsed
+            .graph
+            .edges
+            .iter()
+            .filter(|edge| edge.to.node == "kraken-array")
+            .count(),
+        5,
+        "the contract keeps every lane"
+    );
+}
+
+#[test]
+fn a_bank_of_four_lanes_stays_four() {
+    let mut snapshot = with_wires(
+        json!([bank("kerberos"), at("scope", "scope", json!({}))]),
+        json!([wire(("kerberos", "iq4"), ("scope", "iq"))]),
+    );
+    banks::split_kraken_banks(&mut snapshot);
+    assert_eq!(
+        lane_keys(&snapshot),
+        (0..4)
+            .map(|lane| dongle(&(1000 + lane).to_string()))
+            .collect::<Vec<Value>>()
+    );
+    assert_eq!(
+        snapshot["graph"]["edges"]
+            .as_array()
+            .and_then(|edges| edges.first())
+            .cloned(),
+        Some(wire(("kerberos-lane4", "iq"), ("scope", "iq")))
+    );
+}
+
+#[test]
+fn a_workspace_without_a_bank_is_left_alone() {
+    let before = watching();
+    let mut after = before.clone();
+    assert!(banks::split_kraken_banks(&mut after).is_empty());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn splitting_a_bank_twice_equals_once() {
+    let mut snapshot = banked();
+    banks::split_kraken_banks(&mut snapshot);
+    let mut again = snapshot.clone();
+    assert!(banks::split_kraken_banks(&mut again).is_empty());
+    assert_eq!(again, snapshot);
+}
+
+fn scoped() -> Value {
+    let mut scope = at("eye", "baseband_scope", Value::Null);
+    scope["label"] = json!("Pager eye");
+    with_wires(
+        json!([
+            at("dev", "device", json!({})),
+            decoder("pager", "pocsag"),
+            scope
+        ]),
+        json!([
+            wire(("dev", "iq"), ("pager", "iq")),
+            wire(("pager", "baseband"), ("eye", "baseband")),
+        ]),
+    )
+}
+
+fn scope_dropped() -> WorkspaceNoticeKind {
+    WorkspaceNoticeKind::DroppedNodes {
+        nodes: vec![sdrmm_wire::DroppedNode {
+            id: "eye".to_owned(),
+            kind: "baseband_scope".to_owned(),
+            label: Some("Pager eye".to_owned()),
+        }],
+    }
+}
+
+fn plant(snapshot: &Value) -> (tempfile::NamedTempFile, i64) {
+    let file = tempfile::NamedTempFile::new().expect("temp db");
+    let store = Store::open(Some(file.path())).expect("open");
+    let id = store
+        .active_workspace_id()
+        .expect("active")
+        .expect("seeded");
+    store
+        .lock()
+        .execute(
+            "UPDATE workspaces SET snapshot = ?2 WHERE id = ?1",
+            params![id, snapshot.to_string()],
+        )
+        .expect("plant the old workspace");
+    (file, id)
+}
+
+#[test]
+fn a_stored_baseband_scope_loads_without_it_its_wires_or_a_second_notice() {
+    let (file, id) = plant(&scoped());
+    let store = Store::open(Some(file.path())).expect("reopen");
+    let detail = store.workspace(id).expect("opens");
+    let graph = &detail.snapshot.graph;
+    assert!(graph.node("eye").is_none());
+    assert!(graph.edges.iter().all(|edge| edge.to.node != "eye"));
+    assert_eq!(graph.edges.len(), 1);
+    let notices: Vec<&WorkspaceNoticeKind> =
+        detail.notices.iter().map(|notice| &notice.notice).collect();
+    assert_eq!(notices, vec![&scope_dropped()]);
+    drop(store);
+    let again = Store::open(Some(file.path())).expect("reopen again");
+    assert_eq!(again.workspace(id).expect("opens").notices.len(), 1);
+}
+
+#[test]
+fn a_node_dropped_at_startup_lowers_the_listed_count() {
+    let (file, id) = plant(&scoped());
+    rusqlite::Connection::open(file.path())
+        .expect("open the file")
+        .execute("UPDATE workspaces SET nodes = 3 WHERE id = ?1", params![id])
+        .expect("count the planted nodes");
+    let store = Store::open(Some(file.path())).expect("reopen");
+    let listed = store.list_workspaces().expect("list");
+    let info = listed
+        .workspaces
+        .iter()
+        .find(|info| info.id == id)
+        .expect("listed");
+    assert_eq!(info.nodes, 2);
+}
+
+#[test]
+fn an_import_names_the_baseband_scope_it_dropped() {
+    for version in [1, sdrmm_wire::WORKSPACE_EXPORT_VERSION] {
+        let mut export = json!({ "version": version, "name": "Old", "snapshot": scoped() });
+        let notices = upgrade_import(&mut export);
+        assert!(notices.contains(&scope_dropped()), "{notices:?}");
+        assert_eq!(edge_count(&export["snapshot"]), 1);
+        let loaded = parse_workspace_snapshot(&export["snapshot"].to_string()).expect("loads");
+        assert!(loaded.graph.node("eye").is_none());
+    }
+}
+
+#[test]
+fn dropping_baseband_scopes_twice_equals_once() {
+    let (snapshot, notices) = twice_equals_once(scoped());
+    assert_eq!(notices, vec![scope_dropped()]);
+    assert_eq!(edge_count(&snapshot), 1);
+}
+
+#[test]
+fn an_audio_fx_node_hands_its_chain_to_the_decoder_it_hears() {
+    let old = with_wires(
+        json!([
+            decoder("ch", "nfm"),
+            at(
+                "fx",
+                "audio_fx",
+                json!({ "settings": { "auto_notch": true } })
+            ),
+            at("spk", "speaker", json!({})),
+            at("rec", "audio_recorder", json!({})),
+        ]),
+        json!([
+            wire(("ch", "audio"), ("fx", "audio")),
+            wire(("fx", "audio"), ("spk", "audio")),
+            wire(("fx", "audio"), ("rec", "audio")),
+        ]),
+    );
+    let (snapshot, notices) = twice_equals_once(old);
+    assert!(notices.is_empty());
+    let nodes = snapshot["graph"]["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0]["data"]["audio"], json!({ "auto_notch": true }));
+    assert_eq!(
+        snapshot["graph"]["edges"],
+        json!([
+            wire(("ch", "audio"), ("spk", "audio")),
+            wire(("ch", "audio"), ("rec", "audio")),
+        ])
+    );
+}
+
+#[test]
+fn an_audio_fx_chain_with_nowhere_to_go_is_dropped_and_said() {
+    let old = with_wires(
+        json!([
+            at(
+                "fx",
+                "audio_fx",
+                json!({ "settings": { "auto_notch": true } })
+            ),
+            at("spk", "speaker", json!({})),
+        ]),
+        json!([wire(("fx", "audio"), ("spk", "audio"))]),
+    );
+    let (snapshot, notices) = twice_equals_once(old);
+    assert_eq!(snapshot["graph"]["nodes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snapshot["graph"]["edges"], json!([]));
+    assert_eq!(
+        notices,
+        vec![WorkspaceNoticeKind::DroppedNodes {
+            nodes: vec![sdrmm_wire::DroppedNode {
+                id: "fx".to_owned(),
+                kind: "audio_fx".to_owned(),
+                label: None,
+            }],
+        }]
     );
 }

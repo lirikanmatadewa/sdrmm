@@ -47,16 +47,65 @@ impl FakeServer {
     /// # Panics
     /// If the loopback interface cannot be bound.
     pub fn spawn(handle: impl Fn(TcpStream, usize) + Send + Sync + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("a bound address");
+        Self::spawn_after(Duration::ZERO, handle)
+    }
+
+    /// Starts one whose port only answers once `away` has passed, the way a server that is
+    /// restarting or still letting go of its last client does not answer yet. The port closes
+    /// before this returns, so a client dialling during `away` is refused rather than accepted
+    /// into a backlog the thread is about to drop, which would reset it mid-greeting.
+    ///
+    /// # Panics
+    /// If the loopback interface cannot be bound.
+    pub fn spawn_after(
+        away: Duration,
+        handle: impl Fn(TcpStream, usize) + Send + Sync + 'static,
+    ) -> Self {
+        let bound = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = bound.local_addr().expect("a bound address");
         let connections = Arc::new(AtomicUsize::new(0));
         let counted = connections.clone();
+        let waiting = if away.is_zero() {
+            Some(bound)
+        } else {
+            drop(bound);
+            None
+        };
         std::thread::spawn(move || {
+            let listener = if let Some(listener) = waiting {
+                listener
+            } else {
+                std::thread::sleep(away);
+                TcpListener::bind(addr).expect("rebind loopback")
+            };
             let handle = Arc::new(handle);
             for stream in listener.incoming().flatten() {
                 let nth = counted.fetch_add(1, Ordering::SeqCst);
                 let handle = handle.clone();
                 std::thread::spawn(move || handle(stream, nth));
+            }
+        });
+        Self { addr, connections }
+    }
+
+    /// Starts one that serves a single client at a time, taking `teardown` to let go of a client
+    /// before it accepts the next, the way `rtl_tcp` and other one-client servers do.
+    ///
+    /// # Panics
+    /// If the loopback interface cannot be bound.
+    pub fn spawn_single_client(
+        teardown: Duration,
+        handle: impl Fn(TcpStream, usize) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("a bound address");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = connections.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let nth = counted.fetch_add(1, Ordering::SeqCst);
+                handle(stream, nth);
+                std::thread::sleep(teardown);
             }
         });
         Self { addr, connections }
@@ -175,7 +224,7 @@ impl WebSocketPeer {
         let mut frame = vec![if fin { 0x80 | opcode } else { opcode }];
         match payload.len() {
             len if len < 126 => frame.push(len as u8),
-            len if len <= usize::from(u16::MAX) => {
+            len if u16::try_from(len).is_ok() => {
                 frame.push(126);
                 frame.extend_from_slice(&(len as u16).to_be_bytes());
             }

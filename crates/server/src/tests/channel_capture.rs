@@ -10,7 +10,10 @@ async fn channel_audio_record_list_download_and_delete_roundtrip_over_http() {
     let live = engine
         .start_audio_recording("rec", &sdrmm_wire::AudioRoute::channel(ds, ch), false)
         .expect("recording starts");
-    assert!(live.file.ends_with(".wav"));
+    assert_eq!(
+        std::path::Path::new(&live.file).extension(),
+        Some(std::ffi::OsStr::new("wav"))
+    );
     wait_for_recorded_frames(&app, ds, ch, 4_800).await;
     let done = engine
         .stop_audio_recording("rec", ds, ch)
@@ -97,7 +100,7 @@ async fn network_export_start_stream_and_stop_roundtrip_over_http() {
     draw(
         &app,
         "network:test",
-        exporter("cu8", &address.to_string()),
+        exporter("udp", "cu8", &address.to_string()),
         &[["radio:band", "iq", "network:test", "iq"]],
     )
     .await;
@@ -117,13 +120,107 @@ async fn network_export_start_stream_and_stop_roundtrip_over_http() {
     assert_eq!(done.error, None);
 }
 
-fn exporter(format: &str, address: &str) -> sdrmm_wire::NodeBody {
+fn exporter(transport: &str, format: &str, address: &str) -> sdrmm_wire::NodeBody {
     sdrmm_wire::NodeBody::NetworkExport(
         serde_json::from_value(serde_json::json!({
-            "transport": "udp", "format": format, "address": address,
+            "transport": transport, "format": format, "address": address,
         }))
         .expect("export settings"),
     )
+}
+
+/// Opens the virtual radio and exports it to a peer that hangs up, so the export holds a
+/// write fault. Answers the radio's device set.
+async fn export_to_a_peer_that_hangs_up(app: &Router) -> u32 {
+    let ds = open_virtual_radio(app).await;
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").expect("bind peer");
+    let address = peer.local_addr().expect("address").to_string();
+    draw(
+        app,
+        "network:test",
+        exporter("tcp", "cu8", &address),
+        &[["radio:band", "iq", "network:test", "iq"]],
+    )
+    .await;
+    exported(app, "network:test", "start").await;
+    drop(peer.accept().expect("the export connects"));
+    drop(peer);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let faulted = |state: &StateSnapshot| {
+        state
+            .device_sets
+            .iter()
+            .filter_map(|set| set.network_export.as_ref())
+            .any(|export| export.error.is_some())
+    };
+    while !faulted(&get_state(app).await) {
+        assert!(Instant::now() < deadline, "the export never faulted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ds
+}
+
+async fn export_fault_told(
+    events: &mut tokio::sync::broadcast::Receiver<sdrmm_wire::ServerEvent>,
+) -> String {
+    let told = async {
+        loop {
+            if let Ok(sdrmm_wire::ServerEvent::Error { message }) = events.recv().await
+                && message.starts_with("Network export: ")
+            {
+                return message;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), told)
+        .await
+        .expect("no client heard of the export's fault")
+}
+
+#[tokio::test]
+async fn an_export_stopped_by_dropping_its_node_tells_the_fault_it_ended_in() {
+    let (app, state) = test_router_with_state();
+    export_to_a_peer_that_hangs_up(&app).await;
+    let mut events = state.engine.subscribe_events();
+
+    let workspace = workspaces(&app).await.active.expect("seeded workspace");
+    let mut snapshot = workspace_detail(&app, workspace).await.snapshot;
+    snapshot
+        .graph
+        .nodes
+        .retain(|node| node.id != "network:test");
+    snapshot
+        .graph
+        .edges
+        .retain(|edge| edge.to.node != "network:test");
+    put_workspace(&app, &snapshot).await;
+
+    let told = export_fault_told(&mut events).await;
+    assert!(told.contains("write failed"), "{told}");
+    assert!(
+        get_state(&app).await.device_sets[0]
+            .network_export
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_export_stopped_by_a_switch_tells_the_fault_it_ended_in() {
+    let (app, state) = test_router_with_state();
+    let ds = export_to_a_peer_that_hangs_up(&app).await;
+    let second = store_second_workspace(&app, "Marine", "am").await;
+    let mut events = state.engine.subscribe_events();
+
+    activate(&app, second).await;
+
+    let told = export_fault_told(&mut events).await;
+    assert!(told.contains("write failed"), "{told}");
+    let sets = get_state(&app).await.device_sets;
+    assert_eq!(
+        sets[0].id, ds,
+        "the switch closed the radio under the export"
+    );
+    assert!(sets[0].network_export.is_none());
 }
 
 async fn exported(app: &Router, node: &str, action: &str) -> NetworkExportStatus {
@@ -141,14 +238,26 @@ async fn exported(app: &Router, node: &str, action: &str) -> NetworkExportStatus
     status
 }
 
-async fn history(app: &Router, node: &str, action: &str) -> TimeMachineStatus {
-    let (status, body) = time_machine(app, node, action).await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let sdrmm_wire::NodeActed::TimeMachine(status) = serde_json::from_slice(&body).expect("json")
-    else {
-        panic!("a time machine reports its status");
-    };
-    status
+async fn pre_roll_of(app: &Router, ds: u32) -> Option<PreRollStatus> {
+    get_state(app)
+        .await
+        .device_sets
+        .iter()
+        .find(|set| set.id == ds)
+        .and_then(|set| set.pre_roll.clone())
+}
+
+async fn wait_for_capture(app: &Router, ds: u32, capturing: bool) -> PreRollStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(held) = pre_roll_of(app, ds).await
+            && held.capture.is_some() == capturing
+        {
+            return held;
+        }
+        assert!(Instant::now() < deadline, "the capture never settled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -196,7 +305,7 @@ async fn channel_network_export_streams_that_channels_baseband_over_http() {
     draw(
         &app,
         "baseband:test",
-        exporter("cf32_le", &address),
+        exporter("udp", "cf32_le", &address),
         &[["tap-nfm", "baseband", "baseband:test", "baseband"]],
     )
     .await;
@@ -228,17 +337,18 @@ async fn the_time_machine_arms_captures_and_files_its_window_over_http() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let app = recording_router(dir.path());
     let ds = open_virtual_radio(&app).await;
-    let node = "time_machine:test";
+    let node = "recorder:test";
     draw(
         &app,
         node,
-        sdrmm_wire::NodeBody::TimeMachine(sdrmm_wire::TimeMachineNode { history_seconds: 1 }),
+        pre_roll_node(1, false),
         &[["radio:band", "iq", node, "iq"]],
     )
     .await;
 
-    let armed = history(&app, node, "arm").await;
-    assert_eq!(armed.history_seconds, 1);
+    let armed = wait_for_history(&app, ds).await;
+    assert_eq!(armed.node, node);
+    assert_eq!(armed.pre_roll_s, 1);
     assert_eq!(armed.capacity_samples, 2_048_000);
     assert!(armed.capture.is_none());
 
@@ -250,7 +360,7 @@ async fn the_time_machine_arms_captures_and_files_its_window_over_http() {
             .iter()
             .find(|set| set.id == ds)
             .expect("set listed")
-            .time_machine
+            .pre_roll
             .clone()
             .expect("armed")
             .held_samples;
@@ -261,27 +371,38 @@ async fn the_time_machine_arms_captures_and_files_its_window_over_http() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let capturing = history(&app, node, "capture").await;
+    edit_node(&app, node, pre_roll_node(1, true)).await;
+    let capturing = wait_for_capture(&app, ds, true).await;
     let file = capturing.capture.expect("a capture is running").file;
 
-    let stopped = history(&app, node, "stop").await;
-    let written = stopped.capture.expect("the stop reports what it wrote");
+    edit_node(&app, node, pre_roll_node(1, false)).await;
+    wait_for_capture(&app, ds, false).await;
+
+    let entry = wait_for_recording(&app, &file).await;
+    assert_eq!(entry.sample_rate, 2_048_000.0);
     assert!(
-        written.samples >= 1_024_000,
+        entry.samples >= 1_024_000,
         "the past never reached the file"
     );
 
-    let listed = list_recordings(&app).await;
-    let entry = listed
-        .iter()
-        .find(|entry| entry.file == file)
-        .expect("the captured window is in the library");
-    assert_eq!(entry.sample_rate, 2_048_000.0);
+    edit_node(&app, node, pre_roll_node(0, false)).await;
+    wait_for_no_history(&app, ds).await;
+}
 
-    history(&app, node, "disarm").await;
-    assert!(get_state(&app).await.device_sets[0].time_machine.is_none());
-
-    let (status, body) = time_machine(&app, node, "capture").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(String::from_utf8_lossy(&body).contains("no time machine"));
+async fn wait_for_recording(app: &Router, file: &str) -> sdrmm_wire::RecordingInfo {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(entry) = list_recordings(app)
+            .await
+            .into_iter()
+            .find(|entry| entry.file == file)
+        {
+            return entry;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{file} never reached the library"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

@@ -1,4 +1,5 @@
-import { Toast } from "@base-ui/react/toast";
+import type { MutationMeta } from "@tanstack/react-query";
+import { createToaster } from "@ui-sdk/react/toast";
 import { describeError, recordEvent } from "./diagnostics";
 import type { ErrorCode } from "./types";
 
@@ -10,7 +11,9 @@ export interface ToastData {
   detail?: string;
 }
 
-export const toastManager = Toast.createToastManager<ToastData>();
+const LIFETIME_MS = 12_000;
+
+export const toaster = createToaster<string>({ duration: LIFETIME_MS });
 
 const repeats = new Map<string, number>();
 
@@ -24,17 +27,12 @@ export function pushToast(message: string, tone: Tone = "error", extra: ToastDet
   const seen = (repeats.get(id) ?? -1) + 1;
   repeats.set(id, seen);
   recordEvent(tone === "error" ? "error" : "info", "toast", toastRecord(message, extra));
-  toastManager.add({
-    id,
-    type: tone,
-    title: message,
-    data: { repeats: seen, code: extra.code, detail: extra.detail },
-    onRemove: () => repeats.delete(id),
-  });
+  const data: ToastData = { repeats: seen, code: extra.code, detail: extra.detail };
+  toaster({ id, type: tone, title: message, data, onDismiss: () => repeats.delete(id) });
 }
 
 export function closeToast(message: string, tone: Tone = "error"): void {
-  toastManager.close(`${tone}:${message}`);
+  toaster.dismiss(`${tone}:${message}`);
 }
 
 function toastRecord(message: string, extra: ToastDetail): string {
@@ -49,6 +47,38 @@ export function toastError(error: unknown, tone: Tone = "error"): void {
     code: carried?.code,
     detail: carried?.detail,
   });
+}
+
+/** Who shows a failed mutation: a toast, the view that ran it, or only the diagnostics log. */
+export type MutationErrors = "toast" | "inline" | "log";
+
+declare module "@tanstack/react-query" {
+  interface Register {
+    mutationMeta: {
+      /** Where this mutation's failure surfaces; a toast unless it says otherwise. */
+      errors?: MutationErrors | ((error: Error) => MutationErrors);
+    };
+  }
+}
+
+/** The one path a failed mutation takes to the operator, installed on the app's `MutationCache`. */
+export function reportMutationError(
+  error: Error,
+  _variables: unknown,
+  _result: unknown,
+  mutation: { meta?: MutationMeta },
+): void {
+  const errors = mutation.meta?.errors ?? "toast";
+  const shown = typeof errors === "function" ? errors(error) : errors;
+  if (shown === "toast") {
+    toastError(error);
+  } else {
+    recordEvent("error", "mutation", messageOf(error));
+  }
+}
+
+export function toastRejection(task: Promise<unknown>): void {
+  task.catch((error: unknown) => toastError(error));
 }
 
 function messageOf(error: unknown): string {

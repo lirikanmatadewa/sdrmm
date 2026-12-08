@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use num_complex::Complex;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -13,6 +16,16 @@ struct Span {
     start: u64,
     len: usize,
     queued: u64,
+    arrived: SystemTime,
+    /// The source ended here: an empty span that says so in its place among the samples.
+    ends: bool,
+}
+
+/// When the sample just past a span reached the engine, by the wall clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Arrival {
+    pub(crate) end: u64,
+    pub(crate) at: SystemTime,
 }
 
 pub(crate) struct CaptureProducer {
@@ -30,7 +43,9 @@ pub(crate) struct CaptureConsumer {
     recovering: bool,
     last_stale: Option<u64>,
     fresh_since_stale: bool,
+    ended: bool,
     room: Arc<SinkRoom>,
+    arrival: Option<Arrival>,
     pub(crate) metrics: Arc<QueueMetrics>,
 }
 
@@ -55,7 +70,9 @@ pub(crate) fn capture_ring(capacity: usize) -> (CaptureProducer, CaptureConsumer
             recovering: false,
             last_stale: None,
             fresh_since_stale: false,
+            ended: false,
             room,
+            arrival: None,
             metrics,
         },
     )
@@ -64,6 +81,28 @@ pub(crate) fn capture_ring(capacity: usize) -> (CaptureProducer, CaptureConsumer
 impl CaptureProducer {
     pub(crate) fn room(&self) -> Arc<SinkRoom> {
         self.room.clone()
+    }
+
+    /// Skips a span the radio spent transmitting. Only a gap before it counts as dropped.
+    pub(crate) fn deaf(&mut self, at: u64, samples: u64) {
+        if let Some(next) = self.next {
+            self.metrics.dropped(at.saturating_sub(next) as usize);
+        }
+        self.next = Some(at.saturating_add(samples));
+    }
+
+    /// Says the source ended at sample `at`: the consumer hears it once it has taken every
+    /// sample before. Samples that follow, as when a recording starts over, go on as before.
+    pub(crate) fn ended(&mut self, at: u64) {
+        if let Ok(span) = self.spans.write_chunk_uninit(1) {
+            span.fill_from_iter([Span {
+                start: at,
+                len: 0,
+                queued: self.metrics.now(),
+                arrived: SystemTime::now(),
+                ends: true,
+            }]);
+        }
     }
 
     pub(crate) fn push(&mut self, samples: &[Complex<f32>], start: u64) -> usize {
@@ -92,12 +131,24 @@ impl CaptureProducer {
             start,
             len,
             queued: self.metrics.now(),
+            arrived: SystemTime::now(),
+            ends: false,
         }]);
         len
     }
 }
 
 impl CaptureConsumer {
+    /// The arrival of the span the last consumed samples came from.
+    pub(crate) fn arrival(&self) -> Option<Arrival> {
+        self.arrival
+    }
+
+    /// Whether the source ended where the samples consumed so far end. True once for each end.
+    pub(crate) fn take_ended(&mut self) -> bool {
+        std::mem::take(&mut self.ended)
+    }
+
     #[cfg(test)]
     pub(crate) fn consume(
         &mut self,
@@ -126,11 +177,19 @@ impl CaptureConsumer {
         let Some(mut span) = self.pending.take().or_else(|| self.spans.pop().ok()) else {
             return 0;
         };
+        if span.ends {
+            self.ended = true;
+            return 0;
+        }
         let len = span.len.min(limit);
         let Ok(chunk) = self.samples.read_chunk(len) else {
             self.pending = Some(span);
             return 0;
         };
+        self.arrival = Some(Arrival {
+            end: span.start + span.len as u64,
+            at: span.arrived,
+        });
         self.metrics.oldest(span.queued);
         let age = u128::from(now.saturating_sub(span.queued));
         let max_age = max_age.as_micros();
@@ -202,6 +261,28 @@ mod tests {
 
     fn expected(indices: impl Iterator<Item = u64>) -> Vec<(u64, f32)> {
         indices.map(|index| (index, index as f32)).collect()
+    }
+
+    #[test]
+    fn the_end_of_a_source_is_heard_after_its_last_sample_and_once() {
+        let (mut producer, mut consumer) = capture_ring(16);
+        producer.push(&ramp(0, 6), 0);
+        producer.ended(6);
+        producer.push(&ramp(6, 2), 6);
+        assert!(!consumer.take_ended());
+        let mut taken = 0;
+        while !consumer.take_ended() {
+            let consumed = consumer.consume(4, |_, _| {});
+            assert!(
+                consumed > 0 || taken == 6,
+                "the end came after {taken} samples"
+            );
+            taken += consumed;
+        }
+        assert_eq!(taken, 6);
+        assert!(!consumer.take_ended());
+        assert_eq!(drain(&mut consumer, 4), expected(6..8));
+        assert!(!consumer.take_ended());
     }
 
     #[test]
@@ -373,6 +454,17 @@ mod tests {
         assert_eq!(drain(&mut consumer, 8), expected(16..20));
         assert_eq!(counter.load(Ordering::Relaxed), 16);
         assert_eq!(consumer.metrics.snapshot().dropped, 16);
+    }
+
+    #[test]
+    fn a_transmit_turn_is_not_counted_as_dropped_but_a_gap_before_it_is() {
+        let (mut producer, consumer) = capture_ring(64);
+        let counter = consumer.metrics.dropped_counter();
+        assert_eq!(producer.push(&ramp(0, 4), 0), 4);
+        producer.deaf(6, 1_000);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(producer.push(&ramp(1_006, 4), 1_006), 4);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -1,11 +1,16 @@
-use std::{
-    path::{Path as FsPath, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+use std::path::{Path as FsPath, PathBuf};
+
+use sdrmm_recorder::{
+    BYTES_PER_SAMPLE, CollectionReader, SigmfReader, claim_spool, collection_path, data_path,
 };
 
-use sdrmm_recorder::{BYTES_PER_SAMPLE, CollectionReader, SigmfReader, collection_path, data_path};
-
-use super::*;
+use super::{
+    ApiError, AppError, AppState, Body, Export, ExportKind, Field, IntoResponse, Json,
+    MAX_RECORDING_UPLOAD_BYTES, Multipart, Path, Query, RecordingAnnotation,
+    RecordingDownloadQuery, RecordingFormat, RecordingInfo, RecordingRow, RecordingUpload,
+    RecordingsResponse, Response, SigmfError, State, StateScope, StatusCode, Stored, header,
+    lock_gate, reconcile_recordings, reveal_path,
+};
 
 pub(super) fn recording_row(stem: &FsPath, name: &str) -> Option<RecordingRow> {
     let reader = match SigmfReader::open(stem) {
@@ -74,8 +79,7 @@ fn modified_at(path: &FsPath) -> String {
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|at| jiff::Timestamp::try_from(at).ok())
-        .map(|at| at.to_string())
-        .unwrap_or_default()
+        .map_or_default(|at| at.to_string())
 }
 
 #[utoipa::path(
@@ -113,7 +117,6 @@ pub(super) async fn list_recordings(
     post, path = "/api/recordings/reveal",
     responses(
         (status = 204, description = "The recordings folder is open in the machine's file manager"),
-        (status = 403, description = "Asked through remote access", body = ApiError),
         (
             status = 404,
             description = "Nothing is recorded to disk, or this server has no file manager",
@@ -123,7 +126,6 @@ pub(super) async fn list_recordings(
 )]
 pub(super) async fn reveal_recordings_dir(
     State(state): State<AppState>,
-    _local: LocalOnly,
 ) -> Result<StatusCode, AppError> {
     tokio::task::spawn_blocking(move || -> Result<StatusCode, AppError> {
         let dir = state
@@ -143,7 +145,6 @@ pub(super) async fn reveal_recordings_dir(
     params(("id" = i64, Path, description = "Recording id")),
     responses(
         (status = 204, description = "The recording is selected in the machine's file manager"),
-        (status = 403, description = "Asked through remote access", body = ApiError),
         (
             status = 404,
             description = "Recording not found, or this server has no file manager",
@@ -153,7 +154,6 @@ pub(super) async fn reveal_recordings_dir(
 )]
 pub(super) async fn reveal_recording(
     State(state): State<AppState>,
-    _local: LocalOnly,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, AppError> {
     tokio::task::spawn_blocking(move || -> Result<StatusCode, AppError> {
@@ -496,17 +496,12 @@ impl Drop for Spooled {
 
 impl Spooled {
     async fn fill(dir: &std::path::Path, field: &mut Field<'_>) -> Result<Self, AppError> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let spooled = Self {
-            path: dir.join(format!(
-                ".upload-{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )),
-        };
-        let mut file = tokio::fs::File::create(&spooled.path)
-            .await
+        let target = dir.to_path_buf();
+        let (path, file) = tokio::task::spawn_blocking(move || claim_spool(&target))
+            .await?
             .map_err(|err| AppError::internal(format!("spool upload: {err}")))?;
+        let spooled = Self { path };
+        let mut file = tokio::fs::File::from_std(file);
         let mut written = 0u64;
         while let Some(chunk) = next_chunk(field).await? {
             written += chunk.len() as u64;

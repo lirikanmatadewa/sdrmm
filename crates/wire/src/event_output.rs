@@ -1,18 +1,17 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::account::{AccountKind, MAX_ACCOUNT_LEN};
 use crate::decode::{Capability, EventKind, KindSet};
 
-pub const MAX_OUTPUT_URL_LEN: usize = 2_048;
 pub const MAX_MATRIX_ROOM_ID_LEN: usize = 255;
-pub const MAX_OUTPUT_SECRET_LEN: usize = 4_096;
 pub const MAX_MQTT_TOPIC_LEN: usize = 512;
-pub const MAX_MQTT_USERNAME_LEN: usize = 255;
 pub const MAX_SQL_IDENTIFIER_LEN: usize = 63;
 pub const MAX_INFLUX_NAME_LEN: usize = 255;
 pub const DEFAULT_POSTGRES_TABLE: &str = "sdrmm_events";
-pub const MAX_CSV_FILE_LEN: usize = 64;
+pub const MAX_EVENT_FILE_LEN: usize = 64;
 pub const CSV_SUFFIX: &str = ".csv";
+pub const TEXT_SUFFIX: &str = ".txt";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -22,7 +21,9 @@ pub enum WebhookFormat {
     Discord,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+/// Where an output sends. A service that signs in names its account and keeps only the place
+/// inside it: the room, topic, table or bucket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "service", rename_all = "snake_case")]
 pub enum EventOutputTarget {
     Recordings,
@@ -30,7 +31,15 @@ pub enum EventOutputTarget {
     Csv {
         file: String,
     },
-    Beast {
+    /// One readable line per event, appended to a `.txt` file.
+    Text {
+        file: String,
+    },
+    /// A TCP listener streaming events encoded in a format a decoder registered.
+    #[serde(alias = "beast")]
+    Feed {
+        #[serde(default = "first_feed_format")]
+        format: String,
         address: String,
         #[serde(default)]
         enabled: bool,
@@ -41,138 +50,116 @@ pub enum EventOutputTarget {
         address: std::net::Ipv4Addr,
         prefix: u8,
     },
+    /// The format shapes the message and decides whether the node keeps call audio, so it stays
+    /// on the node.
     Webhook {
-        url: String,
+        #[serde(default)]
+        account: String,
         #[serde(default)]
         format: WebhookFormat,
     },
     Matrix {
-        homeserver_url: String,
+        #[serde(default)]
+        account: String,
         room_id: String,
-        access_token: String,
     },
     Mqtt {
-        broker_url: String,
+        #[serde(default)]
+        account: String,
         topic: String,
-        #[serde(default)]
-        username: String,
-        #[serde(default)]
-        password: String,
     },
     Postgres {
-        url: String,
+        #[serde(default)]
+        account: String,
         table: String,
-        #[serde(default)]
-        username: String,
-        #[serde(default)]
-        password: String,
     },
     Influx {
-        url: String,
+        #[serde(default)]
+        account: String,
         bucket: String,
-        #[serde(default)]
-        org: String,
-        #[serde(default)]
-        token: String,
     },
 }
 
-impl std::fmt::Debug for EventOutputTarget {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Recordings => formatter.write_str("Recordings"),
-            Self::Desktop => formatter.write_str("Desktop"),
-            Self::Csv { file } => formatter.debug_struct("Csv").field("file", file).finish(),
-            Self::Beast { address, .. } => formatter
-                .debug_struct("Beast")
-                .field("address", address)
-                .finish(),
-            Self::Tunnel {
-                interface,
-                address,
-                prefix,
-            } => formatter
-                .debug_struct("Tunnel")
-                .field("interface", interface)
-                .field("address", address)
-                .field("prefix", prefix)
-                .finish(),
-            Self::Webhook { format, .. } => formatter
-                .debug_struct("Webhook")
-                .field("url", &"[redacted]")
-                .field("format", format)
-                .finish(),
-            Self::Matrix {
-                homeserver_url,
-                room_id,
-                ..
-            } => formatter
-                .debug_struct("Matrix")
-                .field("homeserver_url", &redacted_if_credentialed(homeserver_url))
-                .field("room_id", room_id)
-                .field("access_token", &"[redacted]")
-                .finish(),
-            Self::Mqtt {
-                broker_url,
-                topic,
-                username,
-                ..
-            } => formatter
-                .debug_struct("Mqtt")
-                .field("broker_url", &redacted_if_credentialed(broker_url))
-                .field("topic", topic)
-                .field("username", username)
-                .field("password", &"[redacted]")
-                .finish(),
-            Self::Postgres {
-                url,
-                table,
-                username,
-                ..
-            } => formatter
-                .debug_struct("Postgres")
-                .field("url", &redacted_if_credentialed(url))
-                .field("table", table)
-                .field("username", username)
-                .field("password", &"[redacted]")
-                .finish(),
-            Self::Influx {
-                url, bucket, org, ..
-            } => formatter
-                .debug_struct("Influx")
-                .field("url", &redacted_if_credentialed(url))
-                .field("bucket", bucket)
-                .field("org", org)
-                .field("token", &"[redacted]")
-                .finish(),
-        }
-    }
+/// Workspaces saved before feeds took a format carried only the first one there was.
+fn first_feed_format() -> String {
+    crate::decode::catalog()
+        .feeds()
+        .first()
+        .map_or_default(|feed| feed.format.clone())
 }
 
 impl Default for EventOutputTarget {
     fn default() -> Self {
         Self::Webhook {
-            url: String::new(),
+            account: String::new(),
             format: WebhookFormat::Json,
         }
     }
 }
 
 impl EventOutputTarget {
+    /// The account id this output signs in with and the kind that account must be.
+    #[must_use]
+    pub fn account(&self) -> Option<(&str, AccountKind)> {
+        match self {
+            Self::Webhook { account, .. } => Some((account, AccountKind::Webhook)),
+            Self::Matrix { account, .. } => Some((account, AccountKind::Matrix)),
+            Self::Mqtt { account, .. } => Some((account, AccountKind::Mqtt)),
+            Self::Postgres { account, .. } => Some((account, AccountKind::Postgres)),
+            Self::Influx { account, .. } => Some((account, AccountKind::Influx)),
+            Self::Recordings
+            | Self::Desktop
+            | Self::Csv { .. }
+            | Self::Text { .. }
+            | Self::Feed { .. }
+            | Self::Tunnel { .. } => None,
+        }
+    }
+
+    pub const fn account_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Webhook { account, .. }
+            | Self::Matrix { account, .. }
+            | Self::Mqtt { account, .. }
+            | Self::Postgres { account, .. }
+            | Self::Influx { account, .. } => Some(account),
+            Self::Recordings
+            | Self::Desktop
+            | Self::Csv { .. }
+            | Self::Text { .. }
+            | Self::Feed { .. }
+            | Self::Tunnel { .. } => None,
+        }
+    }
+
     #[must_use]
     pub fn accepts(&self) -> KindSet {
         match self {
-            Self::Beast { .. } => KindSet::EMPTY.with(EventKind::Adsb),
-            Self::Tunnel { .. } => KindSet::EMPTY.with(EventKind::BroadcastData),
+            Self::Feed { format, .. } => crate::decode::catalog().feed_kinds(format),
+            Self::Tunnel { .. } => KindSet::EMPTY.with(EventKind::BROADCAST_DATA),
             Self::Recordings => KindSet::with_cap(Capability::Clip),
             Self::Desktop
             | Self::Csv { .. }
+            | Self::Text { .. }
             | Self::Webhook { .. }
             | Self::Matrix { .. }
             | Self::Mqtt { .. }
             | Self::Postgres { .. }
             | Self::Influx { .. } => KindSet::with_cap(Capability::Log),
         }
+    }
+
+    /// Whether this service sends a message a person reads, so a layout can shape it.
+    #[must_use]
+    pub const fn takes_message(&self) -> bool {
+        matches!(
+            self,
+            Self::Desktop
+                | Self::Text { .. }
+                | Self::Webhook { .. }
+                | Self::Matrix { .. }
+                | Self::Mqtt { .. }
+        )
     }
 
     #[must_use]
@@ -190,49 +177,54 @@ impl EventOutputTarget {
 
     #[must_use]
     pub fn configured(&self) -> bool {
+        let filled = |value: &String| !value.trim().is_empty();
         match self {
             Self::Recordings | Self::Desktop => true,
-            Self::Csv { file } => !file.trim().is_empty(),
-            Self::Beast { address, enabled } => *enabled && !address.is_empty(),
+            Self::Csv { file } | Self::Text { file } => filled(file),
+            Self::Feed {
+                address, enabled, ..
+            } => *enabled && !address.is_empty(),
             Self::Tunnel { interface, .. } => !interface.is_empty(),
-            Self::Webhook { url, .. } => !url.trim().is_empty(),
+            Self::Webhook { account, .. } => filled(account),
             Self::Matrix {
-                homeserver_url,
-                room_id,
-                access_token,
-            } => [homeserver_url, room_id, access_token]
-                .into_iter()
-                .all(|value| !value.trim().is_empty()),
-            Self::Mqtt {
-                broker_url, topic, ..
-            } => [broker_url, topic]
-                .into_iter()
-                .all(|value| !value.trim().is_empty()),
-            Self::Postgres {
-                url,
-                table,
-                username,
-                ..
-            } => [url, table, username]
-                .into_iter()
-                .all(|value| !value.trim().is_empty()),
-            Self::Influx { url, bucket, .. } => [url, bucket]
-                .into_iter()
-                .all(|value| !value.trim().is_empty()),
+                account,
+                room_id: place,
+            }
+            | Self::Mqtt {
+                account,
+                topic: place,
+            }
+            | Self::Postgres {
+                account,
+                table: place,
+            }
+            | Self::Influx {
+                account,
+                bucket: place,
+            } => filled(account) && filled(place),
         }
     }
 
     #[must_use]
     pub fn valid(&self) -> bool {
+        if self
+            .account()
+            .is_some_and(|(account, _)| account.chars().count() > MAX_ACCOUNT_LEN)
+        {
+            return false;
+        }
         match self {
-            Self::Recordings | Self::Desktop => true,
-            Self::Csv { file } => file.is_empty() || valid_csv_file(file),
-            Self::Beast { address, .. } => {
-                address.is_empty()
-                    || (address.len() <= crate::MAX_NETWORK_ADDRESS_LEN
-                        && address
-                            .parse::<std::net::SocketAddr>()
-                            .is_ok_and(|address| address.port() != 0))
+            Self::Recordings | Self::Desktop | Self::Webhook { .. } => true,
+            Self::Csv { file } | Self::Text { file } => file.is_empty() || valid_event_file(file),
+            Self::Feed {
+                format, address, ..
+            } => {
+                !format.is_empty()
+                    && (address.is_empty()
+                        || (address.len() <= crate::MAX_NETWORK_ADDRESS_LEN
+                            && address
+                                .parse::<std::net::SocketAddr>()
+                                .is_ok_and(|address| address.port() != 0)))
             }
             Self::Tunnel {
                 interface,
@@ -248,67 +240,12 @@ impl EventOutputTarget {
                     && !address.is_multicast()
                     && !address.is_broadcast()
             }
-            Self::Webhook { url, .. } => valid_https_url(url),
-            Self::Matrix {
-                homeserver_url,
-                room_id,
-                access_token,
-            } => {
-                valid_https_url(homeserver_url)
-                    && room_id.len() <= MAX_MATRIX_ROOM_ID_LEN
-                    && access_token.len() <= MAX_OUTPUT_SECRET_LEN
-            }
-            Self::Mqtt {
-                broker_url,
-                topic,
-                username,
-                password,
-            } => {
-                valid_broker_url(broker_url)
-                    && valid_publish_topic(topic)
-                    && username.len() <= MAX_MQTT_USERNAME_LEN
-                    && password.len() <= MAX_OUTPUT_SECRET_LEN
-            }
-            Self::Postgres {
-                url,
-                table,
-                username,
-                password,
-            } => {
-                valid_postgres_url(url)
-                    && (table.is_empty() || valid_sql_identifier(table))
-                    && username.len() <= MAX_SQL_IDENTIFIER_LEN
-                    && password.len() <= MAX_OUTPUT_SECRET_LEN
-            }
-            Self::Influx {
-                url,
-                bucket,
-                org,
-                token,
-            } => {
-                valid_influx_url(url)
-                    && valid_influx_name(bucket)
-                    && valid_influx_name(org)
-                    && token.len() <= MAX_OUTPUT_SECRET_LEN
-            }
+            Self::Matrix { room_id, .. } => room_id.len() <= MAX_MATRIX_ROOM_ID_LEN,
+            Self::Mqtt { topic, .. } => valid_publish_topic(topic),
+            Self::Postgres { table, .. } => table.is_empty() || valid_sql_identifier(table),
+            Self::Influx { bucket, .. } => valid_influx_name(bucket),
         }
     }
-}
-
-fn valid_https_url(value: &str) -> bool {
-    value.is_empty() || valid_url(value, &["https"])
-}
-
-fn valid_broker_url(value: &str) -> bool {
-    value.is_empty() || valid_url(value, &["mqtt", "mqtts"])
-}
-
-fn valid_postgres_url(value: &str) -> bool {
-    value.is_empty() || valid_url(value, &["postgres", "postgresql"])
-}
-
-fn valid_influx_url(value: &str) -> bool {
-    value.is_empty() || valid_url(value, &["http", "https"])
 }
 
 #[must_use]
@@ -322,9 +259,9 @@ pub fn valid_sql_identifier(value: &str) -> bool {
 }
 
 #[must_use]
-pub fn valid_csv_file(value: &str) -> bool {
+pub fn valid_event_file(value: &str) -> bool {
     let mut chars = value.chars();
-    value.len() <= MAX_CSV_FILE_LEN
+    value.len() <= MAX_EVENT_FILE_LEN
         && chars
             .next()
             .is_some_and(|first| first.is_ascii_alphanumeric())
@@ -332,26 +269,16 @@ pub fn valid_csv_file(value: &str) -> bool {
 }
 
 #[must_use]
-pub fn csv_file_name(file: &str) -> String {
-    if file.to_ascii_lowercase().ends_with(CSV_SUFFIX) {
+pub fn event_file_name(file: &str, suffix: &str) -> String {
+    if file.to_ascii_lowercase().ends_with(suffix) {
         file.to_owned()
     } else {
-        format!("{file}{CSV_SUFFIX}")
+        format!("{file}{suffix}")
     }
 }
 
-fn valid_influx_name(value: &str) -> bool {
+pub(crate) fn valid_influx_name(value: &str) -> bool {
     value.len() <= MAX_INFLUX_NAME_LEN && !value.chars().any(char::is_control)
-}
-
-fn valid_url(value: &str, schemes: &[&str]) -> bool {
-    value.len() <= MAX_OUTPUT_URL_LEN
-        && url::Url::parse(value).is_ok_and(|url| {
-            schemes.contains(&url.scheme())
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-        })
 }
 
 fn valid_publish_topic(value: &str) -> bool {
@@ -360,29 +287,33 @@ fn valid_publish_topic(value: &str) -> bool {
         && !value.starts_with('/')
 }
 
-fn redacted_if_credentialed(value: &str) -> &str {
-    if url::Url::parse(value)
-        .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
-    {
-        "[redacted]"
-    } else {
-        value
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EventOutputNode {
+    pub target: EventOutputTarget,
+    /// The operator's own layout for outputs that send text. Empty keeps the usual one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+impl EventOutputNode {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.target.valid() && crate::message::valid_message(&self.message)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct EventOutputNode {
-    pub target: EventOutputTarget,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct BeastExportStatus {
+pub struct FeedStatus {
     pub node: String,
+    pub format: String,
     pub address: String,
     pub listening: bool,
     pub clients: u32,
     pub frames: u64,
     pub error: Option<String>,
+    /// What the node waits for, never a fault: a wire, a setting or data still to come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -396,38 +327,20 @@ pub struct EventOutputStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::test_kinds;
 
-    fn matrix(homeserver_url: &str, room_id: &str, access_token: &str) -> EventOutputTarget {
-        EventOutputTarget::Matrix {
-            homeserver_url: homeserver_url.to_owned(),
-            room_id: room_id.to_owned(),
-            access_token: access_token.to_owned(),
-        }
-    }
-
-    fn webhook(url: &str) -> EventOutputTarget {
-        EventOutputTarget::Webhook {
-            url: url.to_owned(),
-            format: WebhookFormat::Json,
-        }
-    }
-
-    fn mqtt(broker_url: &str, topic: &str) -> EventOutputTarget {
-        EventOutputTarget::Mqtt {
-            broker_url: broker_url.to_owned(),
-            topic: topic.to_owned(),
-            username: String::new(),
-            password: String::new(),
+    fn feed(address: &str, enabled: bool) -> EventOutputTarget {
+        EventOutputTarget::Feed {
+            format: test_kinds::FEED.to_owned(),
+            address: address.to_owned(),
+            enabled,
         }
     }
 
     #[test]
-    fn beast_requires_an_explicit_listener_and_enable() {
+    fn a_feed_requires_an_explicit_listener_and_enable() {
         for address in ["127.0.0.1:30005", "0.0.0.0:30005", "[::1]:30005"] {
-            let target = EventOutputTarget::Beast {
-                address: address.to_owned(),
-                enabled: true,
-            };
+            let target = feed(address, true);
             assert!(target.valid() && target.configured());
             assert_eq!(
                 serde_json::from_str::<EventOutputTarget>(&serde_json::to_string(&target).unwrap())
@@ -436,21 +349,28 @@ mod tests {
             );
         }
         for address in ["127.0.0.1:0", "localhost", "::1:30005", "host:30005"] {
-            assert!(
-                !EventOutputTarget::Beast {
-                    address: address.to_owned(),
-                    enabled: true
-                }
-                .valid()
-            );
+            assert!(!feed(address, true).valid());
         }
+        assert!(!feed("127.0.0.1:30005", false).configured());
         assert!(
-            !EventOutputTarget::Beast {
+            !EventOutputTarget::Feed {
+                format: String::new(),
                 address: "127.0.0.1:30005".to_owned(),
-                enabled: false
+                enabled: true,
             }
-            .configured()
+            .valid()
         );
+    }
+
+    #[test]
+    fn an_old_beast_entry_loads_as_the_first_feed() {
+        test_kinds::install();
+        let old: EventOutputTarget = serde_json::from_str(
+            r#"{"service":"beast","address":"127.0.0.1:30005","enabled":true}"#,
+        )
+        .expect("old beast entry");
+        assert_eq!(old, feed("127.0.0.1:30005", true));
+        assert_eq!(old.accepts(), KindSet::EMPTY.with(test_kinds::STATION));
     }
 
     #[test]
@@ -480,11 +400,24 @@ mod tests {
         for file in ["../events", "a/b", ".hidden", "a\\b", "a b", "ä"] {
             assert!(!csv(file).valid(), "{file}");
         }
-        assert!(!csv(&"e".repeat(MAX_CSV_FILE_LEN + 1)).valid());
+        assert!(!csv(&"e".repeat(MAX_EVENT_FILE_LEN + 1)).valid());
         let encoded = serde_json::to_string(&csv("events")).expect("encode");
         assert_eq!(encoded, r#"{"service":"csv","file":"events"}"#);
-        assert_eq!(csv_file_name("events"), "events.csv");
-        assert_eq!(csv_file_name("events.CSV"), "events.CSV");
+        assert_eq!(event_file_name("events", CSV_SUFFIX), "events.csv");
+        assert_eq!(event_file_name("events.CSV", CSV_SUFFIX), "events.CSV");
+    }
+
+    #[test]
+    fn a_text_file_shares_the_csv_name_rules() {
+        let text = |file: &str| EventOutputTarget::Text {
+            file: file.to_owned(),
+        };
+        assert!(text("pager").valid() && text("pager").configured());
+        assert!(!text("../pager").valid());
+        assert!(!text("").configured());
+        let encoded = serde_json::to_string(&text("pager")).expect("encode");
+        assert_eq!(encoded, r#"{"service":"text","file":"pager"}"#);
+        assert_eq!(event_file_name("pager", TEXT_SUFFIX), "pager.txt");
     }
 
     #[test]
@@ -510,158 +443,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn matrix_requires_every_credential_before_delivery() {
-        for target in [
-            matrix("", "!radio:example", "secret"),
-            matrix("https://matrix.example", "", "secret"),
-            matrix("https://matrix.example", "!radio:example", ""),
-        ] {
-            assert!(!target.configured());
+    fn signed(service: &str, account: &str, place: &str) -> EventOutputTarget {
+        let (account, place) = (account.to_owned(), place.to_owned());
+        match service {
+            "matrix" => EventOutputTarget::Matrix {
+                account,
+                room_id: place,
+            },
+            "mqtt" => EventOutputTarget::Mqtt {
+                account,
+                topic: place,
+            },
+            "postgres" => EventOutputTarget::Postgres {
+                account,
+                table: place,
+            },
+            _ => EventOutputTarget::Influx {
+                account,
+                bucket: place,
+            },
         }
-        for target in [
-            matrix(
-                "https://matrix.example",
-                &"r".repeat(MAX_MATRIX_ROOM_ID_LEN + 1),
-                "secret",
-            ),
-            matrix(
-                "https://matrix.example",
-                "!radio:example",
-                &"t".repeat(MAX_OUTPUT_SECRET_LEN + 1),
-            ),
-        ] {
-            assert!(!target.valid());
-        }
-        let target = matrix("https://matrix.example", "!radio:example", "secret");
-        assert!(target.configured() && target.valid());
-        assert!(
-            !matrix(
-                "https://matrix-user:matrix-password@matrix.example",
-                "!radio:example",
-                "secret",
-            )
-            .valid()
-        );
     }
 
     #[test]
-    fn a_webhook_takes_any_bounded_https_endpoint() {
-        assert!(EventOutputTarget::default().valid());
+    fn an_output_that_signs_in_needs_its_account_and_its_place() {
+        for (service, place) in [
+            ("matrix", "!radio:example"),
+            ("mqtt", "sdrmm/events"),
+            ("postgres", "sdrmm_events"),
+            ("influx", "radio"),
+        ] {
+            let target = signed(service, "a1", place);
+            assert!(target.valid() && target.configured(), "{service}");
+            assert!(!signed(service, "", place).configured(), "{service}");
+            assert!(!signed(service, " ", place).configured(), "{service}");
+            assert!(!signed(service, "a1", " ").configured(), "{service}");
+            assert!(
+                !signed(service, &"a".repeat(MAX_ACCOUNT_LEN + 1), place).valid(),
+                "{service}"
+            );
+            assert_eq!(
+                serde_json::from_str::<EventOutputTarget>(&serde_json::to_string(&target).unwrap())
+                    .unwrap(),
+                target
+            );
+        }
         assert!(!EventOutputTarget::default().configured());
-        for url in [
-            "https://discord.com/api/webhooks/1/token",
-            "https://discord.com/api/v10/webhooks/1/token",
-            "https://hooks.example.org/services/abc",
-        ] {
-            assert!(webhook(url).valid(), "{url}");
-            assert!(webhook(url).configured(), "{url}");
-        }
-        for url in [
-            "ftp://example.org/hook",
-            "http://example.org/hook",
-            "https://",
-            "https://user:password@example.org/hook",
-        ] {
-            assert!(!webhook(url).valid(), "{url}");
-        }
-        assert!(
-            !webhook(&format!(
-                "https://example.org/{}",
-                "x".repeat(MAX_OUTPUT_URL_LEN)
-            ))
-            .valid()
-        );
-    }
-
-    #[test]
-    fn the_webhook_format_survives_a_round_trip_and_defaults_to_json() {
-        let discord = EventOutputTarget::Webhook {
-            url: "https://discord.com/api/webhooks/1/token".to_owned(),
-            format: WebhookFormat::Discord,
+        let webhook = EventOutputTarget::Webhook {
+            account: "a1".to_owned(),
+            format: WebhookFormat::Json,
         };
-        let encoded = serde_json::to_string(&discord).expect("encode");
-        assert!(encoded.contains(r#""service":"webhook""#));
-        assert!(encoded.contains(r#""format":"discord""#));
+        assert!(webhook.valid() && webhook.configured());
+        assert_eq!(webhook.account(), Some(("a1", AccountKind::Webhook)));
         assert_eq!(
-            serde_json::from_str::<EventOutputTarget>(&encoded).expect("decode"),
-            discord
+            signed("postgres", "a2", "t").account(),
+            Some(("a2", AccountKind::Postgres))
         );
-        assert_eq!(
-            serde_json::from_str::<EventOutputTarget>(r#"{"service":"webhook","url":""}"#)
-                .expect("decode"),
-            EventOutputTarget::default()
-        );
+        assert_eq!(EventOutputTarget::Desktop.account(), None);
     }
 
     #[test]
-    fn mqtt_needs_a_broker_and_a_publishable_topic() {
-        assert!(!mqtt("", "sdrmm/events").configured());
-        assert!(!mqtt("mqtts://broker.example", "").configured());
-        let target = mqtt("mqtts://broker.example:8883", "sdrmm/events");
-        assert!(target.configured() && target.valid());
-        assert!(mqtt("mqtt://127.0.0.1:1883", "sdrmm/events").valid());
-        for broker_url in [
-            "https://broker.example",
-            "mqtt://user:password@broker.example",
-            "mqtts://",
-        ] {
-            assert!(!mqtt(broker_url, "sdrmm/events").valid(), "{broker_url}");
-        }
+    fn each_place_keeps_its_own_rules() {
+        assert!(!signed("matrix", "a", &"r".repeat(MAX_MATRIX_ROOM_ID_LEN + 1)).valid());
         for topic in ["sdrmm/+/events", "sdrmm/#", "/sdrmm/events"] {
-            assert!(!mqtt("mqtts://broker.example", topic).valid(), "{topic}");
+            assert!(!signed("mqtt", "a", topic).valid(), "{topic}");
         }
-        assert!(
-            !mqtt(
-                "mqtts://broker.example",
-                &"t".repeat(MAX_MQTT_TOPIC_LEN + 1),
-            )
-            .valid()
-        );
-        assert!(
-            !EventOutputTarget::Mqtt {
-                broker_url: "mqtts://broker.example".to_owned(),
-                topic: "sdrmm/events".to_owned(),
-                username: "radio".to_owned(),
-                password: "p".repeat(MAX_OUTPUT_SECRET_LEN + 1),
-            }
-            .valid()
-        );
-    }
-
-    fn postgres(url: &str, table: &str, username: &str) -> EventOutputTarget {
-        EventOutputTarget::Postgres {
-            url: url.to_owned(),
-            table: table.to_owned(),
-            username: username.to_owned(),
-            password: String::new(),
-        }
-    }
-
-    fn influx(url: &str, bucket: &str) -> EventOutputTarget {
-        EventOutputTarget::Influx {
-            url: url.to_owned(),
-            bucket: bucket.to_owned(),
-            org: String::new(),
-            token: String::new(),
-        }
-    }
-
-    #[test]
-    fn postgres_needs_a_server_a_plain_table_and_a_user() {
-        let target = postgres("postgres://db.example:5432/radio", "sdrmm_events", "radio");
-        assert!(target.valid() && target.configured());
-        assert!(postgres("postgresql://127.0.0.1/radio?sslmode=require", "t", "radio").valid());
-        assert!(!postgres("", "sdrmm_events", "radio").configured());
-        assert!(!postgres("postgres://db.example/radio", "", "radio").configured());
-        assert!(!postgres("postgres://db.example/radio", "sdrmm_events", "").configured());
-        for url in [
-            "https://db.example/radio",
-            "postgres://radio:secret@db.example/radio",
-            "postgres://",
-        ] {
-            assert!(!postgres(url, "sdrmm_events", "radio").valid(), "{url}");
-        }
+        assert!(!signed("mqtt", "a", &"t".repeat(MAX_MQTT_TOPIC_LEN + 1)).valid());
         for table in [
             "Events",
             "1events",
@@ -669,124 +516,43 @@ mod tests {
             "public.events",
             "\"events\"",
         ] {
-            assert!(
-                !postgres("postgres://db.example/radio", table, "radio").valid(),
-                "{table}"
-            );
+            assert!(!signed("postgres", "a", table).valid(), "{table}");
         }
-        assert!(
-            !postgres(
-                "postgres://db.example/radio",
-                &"t".repeat(MAX_SQL_IDENTIFIER_LEN + 1),
-                "radio"
-            )
-            .valid()
+        assert!(!signed("postgres", "a", &"t".repeat(MAX_SQL_IDENTIFIER_LEN + 1)).valid());
+        assert!(!signed("influx", "a", "ra\ndio").valid());
+        assert!(!signed("influx", "a", &"b".repeat(MAX_INFLUX_NAME_LEN + 1)).valid());
+    }
+
+    #[test]
+    fn the_webhook_format_survives_a_round_trip_and_defaults_to_json() {
+        let discord = EventOutputTarget::Webhook {
+            account: "a1".to_owned(),
+            format: WebhookFormat::Discord,
+        };
+        let encoded = serde_json::to_string(&discord).expect("encode");
+        assert_eq!(
+            encoded,
+            r#"{"service":"webhook","account":"a1","format":"discord"}"#
         );
         assert_eq!(
-            serde_json::from_str::<EventOutputTarget>(&serde_json::to_string(&target).unwrap())
-                .unwrap(),
-            target
+            serde_json::from_str::<EventOutputTarget>(&encoded).expect("decode"),
+            discord
+        );
+        assert_eq!(
+            serde_json::from_str::<EventOutputTarget>(r#"{"service":"webhook"}"#).expect("decode"),
+            EventOutputTarget::default()
         );
     }
 
     #[test]
-    fn influx_needs_a_server_and_a_bucket() {
-        let target = influx("http://127.0.0.1:8086", "radio");
-        assert!(target.valid() && target.configured());
-        assert!(influx("https://influx.example", "radio").valid());
-        assert!(!influx("", "radio").configured());
-        assert!(!influx("http://127.0.0.1:8086", "").configured());
-        for url in [
-            "influx://127.0.0.1",
-            "https://user:secret@influx.example",
-            "https://",
-        ] {
-            assert!(!influx(url, "radio").valid(), "{url}");
-        }
-        assert!(!influx("https://influx.example", "ra\ndio").valid());
-        assert!(
-            !influx(
-                "https://influx.example",
-                &"b".repeat(MAX_INFLUX_NAME_LEN + 1)
-            )
-            .valid()
-        );
-        assert!(
-            !EventOutputTarget::Influx {
-                url: "https://influx.example".to_owned(),
-                bucket: "radio".to_owned(),
-                org: String::new(),
-                token: "t".repeat(MAX_OUTPUT_SECRET_LEN + 1),
-            }
-            .valid()
-        );
-    }
-
-    #[test]
-    fn debug_output_redacts_credentials() {
-        let webhook_secret = "webhook-secret";
-        let target = webhook(&format!("https://hooks.example/{webhook_secret}"));
-        let debug = format!("{target:?}");
-        assert!(debug.contains("Webhook"));
-        assert!(debug.contains("[redacted]"));
-        assert!(!debug.contains(webhook_secret));
-
-        let matrix_secret = "matrix-secret";
-        let target = matrix(
-            "https://matrix.example",
-            "!radio:matrix.example",
-            matrix_secret,
-        );
-        let debug = format!("{target:?}");
-        assert!(debug.contains("Matrix"));
-        assert!(debug.contains("https://matrix.example"));
-        assert!(debug.contains("!radio:matrix.example"));
-        assert!(!debug.contains(matrix_secret));
-
-        let user = "matrix-user";
-        let password = "matrix-password";
-        let target = matrix(
-            &format!("https://{user}:{password}@matrix.example"),
-            "!radio:matrix.example",
-            "matrix-secret",
-        );
-        let debug = format!("{target:?}");
-        assert!(!debug.contains(user));
-        assert!(!debug.contains(password));
-        assert!(debug.contains("homeserver_url: \"[redacted]\""));
-
-        let broker_secret = "broker-secret";
-        let target = EventOutputTarget::Mqtt {
-            broker_url: "mqtts://broker.example".to_owned(),
-            topic: "sdrmm/events".to_owned(),
-            username: "radio".to_owned(),
-            password: broker_secret.to_owned(),
-        };
-        let debug = format!("{target:?}");
-        assert!(debug.contains("mqtts://broker.example"));
-        assert!(debug.contains("sdrmm/events"));
-        assert!(!debug.contains(broker_secret));
-
-        let database_secret = "database-secret";
-        let target = EventOutputTarget::Postgres {
-            url: "postgres://db.example/radio".to_owned(),
-            table: "sdrmm_events".to_owned(),
-            username: "radio".to_owned(),
-            password: database_secret.to_owned(),
-        };
-        let debug = format!("{target:?}");
-        assert!(debug.contains("postgres://db.example/radio"));
-        assert!(!debug.contains(database_secret));
-
-        let token = "influx-token";
-        let target = EventOutputTarget::Influx {
-            url: "https://influx.example".to_owned(),
-            bucket: "radio".to_owned(),
-            org: "home".to_owned(),
-            token: token.to_owned(),
-        };
-        let debug = format!("{target:?}");
-        assert!(debug.contains("radio"));
-        assert!(!debug.contains(token));
+    fn an_old_target_with_its_login_inline_loads_without_an_account() {
+        let old: EventOutputTarget = serde_json::from_str(
+            r#"{"service":"matrix","homeserver_url":"https://m.example","room_id":"!r:m","access_token":"hunter2"}"#,
+        )
+        .expect("old target");
+        assert_eq!(old, signed("matrix", "", "!r:m"));
+        assert!(!old.configured());
+        let encoded = serde_json::to_string(&old).expect("encode");
+        assert!(!encoded.contains("hunter2"), "{encoded}");
     }
 }

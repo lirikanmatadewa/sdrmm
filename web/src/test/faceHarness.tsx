@@ -3,14 +3,19 @@ import { ReactFlowProvider } from "@xyflow/react";
 import type { ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { type Workspace, WorkspaceProvider } from "../canvas/context";
+import { InlineInspector } from "../canvas/inspector";
 import type {
+  ChannelDescriptor,
   ChannelInfo,
   DeviceSet,
+  EncoderDescriptor,
   NodeProblem,
+  NodeStream,
   PatchCatalog,
   PatchGraph,
   PatchNode,
   ResolvedPatch,
+  TrunkSystemStatus,
 } from "../lib/types";
 import { SdrSocket } from "../lib/ws";
 import { CATALOG } from "./catalog";
@@ -22,9 +27,15 @@ export interface FaceHarness {
   channels?: ReadonlyMap<string, ChannelInfo>;
   owners?: ReadonlyMap<string, string>;
   catalog?: PatchCatalog;
+  channelTypes?: readonly ChannelDescriptor[];
+  encoderTypes?: readonly EncoderDescriptor[];
   resolved?: ResolvedPatch | null;
   problems?: readonly NodeProblem[];
   selected?: string | null;
+  trunks?: readonly TrunkSystemStatus[];
+  nodeStreams?: readonly NodeStream[];
+  /** Draws the face as inspected, its inspector content in place. */
+  inspected?: boolean;
 }
 
 const NO_DEVICES: ReadonlyMap<string, DeviceSet> = new Map();
@@ -34,20 +45,23 @@ export function stubWorkspace(harness: FaceHarness): Workspace {
   const resolved =
     harness.resolved === undefined ? resolvedBy(harness.graph, devices) : harness.resolved;
   return {
+    id: 1,
     socket: new SdrSocket(),
     graph: harness.graph,
     rack: {},
     settings: {},
     context: {
       catalog: harness.catalog ?? CATALOG,
-      channelTypes: [],
+      channelTypes: harness.channelTypes ?? [],
+      encoderTypes: harness.encoderTypes ?? [],
       resolved,
       bound: devices,
     },
     resolved,
     problems: harness.problems ?? [],
     deviceSets: [...devices.values()],
-    trunks: [],
+    trunks: harness.trunks ?? [],
+    nodeStreams: harness.nodeStreams ?? [],
     devices,
     channels: harness.channels ?? new Map(),
     owners: harness.owners ?? new Map(),
@@ -56,6 +70,9 @@ export function stubWorkspace(harness: FaceHarness): Workspace {
     select: () => {},
     expanded: null,
     expand: () => {},
+    inspected: null,
+    inspect: () => {},
+    talking: false,
     edit: () => {},
     editSettings: () => {},
     apply: () => {},
@@ -71,8 +88,15 @@ export function renderFace(
   return renderToStaticMarkup(
     <QueryClientProvider client={queryClient}>
       <ReactFlowProvider>
-        <WorkspaceProvider value={stubWorkspace(harness)}>
-          <Face node={node} />
+        <WorkspaceProvider
+          value={{
+            ...stubWorkspace(harness),
+            inspected: harness.inspected === true ? node.id : null,
+          }}
+        >
+          <InlineInspector>
+            <Face node={node} />
+          </InlineInspector>
         </WorkspaceProvider>
       </ReactFlowProvider>
     </QueryClientProvider>,

@@ -40,6 +40,7 @@ export function buildBundle(input: BundleInput): string {
   const sections = [
     environmentSection(input),
     doctorSection(input.diagnostics),
+    faultsSection(input.diagnostics),
     workspaceSection(input.workspace),
     serverLogSection(input.diagnostics),
     clientLogSection(input.events, input.droppedEvents),
@@ -50,7 +51,7 @@ export function buildBundle(input: BundleInput): string {
 function environmentSection(input: BundleInput): string {
   const doctor = input.diagnostics?.doctor;
   const rows: [string, string][] = [
-    ["SDR--", input.version || "unknown"],
+    ["SDRmm", input.version || "unknown"],
     ["Platform", doctor?.platform ?? "unknown"],
     ["Browser", input.userAgent || "unknown"],
     ["Collected", input.diagnostics?.generated_at ?? new Date().toISOString()],
@@ -69,6 +70,15 @@ function doctorSection(diagnostics: DiagnosticsReport | null): string | null {
     return `- **${check.status.toUpperCase()}** ${check.name}: ${check.detail}${hint}`;
   });
   return `### Diagnostics\n\n${lines.join("\n")}`;
+}
+
+function faultsSection(diagnostics: DiagnosticsReport | null): string | null {
+  const faults = diagnostics?.faults ?? [];
+  if (faults.length === 0) {
+    return null;
+  }
+  const lines = faults.map((fault) => `- **${fault.part}** ×${fault.count}: ${fault.last}`);
+  return `### Crashes\n\n${lines.join("\n")}`;
 }
 
 function workspaceSection(workspace: WorkspaceFacts | null): string | null {

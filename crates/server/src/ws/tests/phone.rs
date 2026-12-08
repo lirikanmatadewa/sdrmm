@@ -1,6 +1,8 @@
 use sdrmm_wire::{
     Attitude, GpsNode, HeadingSource, NodeBody, PatchNode, Position, PositionSource,
     SurfaceRefusal, WorkspaceSnapshot,
+    phone::{PHONE_NOT_PAIRED, PHONE_OFFLINE},
+    position::WAITING_FOR_FIX,
 };
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest,
@@ -85,6 +87,7 @@ fn pose(latitude: f64) -> PositionFix {
         speed_mps: None,
         track_deg: None,
         time: "2026-09-28T12:00:00Z".to_owned(),
+        time_synced: false,
         attitude: Attitude {
             heading_deg: Some(87.5),
             heading_accuracy_deg: Some(6.0),
@@ -100,6 +103,7 @@ async fn position_of(ws: &mut WsClient, node: &str) -> (Option<PositionFix>, Opt
             node: changed,
             fix,
             error,
+            ..
         } = next_event(ws).await
             && changed == node
         {
@@ -156,7 +160,8 @@ async fn a_phone_socket_gets_only_phone_events() {
         ServerEvent::PositionChanged {
             node: "car".to_owned(),
             fix: None,
-            error: Some("phone offline".to_owned()),
+            error: Some(PHONE_OFFLINE.to_owned()),
+            waiting: None,
         },
         ServerEvent::Error {
             message: "x".to_owned(),
@@ -294,7 +299,8 @@ async fn revoke_closes_the_phone_socket() {
     let waiting = ServerEvent::PositionChanged {
         node: "car".to_owned(),
         fix: None,
-        error: Some("waiting for a position fix".to_owned()),
+        error: None,
+        waiting: Some(WAITING_FOR_FIX.to_owned()),
     };
     wait_until(|| state.gps.snapshot().contains(&waiting)).await;
     let revoking = state.clone();
@@ -307,7 +313,8 @@ async fn revoke_closes_the_phone_socket() {
     let offline = ServerEvent::PositionChanged {
         node: "car".to_owned(),
         fix: None,
-        error: Some("phone not paired".to_owned()),
+        error: Some(PHONE_NOT_PAIRED.to_owned()),
+        waiting: None,
     };
     wait_until(|| state.gps.snapshot().contains(&offline)).await;
     assert!(!state.phones.online(&paired.phone.id));
@@ -382,6 +389,30 @@ async fn a_phone_socket_moves_its_gps_node() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_an_hour_behind_finds_the_servers_time() {
+    const HOUR_US: i64 = 3_600_000_000;
+    let phone_us = || jiff::Timestamp::now().as_microsecond() - HOUR_US;
+    let (addr, state) = serve_phones(test_engine()).await;
+    let paired = pair_one(&state.phones);
+    let mut ws = dial_phone(addr, &paired.token).await;
+    hello(&mut ws).await;
+    let sent_us = phone_us();
+    send(&mut ws, &ClientCommand::SyncClock { sent_us }).await;
+    let reply = loop {
+        if let ServerEvent::ClockSync(reply) = next_event(&mut ws).await {
+            break reply;
+        }
+    };
+    let sample = reply.sample(phone_us()).expect("one exchange");
+    assert_eq!(reply.sent_us, sent_us);
+    assert!(reply.received_us >= sent_us + HOUR_US, "{reply:?}");
+    assert!(
+        (sample.offset_us() - HOUR_US).abs() <= sample.delay_us() / 2 + 1,
+        "{sample:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pose_rate_is_limited_per_connection() {
     let (addr, state) = serve_phones(test_engine()).await;
     let paired = pair_one(&state.phones);
@@ -419,29 +450,43 @@ async fn a_closed_phone_socket_makes_its_nodes_offline() {
     let paired = pair_one(&state.phones);
     let id = paired.phone.id.clone();
     bind_gps(&state, "car", &id);
-    let error = |state: &AppState| {
+    let standing = |state: &AppState| {
         state
             .gps
             .snapshot()
             .into_iter()
             .find_map(|event| match event {
-                ServerEvent::PositionChanged { error, .. } => error,
+                ServerEvent::PositionChanged { error, waiting, .. } => error.or(waiting),
                 _ => None,
             })
     };
-    assert_eq!(error(&state).as_deref(), Some("phone offline"));
+    assert_eq!(standing(&state).as_deref(), Some(PHONE_OFFLINE));
     let mut first = dial_phone(addr, &paired.token).await;
     hello(&mut first).await;
     let mut second = dial_phone(addr, &paired.token).await;
     hello(&mut second).await;
-    wait_until(|| error(&state).as_deref() == Some("waiting for a position fix")).await;
+    wait_until(|| standing(&state).as_deref() == Some(WAITING_FOR_FIX)).await;
     first.close(None).await.expect("close");
     drop(first);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(state.phones.online(&id));
-    assert_eq!(error(&state).as_deref(), Some("waiting for a position fix"));
+    assert_eq!(standing(&state).as_deref(), Some(WAITING_FOR_FIX));
     second.close(None).await.expect("close");
     drop(second);
-    wait_until(|| error(&state).as_deref() == Some("phone offline")).await;
+    wait_until(|| standing(&state).as_deref() == Some(PHONE_OFFLINE)).await;
     assert!(!state.phones.online(&id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_link_dropped_without_leaving_still_takes_the_phone_offline() {
+    let store = Arc::new(crate::Store::open(None).expect("in-memory store"));
+    let state = AppState::new(test_engine(), store);
+    let paired = pair_one(&state.phones);
+    let id = paired.phone.id.clone();
+    let link = PhoneLink::join(&state, &Identity::Phone(id.clone()))
+        .await
+        .expect("a phone joins");
+    assert!(state.phones.online(&id));
+    drop(link);
+    wait_until(|| !state.phones.online(&id)).await;
 }

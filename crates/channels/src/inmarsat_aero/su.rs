@@ -1,10 +1,13 @@
-use sdrmm_dsp::crc16_x25;
+use sdrmm_decoder::Tally;
+use sdrmm_dsp::{Pending, crc16_x25};
 use serde_json::{Value, json};
 
 use super::acars_block::{self, AcarsBlock};
 
 pub(super) const SU_LEN: usize = 12;
-const PENDING_MAX_AGE: u32 = 10;
+/// Signal units an ISU waits for its next SSU before it counts as lost.
+const PENDING_MAX_AGE: u64 = 9;
+const MAX_PENDING: usize = 16;
 const ISU: u8 = 0x71;
 const SSU_MASK: u8 = 0xC0;
 const RECEIVE_BASE_MHZ: f64 = 1510.0;
@@ -31,41 +34,57 @@ pub(super) struct AeroUserData {
     pub data: Vec<u8>,
 }
 
+/// The queue and reference numbers that tie an ISU to its SSUs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Reference {
+    qno: u8,
+    refno: u8,
+}
+
 struct PendingIsu {
     aes_id: u32,
     ges_id: u8,
-    qno: u8,
-    refno: u8,
     seq_remaining: u8,
     last_ssu_octets: u8,
     data: Vec<u8>,
-    age: u32,
 }
 
 impl PendingIsu {
-    fn finish(self) -> AeroUserData {
+    fn finish(self, reference: Reference) -> AeroUserData {
         AeroUserData {
             aes_id: format!("{:06X}", self.aes_id),
             ges_id: self.ges_id,
-            qno: self.qno,
-            refno: self.refno,
+            qno: reference.qno,
+            refno: reference.refno,
             data: self.data,
         }
     }
 }
 
-#[derive(Default)]
 pub(super) struct Reassembler {
-    pending: Vec<PendingIsu>,
+    pending: Pending<Reference, PendingIsu>,
+    /// Signal units seen, the clock an ISU ages by while it waits for its SSUs.
+    units: u64,
+    /// Messages whose SSUs never all came, since the decoder last booked them.
+    pub(super) lost: Tally,
+}
+
+impl Default for Reassembler {
+    fn default() -> Self {
+        Self {
+            pending: Pending::idle(MAX_PENDING, PENDING_MAX_AGE),
+            units: 0,
+            lost: Tally::default(),
+        }
+    }
 }
 
 impl Reassembler {
     pub(super) fn push(&mut self, su: &[u8]) -> Option<AeroUserData> {
         let kind = *su.first()?;
-        for pending in &mut self.pending {
-            pending.age += 1;
-        }
-        self.pending.retain(|pending| pending.age < PENDING_MAX_AGE);
+        self.units += 1;
+        let lost = &mut self.lost;
+        self.pending.expire(self.units, |_, _, _| lost.reject(1));
         if kind == ISU {
             return self.start(su);
         }
@@ -76,40 +95,44 @@ impl Reassembler {
     }
 
     fn start(&mut self, su: &[u8]) -> Option<AeroUserData> {
+        let reference = Reference {
+            qno: su[5] >> 4,
+            refno: su[5] & 0x0F,
+        };
         let isu = PendingIsu {
             aes_id: u32::from_be_bytes([0, su[1], su[2], su[3]]),
             ges_id: su[4],
-            qno: su[5] >> 4,
-            refno: su[5] & 0x0F,
             seq_remaining: su[6] & 0x3F,
             last_ssu_octets: (su[7] >> 4) & 0x0F,
             data: su[8..10].to_vec(),
-            age: 0,
         };
         if isu.seq_remaining == 0 {
-            return Some(isu.finish());
+            return Some(isu.finish(reference));
         }
-        self.pending.push(isu);
+        let lost = &mut self.lost;
+        self.pending
+            .insert(reference, isu, self.units, |_, _, _| lost.reject(1));
         None
     }
 
     fn extend(&mut self, su: &[u8]) -> Option<AeroUserData> {
         let seq = su[0] & 0x3F;
-        let qno = su[1] >> 4;
-        let refno = su[1] & 0x0F;
-        let index = self.pending.iter().position(|pending| {
-            pending.seq_remaining == seq + 1 && pending.qno == qno && pending.refno == refno
+        let wanted = Reference {
+            qno: su[1] >> 4,
+            refno: su[1] & 0x0F,
+        };
+        let mut pending = self.pending.find(self.units, |reference, pending| {
+            *reference == wanted && pending.seq_remaining == seq + 1
         })?;
-        let pending = &mut self.pending[index];
         pending.seq_remaining = seq;
-        pending.age = 0;
-        if seq == 0 {
-            let take = usize::from(pending.last_ssu_octets.min(8));
-            pending.data.extend_from_slice(&su[2..2 + take]);
-            return Some(self.pending.swap_remove(index).finish());
+        if seq > 0 {
+            pending.data.extend_from_slice(&su[2..10]);
+            return None;
         }
-        pending.data.extend_from_slice(&su[2..10]);
-        None
+        let take = usize::from(pending.last_ssu_octets.min(8));
+        pending.data.extend_from_slice(&su[2..2 + take]);
+        let (reference, isu) = pending.take();
+        Some(isu.finish(reference))
     }
 }
 
@@ -289,7 +312,7 @@ fn smc_channels(su: &[u8]) -> Value {
         2 => ["rsmc2_tx", "rsmc3_tx", "rsmc4_tx"],
         _ => ["rsmc5_tx", "rsmc6_tx", "rsmc7_tx"],
     };
-    let first_return = if lsu <= 1 { 1 } else { 0 };
+    let first_return = usize::from(lsu <= 1);
     for frequency in &mut frequencies[first_return..] {
         *frequency += RETURN_OFFSET_MHZ;
     }
@@ -411,10 +434,10 @@ mod tests {
     #[test]
     fn c_assignment_parses_frequencies() {
         let mut su10 = with_addressing(0x32, [0xAB, 0xCD, 0xEF], 0x44);
-        su10[6] = 0x80 | (4000u16 >> 8) as u8;
-        su10[7] = (4000u16 & 0xFF) as u8;
-        su10[8] = (2000u16 >> 8) as u8;
-        su10[9] = (2000u16 & 0xFF) as u8;
+        let [receive_hi, receive_lo] = 4000u16.to_be_bytes();
+        su10[6] = 0x80 | receive_hi;
+        su10[7] = receive_lo;
+        su10[8..10].copy_from_slice(&2000u16.to_be_bytes());
         let value = parse_p_su(&su_with_crc(su10)).expect("parses");
         assert_eq!(value["service"], "flight-safety");
         assert_eq!(value["aes_id"], "ABCDEF");
@@ -452,10 +475,10 @@ mod tests {
     #[test]
     fn call_announcement_parses_channel_pair() {
         let mut su10 = with_addressing(0x21, [0xAB, 0xCD, 0xEF], 0x44);
-        su10[6] = 0x80 | (4000u16 >> 8) as u8;
-        su10[7] = (4000u16 & 0xFF) as u8;
-        su10[8] = (2000u16 >> 8) as u8;
-        su10[9] = (2000u16 & 0xFF) as u8;
+        let [receive_hi, receive_lo] = 4000u16.to_be_bytes();
+        su10[6] = 0x80 | receive_hi;
+        su10[7] = receive_lo;
+        su10[8..10].copy_from_slice(&2000u16.to_be_bytes());
         let value = parse_p_su(&su_with_crc(su10)).expect("parses");
         assert_eq!(value["su_type"], "call-announcement");
         assert_eq!(value["receive_mhz"], 4000.0 * 0.0025 + 1510.0);
@@ -590,6 +613,25 @@ mod tests {
         assert_eq!(user.aes_id, "A1B2C3");
         assert_eq!(user.ges_id, 0x44);
         assert_eq!(user.data, payload);
+    }
+
+    #[test]
+    fn an_isu_whose_ssus_never_came_is_booked_lost() {
+        let payload: Vec<u8> = (0..27).collect();
+        let units = build_isu_chain(0xA1B2C3, 0x44, 2, 5, &payload);
+        let mut reassembler = Reassembler::default();
+        assert!(reassembler.push(&units[0]).is_none());
+        for _ in 0..PENDING_MAX_AGE {
+            assert!(reassembler.push(&fill_su()).is_none());
+        }
+        assert!(reassembler.lost.is_empty());
+        assert!(reassembler.push(&fill_su()).is_none());
+        assert_eq!(reassembler.lost.rejected(), 1);
+        assert!(
+            units[1..]
+                .iter()
+                .all(|unit| reassembler.push(unit).is_none())
+        );
     }
 
     #[test]

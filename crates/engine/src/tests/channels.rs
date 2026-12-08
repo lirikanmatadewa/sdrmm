@@ -1,3 +1,5 @@
+use sdrmm_channels::AdsbMessage;
+
 use super::*;
 
 #[tokio::test]
@@ -36,7 +38,7 @@ async fn live_position_survives_a_channel_rate_rebuild() {
     let mut registry = DeviceRegistry::new();
     registry.register(VIRTUAL_PRIORITY, Box::new(AdsbTestDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("test-adsb:surface").unwrap();
+    let ds = engine.create_device_set("airspy:surface").unwrap();
     let ch = engine
         .add_channel(
             ds,
@@ -44,8 +46,9 @@ async fn live_position_survives_a_channel_rate_rebuild() {
             ChannelSettings {
                 frequency_hz: ADSB_CENTER_HZ,
                 squelch: sdrmm_wire::Squelch::Off,
-                params: ChannelParams::Adsb(AdsbParams::default()),
+                params: ChannelParams::new("adsb", &AdsbParams::default()).expect("adsb settings"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .unwrap();
@@ -57,6 +60,7 @@ async fn live_position_survives_a_channel_rate_rebuild() {
         speed_mps: Some(12.0),
         track_deg: Some(90.0),
         time: "2026-08-14T12:00:00Z".to_owned(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude::default(),
     };
     engine
@@ -70,12 +74,17 @@ async fn live_position_survives_a_channel_rate_rebuild() {
             ChannelSettings {
                 frequency_hz: ADSB_CENTER_HZ,
                 squelch: sdrmm_wire::Squelch::Off,
-                params: ChannelParams::Adsb(AdsbParams {
-                    crc_fix: false,
-                    ref_lat: Some(0.0),
-                    ref_lon: Some(0.0),
-                }),
+                params: ChannelParams::new(
+                    "adsb",
+                    &AdsbParams {
+                        crc_fix: false,
+                        ref_lat: Some(0.0),
+                        ref_lon: Some(0.0),
+                    },
+                )
+                .expect("adsb settings"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .unwrap();
@@ -103,16 +112,21 @@ async fn live_position_survives_a_channel_rate_rebuild() {
     let record = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let record = decoded.recv().await.expect("decoded stream");
-            if matches!(&record.event, DecoderEvent::Adsb(message) if message.lat.is_some()) {
+            if record
+                .event
+                .read::<AdsbMessage>()
+                .is_some_and(|message| message.lat.is_some())
+            {
                 break record;
             }
         }
     })
     .await
     .expect("post-rebuild local position");
-    let DecoderEvent::Adsb(message) = record.event else {
-        unreachable!()
-    };
+    let message = record
+        .event
+        .read::<AdsbMessage>()
+        .expect("an ADS-B message");
     assert!((message.lat.expect("latitude") - fix.latitude).abs() < 0.01);
     assert!((message.lon.expect("longitude") - fix.longitude).abs() < 0.01);
     engine.remove_device_set(ds).unwrap();
@@ -180,11 +194,13 @@ async fn a_channel_with_no_audio_refuses_a_blanker() {
     let settings = ChannelSettings {
         frequency_hz: TEST_CENTER_HZ,
         squelch: sdrmm_wire::Squelch::Off,
-        params: ChannelParams::Pocsag(sdrmm_wire::PocsagParams::default()),
+        params: ChannelParams::new("pocsag", &sdrmm_channels::PocsagParams::default())
+            .expect("pocsag settings"),
         blanker: sdrmm_wire::NoiseBlankerSettings {
             enabled: true,
             threshold: 5.0,
         },
+        if_filter: Default::default(),
     };
     let err = engine.add_channel(ds, 0, settings).unwrap_err();
     assert!(err.is_bad_request(), "expected bad request, got {err}");
@@ -206,6 +222,49 @@ async fn patching_the_blanker_reaches_the_running_channel() {
     engine.patch_channel(ds, ch, patched.clone()).unwrap();
     let live = &engine.snapshot().device_sets[0].channels[0].settings;
     assert_eq!(live.blanker, patched.blanker);
+    engine.remove_device_set(ds).unwrap();
+}
+
+fn settled_level_db(engine: &Engine, ds: u32, ch: u32, until: impl Fn(f32) -> bool) -> f32 {
+    let mut level_db = f32::NEG_INFINITY;
+    for _ in 0..300 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if let Some(level) = engine.channel_levels(ds).iter().find(|l| l.channel == ch) {
+            level_db = level.level_db;
+            if until(level_db) {
+                break;
+            }
+        }
+    }
+    level_db
+}
+
+#[tokio::test]
+async fn patching_the_if_filter_reaches_the_running_channel() {
+    let engine = virtual_engine();
+    let ds = engine.create_device_set("virtual:band").unwrap();
+    let open = nfm_settings(sdrmm_device_virtual::NFM_CARRIER_OFFSET_HZ);
+    let ch = engine.add_channel(ds, 0, open.clone()).unwrap();
+    let carrier_db = settled_level_db(&engine, ds, ch, |db| db > -30.0);
+    assert!(
+        carrier_db > -30.0,
+        "the carrier never showed: {carrier_db} dB"
+    );
+    let shaped = ChannelSettings {
+        if_filter: sdrmm_wire::IfFilter {
+            enabled: true,
+            low_hz: Some(4_000.0),
+            high_hz: Some(6_000.0),
+            notches: Vec::new(),
+        },
+        ..open
+    };
+    engine.patch_channel(ds, ch, shaped).unwrap();
+    let cut_db = settled_level_db(&engine, ds, ch, |db| db < carrier_db - 15.0);
+    assert!(
+        cut_db < carrier_db - 15.0,
+        "IF edges left the carrier at {cut_db} dB against {carrier_db} dB"
+    );
     engine.remove_device_set(ds).unwrap();
 }
 
@@ -239,7 +298,7 @@ async fn a_route_through_audio_fx_carries_the_channel_audio() {
         )
         .unwrap();
     let route = sdrmm_wire::AudioRoute {
-        fx: vec!["fx".to_owned()],
+        fx: Some("fx".to_owned()),
         ..sdrmm_wire::AudioRoute::channel(ds, ch)
     };
     let mut rx = engine.subscribe_route_pcm(&route).unwrap();
@@ -249,7 +308,7 @@ async fn a_route_through_audio_fx_carries_the_channel_audio() {
         .expect("the route stays open");
     assert_eq!(block.channels, 1);
     let unknown = sdrmm_wire::AudioRoute {
-        fx: vec!["ghost".to_owned()],
+        fx: Some("ghost".to_owned()),
         ..sdrmm_wire::AudioRoute::channel(ds, ch)
     };
     assert!(engine.subscribe_route_pcm(&unknown).is_err());
@@ -337,7 +396,7 @@ async fn ring_overrun_surfaces_in_state_and_emits_event() {
     registry.register(50, Box::new(FloodingDriver));
     let engine = Engine::with_registry(registry, None);
     let mut events = engine.subscribe_events();
-    let ds = engine.create_device_set("mock:flood").unwrap();
+    let ds = engine.create_device_set("rtlsdr:flood").unwrap();
 
     let snap = engine.snapshot();
     assert!(
@@ -396,6 +455,7 @@ fn device_reported_gaps_reach_the_drop_badge_without_ring_overflow() {
                 capabilities: empty_capabilities(),
                 settings: mock_settings(),
             })),
+            sdrmm_wire::RadioUse::Receive,
         )
         .expect("start gapped radio");
     assert_eq!(engine.snapshot().device_sets[0].overruns, 123);
@@ -490,4 +550,69 @@ async fn a_channel_keeps_the_node_it_was_opened_for_through_a_retune() {
     engine.add_channel(ds, 0, nfm_settings(0.0)).unwrap();
     assert_eq!(engine.snapshot().device_sets[0].channels[1].node, None);
     engine.remove_device_set(ds).unwrap();
+}
+
+fn faces_of(engine: &Engine, wanted: &str) -> usize {
+    engine
+        .channel_statuses()
+        .iter()
+        .filter(|event| matches!(event, ServerEvent::ChannelStatus { node, .. } if node == wanted))
+        .count()
+}
+
+#[tokio::test]
+async fn a_decoder_face_waits_for_late_clients_until_its_channel_goes() {
+    let engine = virtual_engine();
+    let ds = engine.create_device_set("virtual:band").unwrap();
+    let settings = ChannelSettings {
+        params: ChannelParams::new("ssb", &SsbParams::default()).expect("ssb settings"),
+        ..nfm_settings(0.0)
+    };
+    let ch = engine
+        .add_channel_for(ds, 0, settings, Some("voice"))
+        .unwrap();
+    engine.tell_face((ds, ch), "voice", ChannelStatus::default());
+    engine.tell_face((ds, ch), "voice", ChannelStatus::default());
+    assert_eq!(faces_of(&engine, "voice"), 1);
+    engine.remove_channel(ds, ch).unwrap();
+    assert_eq!(faces_of(&engine, "voice"), 0);
+    engine.remove_device_set(ds).unwrap();
+}
+
+fn faces_told(events: &mut broadcast::Receiver<ServerEvent>) -> usize {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, ServerEvent::ChannelStatus { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_status_that_outlives_its_channel_shows_on_no_face() {
+    let engine = virtual_engine();
+    let ds = engine.create_device_set("virtual:band").unwrap();
+    let gone = engine
+        .add_channel_for(ds, 0, nfm_settings(0.0), Some("voice"))
+        .unwrap();
+    engine.remove_channel(ds, gone).unwrap();
+    let mut events = engine.subscribe_events();
+    engine.tell_face((ds, gone), "voice", ChannelStatus::default());
+    assert_eq!(faces_of(&engine, "voice"), 0, "a late status came back");
+    assert_eq!(faces_told(&mut events), 0, "a late status was told");
+
+    let again = engine
+        .add_channel_for(ds, 0, nfm_settings(0.0), Some("voice"))
+        .unwrap();
+    engine.tell_face((ds, gone), "voice", ChannelStatus::default());
+    assert_eq!(
+        faces_of(&engine, "voice"),
+        0,
+        "the old channel spoke for the new"
+    );
+    engine.tell_face((ds, again), "voice", ChannelStatus::default());
+    assert_eq!(faces_of(&engine, "voice"), 1);
+    assert_eq!(faces_told(&mut events), 1);
+
+    engine.remove_device_set(ds).unwrap();
+    assert_eq!(faces_of(&engine, "voice"), 0, "a face outlived its radio");
+    engine.tell_face((ds, again), "voice", ChannelStatus::default());
+    assert_eq!(faces_of(&engine, "voice"), 0);
 }

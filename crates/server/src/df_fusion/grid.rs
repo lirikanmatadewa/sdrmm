@@ -1,7 +1,5 @@
 use sdrmm_wire::{
-    FusionGridOwned,
-    fusion::{FUSION_FRAME_CELLS, FUSION_GRID_CELLS},
-    geo::{Enu, LatLon},
+    FusionGridOwned, fusion::FUSION_FRAME_CELLS, fusion::FUSION_GRID_CELLS, geo::Enu, geo::LatLon,
 };
 
 use super::observation::{BANK_WIDTHS_DEG, BANKS, RING, Rings};
@@ -224,7 +222,7 @@ impl LogGrid {
         (point.0 - centre.0).abs() > inner || (point.1 - centre.1).abs() > inner
     }
 
-    pub(crate) fn on_border(&self, index: usize) -> bool {
+    pub(crate) const fn on_border(index: usize) -> bool {
         let (row, col) = (index / CELLS, index % CELLS);
         let last = CELLS - 1 - SHIFT_STEP;
         row < SHIFT_STEP || col < SHIFT_STEP || row > last || col > last

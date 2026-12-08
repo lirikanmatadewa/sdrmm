@@ -4,8 +4,8 @@ use std::{
 };
 
 use sdrmm_wire::{
-    DmrChannelEntry, DmrDiscovery, DvFrame, DvFrameKind, DvTrunkProtocol, TrunkChannel,
-    TrunkChannelSource,
+    DvFrame, DvFrameKind, TrunkBand, TrunkChannel, TrunkChannelEntry, TrunkChannelSource,
+    TrunkDiscovery, TrunkKind, TrunkScheme,
 };
 
 use super::Heard;
@@ -128,7 +128,7 @@ struct Sighting {
 #[derive(Clone, Copy, Debug)]
 struct PendingGrant {
     logical_channel: u16,
-    slot: u8,
+    slot: Option<u8>,
     destination: u32,
     source: Option<u32>,
     expires: Instant,
@@ -137,7 +137,7 @@ struct PendingGrant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Match {
     pub logical_channel: u16,
-    pub slot: u8,
+    pub slot: Option<u8>,
     pub freq_hz: u64,
     pub confirmed: bool,
 }
@@ -146,6 +146,7 @@ pub(crate) struct Prospector {
     candidates: Vec<u64>,
     cursor: usize,
     manual: HashMap<u16, u64>,
+    band: Option<TrunkBand>,
     learned: HashMap<u16, u64>,
     scores: HashMap<(u16, u64), i32>,
     pending: Vec<PendingGrant>,
@@ -156,22 +157,27 @@ pub(crate) struct Prospector {
     dwell: HashMap<u64, Instant>,
     busy: HashMap<u64, Sighting>,
     plan: Option<BandPlan>,
-    color_code: Option<u8>,
+    color_code: Option<u16>,
     probes: u8,
     enabled: bool,
     spanning: bool,
-    protocol: Option<DvTrunkProtocol>,
+    scheme: Option<TrunkScheme>,
     rest: Option<u16>,
     agreement: HashMap<u64, Agreement>,
     repeaters: HashSet<u64>,
 }
 
 impl Prospector {
-    pub(crate) fn new(discovery: &DmrDiscovery, channel_map: &[DmrChannelEntry]) -> Self {
+    pub(crate) fn new(
+        discovery: &TrunkDiscovery,
+        channel_map: &[TrunkChannelEntry],
+        band: Option<TrunkBand>,
+    ) -> Self {
         let mut prospector = Self {
             candidates: Vec::new(),
             cursor: 0,
             manual: HashMap::new(),
+            band: None,
             learned: HashMap::new(),
             scores: HashMap::new(),
             pending: Vec::new(),
@@ -186,16 +192,22 @@ impl Prospector {
             probes: 0,
             enabled: false,
             spanning: false,
-            protocol: None,
+            scheme: None,
             rest: None,
             agreement: HashMap::new(),
             repeaters: HashSet::new(),
         };
-        prospector.configure(discovery, channel_map);
+        prospector.configure(discovery, channel_map, band);
         prospector
     }
 
-    pub(crate) fn configure(&mut self, discovery: &DmrDiscovery, channel_map: &[DmrChannelEntry]) {
+    pub(crate) fn configure(
+        &mut self,
+        discovery: &TrunkDiscovery,
+        channel_map: &[TrunkChannelEntry],
+        band: Option<TrunkBand>,
+    ) {
+        self.band = band.filter(TrunkBand::valid);
         self.manual = channel_map
             .iter()
             .map(|entry| (entry.lcn, entry.freq_hz))
@@ -207,7 +219,7 @@ impl Prospector {
             discovery
                 .ranges
                 .iter()
-                .flat_map(sdrmm_wire::DmrSearchRange::frequencies)
+                .flat_map(sdrmm_wire::TrunkSearchRange::frequencies)
                 .collect()
         } else {
             Vec::new()
@@ -232,7 +244,7 @@ impl Prospector {
         let candidates: Vec<u64> = (0..=below + above)
             .map(|step| first + step * RASTER_HZ)
             .filter(|freq_hz| reach.contains(freq_hz))
-            .take(sdrmm_wire::MAX_DMR_SEARCH_CANDIDATES)
+            .take(sdrmm_wire::MAX_TRUNK_SEARCH_CANDIDATES)
             .collect();
         self.adopt_candidates(candidates);
     }
@@ -266,11 +278,11 @@ impl Prospector {
         (lowest..=highest).contains(&freq_hz).then_some(freq_hz)
     }
 
-    pub(crate) fn set_protocol(&mut self, protocol: Option<DvTrunkProtocol>) {
-        if self.protocol == protocol {
+    pub(crate) fn set_scheme(&mut self, scheme: Option<TrunkScheme>) {
+        if self.scheme == scheme {
             return;
         }
-        self.protocol = protocol;
+        self.scheme = scheme;
         self.rest = None;
         self.agreement.clear();
         self.repeaters.clear();
@@ -279,10 +291,9 @@ impl Prospector {
     /// Whether every carrier the system runs is itself a traffic channel, so the search is looking
     /// for the system's other repeaters rather than for the frequency behind a granted channel.
     pub(crate) fn shares_traffic(&self) -> bool {
-        matches!(
-            self.protocol,
-            Some(DvTrunkProtocol::CapacityPlus | DvTrunkProtocol::HyteraXpt)
-        )
+        self.scheme
+            .as_ref()
+            .is_some_and(|scheme| scheme.kind == TrunkKind::Distributed)
     }
 
     /// The rest channel the carrier the operator named is announcing now.
@@ -300,11 +311,10 @@ impl Prospector {
         let (Some(rest), Some(heard)) = (self.rest, frame.rest_channel) else {
             return false;
         };
-        if frame.trunk_protocol.is_some_and(|protocol| {
-            !matches!(
-                protocol,
-                DvTrunkProtocol::CapacityPlus | DvTrunkProtocol::HyteraXpt
-            )
+        if frame.trunk_protocol.as_deref().is_some_and(|protocol| {
+            self.scheme
+                .as_ref()
+                .is_some_and(|scheme| scheme.id != protocol)
         }) {
             return false;
         }
@@ -332,11 +342,14 @@ impl Prospector {
         found
     }
 
+    /// Where `logical_channel` transmits: the operator's map, then the operator's band, then
+    /// what the search learned.
     pub(crate) fn frequency_of(&self, logical_channel: u16) -> Option<u64> {
         self.manual
             .get(&logical_channel)
-            .or_else(|| self.learned.get(&logical_channel))
             .copied()
+            .or_else(|| self.band.map(|band| band.frequency(logical_channel)))
+            .or_else(|| self.learned.get(&logical_channel).copied())
     }
 
     pub(crate) fn searching(&self) -> u32 {
@@ -347,11 +360,11 @@ impl Prospector {
         self.candidates.len() as u32
     }
 
-    pub(crate) fn color_code(&self) -> Option<u8> {
+    pub(crate) fn color_code(&self) -> Option<u16> {
         self.color_code
     }
 
-    pub(crate) fn note_site(&mut self, color_code: u8) {
+    pub(crate) fn note_site(&mut self, color_code: u16) {
         if self.color_code == Some(color_code) {
             return;
         }
@@ -370,14 +383,14 @@ impl Prospector {
         let mut found: Vec<u64> = self
             .control
             .iter()
-            .filter(|freq_hz| self.colours.get(freq_hz) == Some(&u16::from(site)))
+            .filter(|freq_hz| self.colours.get(freq_hz) == Some(&site))
             .copied()
             .collect();
         found.sort_unstable();
         found
     }
 
-    pub(crate) fn adopt(&mut self, channels: &[DmrChannelEntry]) {
+    pub(crate) fn adopt(&mut self, channels: &[TrunkChannelEntry]) {
         for entry in channels {
             self.learned.entry(entry.lcn).or_insert(entry.freq_hz);
         }
@@ -425,7 +438,7 @@ impl Prospector {
     pub(crate) fn note_grant(
         &mut self,
         logical_channel: u16,
-        slot: u8,
+        slot: Option<u8>,
         destination: u32,
         source: Option<u32>,
         now: Instant,
@@ -483,7 +496,7 @@ impl Prospector {
             return None;
         }
         if let Some(site) = self.color_code
-            && frame.color_code != Some(u16::from(site))
+            && frame.color_code != Some(site)
         {
             return None;
         }
@@ -518,14 +531,14 @@ impl Prospector {
         if self.frequency_of(logical_channel).is_some() {
             return None;
         }
-        let slot = frame.slot.unwrap_or(1);
+        let slot = frame.slot;
         Some(self.credit(logical_channel, slot, freq_hz, ANONYMOUS_WEIGHT, now))
     }
 
     fn credit(
         &mut self,
         logical_channel: u16,
-        slot: u8,
+        slot: Option<u8>,
         freq_hz: u64,
         weight: i32,
         now: Instant,
@@ -552,10 +565,12 @@ impl Prospector {
         }
     }
 
-    fn sole_candidate(&self, frame: &DvFrame, destination: u32) -> Option<(u16, u8)> {
-        let mut found: Option<(u16, u8)> = None;
+    fn sole_candidate(&self, frame: &DvFrame, destination: u32) -> Option<(u16, Option<u8>)> {
+        let mut found: Option<(u16, Option<u8>)> = None;
         for grant in &self.pending {
-            if frame.slot.is_some_and(|slot| slot != grant.slot) {
+            if let (Some(heard), Some(granted)) = (frame.slot, grant.slot)
+                && heard != granted
+            {
                 continue;
             }
             if !answers(grant, frame, destination) {
@@ -808,17 +823,17 @@ fn identifies_a_call(frame: &DvFrame) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use sdrmm_wire::{DmrSearchRange, DvMode, DvTrunkProtocol};
+    use sdrmm_wire::TrunkSearchRange;
 
     use super::*;
 
     const LCN: u16 = 17;
     const TRAFFIC_HZ: u64 = 451_012_500;
 
-    fn discovery() -> DmrDiscovery {
-        DmrDiscovery {
+    fn discovery() -> TrunkDiscovery {
+        TrunkDiscovery {
             enabled: true,
-            ranges: vec![DmrSearchRange {
+            ranges: vec![TrunkSearchRange {
                 start_hz: 451_000_000,
                 end_hz: 451_050_000,
                 step_hz: 12_500,
@@ -827,21 +842,29 @@ mod tests {
         }
     }
 
+    fn scheme(id: &str, kind: TrunkKind) -> TrunkScheme {
+        TrunkScheme {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            kind,
+        }
+    }
+
     fn prospector() -> Prospector {
-        Prospector::new(&discovery(), &[])
+        Prospector::new(&discovery(), &[], None)
     }
 
     fn capacity_plus() -> Prospector {
-        let mut prospector = Prospector::new(&discovery(), &[]);
-        prospector.set_protocol(Some(DvTrunkProtocol::CapacityPlus));
+        let mut prospector = Prospector::new(&discovery(), &[], None);
+        prospector.set_scheme(Some(scheme("capacity_plus", TrunkKind::Distributed)));
         prospector
     }
 
     fn status(rest: u16) -> DvFrame {
         DvFrame {
             rest_channel: Some(rest),
-            trunk_protocol: Some(DvTrunkProtocol::CapacityPlus),
-            ..DvFrame::new(DvMode::Dmr, DvFrameKind::Control)
+            trunk_protocol: Some("capacity_plus".to_owned()),
+            ..DvFrame::new("DMR", DvFrameKind::Control)
         }
     }
 
@@ -897,7 +920,7 @@ mod tests {
     #[test]
     fn a_system_that_grants_channels_is_not_searched_for_repeaters() {
         let mut prospector = prospector();
-        prospector.set_protocol(Some(DvTrunkProtocol::TierThree));
+        prospector.set_scheme(Some(scheme("tier_three", TrunkKind::Grants)));
         prospector.note_rest(Some(3));
         prospector.note_repeater(TRAFFIC_HZ, &status(3));
         prospector.note_rest(Some(4));
@@ -937,9 +960,9 @@ mod tests {
             slot: Some(1),
             destination: Some(destination),
             source: Some(source),
-            trunk_protocol: Some(DvTrunkProtocol::TierThree),
+            trunk_protocol: Some("tier_three".to_owned()),
             crc_verified: Some(true),
-            ..DvFrame::new(DvMode::Dmr, DvFrameKind::Control)
+            ..DvFrame::new("DMR", DvFrameKind::Control)
         }
     }
 
@@ -948,7 +971,7 @@ mod tests {
             slot: Some(1),
             destination: Some(destination),
             source: Some(source),
-            ..DvFrame::new(DvMode::Dmr, DvFrameKind::Header)
+            ..DvFrame::new("DMR", DvFrameKind::Header)
         }
     }
 
@@ -979,16 +1002,17 @@ mod tests {
     #[test]
     fn a_search_without_a_named_band_covers_what_the_radio_can_hear() {
         let mut prospector = Prospector::new(
-            &DmrDiscovery {
+            &TrunkDiscovery {
                 enabled: true,
                 ranges: Vec::new(),
                 max_probes: 4,
             },
             &[],
+            None,
         );
         let now = Instant::now();
         prospector.cover(460_137_500, &(459_612_500..=461_012_500));
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         let chosen = prospector.schedule(now, &[], |_| true);
 
@@ -1022,7 +1046,7 @@ mod tests {
     fn a_carrier_that_holds_for_two_snapshots_asks_for_an_early_look() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         assert!(
             !prospector.note_carriers(&[loud(TRAFFIC_HZ)], now),
@@ -1040,7 +1064,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.probes = 1;
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         prospector.note_carriers(&[loud(451_037_600)], now);
 
@@ -1055,7 +1079,7 @@ mod tests {
     fn a_voice_header_matching_a_pending_grant_learns_the_frequency() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         let outcome = bind(&mut prospector, &voice(91, 4001), now);
 
@@ -1063,7 +1087,7 @@ mod tests {
             outcome,
             Some(Match {
                 logical_channel: LCN,
-                slot: 1,
+                slot: Some(1),
                 freq_hz: TRAFFIC_HZ,
                 confirmed: true,
             })
@@ -1076,7 +1100,7 @@ mod tests {
     fn one_sighting_is_not_enough_to_learn_a_frequency() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         let outcome = prospector.note_probe(TRAFFIC_HZ, &voice(91, 4001), now);
 
@@ -1088,8 +1112,8 @@ mod tests {
     fn two_grants_sharing_a_destination_bind_nothing() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
-        prospector.note_grant(LCN + 1, 1, 91, Some(4002), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
+        prospector.note_grant(LCN + 1, Some(1), 91, Some(4002), now);
 
         let outcome = bind(&mut prospector, &voice(91, 0), now);
 
@@ -1102,7 +1126,7 @@ mod tests {
     fn a_probe_that_lands_on_a_control_channel_binds_nothing_and_drops_the_frequency() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         let mut announced = grant(LCN, 91, 4001);
         announced.control_channel = Some(true);
 
@@ -1122,9 +1146,9 @@ mod tests {
     fn a_traffic_channel_that_announces_its_own_call_places_itself() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
-        let mut cach = DvFrame::new(DvMode::Dmr, DvFrameKind::Control);
-        cach.trunk_protocol = Some(DvTrunkProtocol::TierThree);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
+        let mut cach = DvFrame::new("DMR", DvFrameKind::Control);
+        cach.trunk_protocol = Some("tier_three".to_owned());
         cach.control_channel = Some(false);
         prospector.note_probe(TRAFFIC_HZ, &cach, now);
 
@@ -1137,7 +1161,7 @@ mod tests {
             last,
             Some(Match {
                 logical_channel: LCN,
-                slot: 1,
+                slot: Some(1),
                 freq_hz: TRAFFIC_HZ,
                 confirmed: true,
             })
@@ -1149,9 +1173,9 @@ mod tests {
     fn an_announcement_naming_another_channel_places_nothing() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
-        let mut cach = DvFrame::new(DvMode::Dmr, DvFrameKind::Control);
-        cach.trunk_protocol = Some(DvTrunkProtocol::TierThree);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
+        let mut cach = DvFrame::new("DMR", DvFrameKind::Control);
+        cach.trunk_protocol = Some("tier_three".to_owned());
         cach.control_channel = Some(false);
         prospector.note_probe(TRAFFIC_HZ, &cach, now);
         let mut elsewhere = grant(LCN, 91, 4001);
@@ -1168,7 +1192,7 @@ mod tests {
     fn a_channel_announced_before_the_cach_names_the_channel_kind_is_not_placed() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         for _ in 0..CONFIRM_SCORE * 2 {
             prospector.note_probe(TRAFFIC_HZ, &grant(LCN, 91, 4001), now);
@@ -1181,7 +1205,7 @@ mod tests {
     fn a_control_frame_never_counts_as_traffic() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         let mut control = voice(91, 4001);
         control.kind = DvFrameKind::Control;
 
@@ -1192,7 +1216,7 @@ mod tests {
     fn a_site_that_checksums_its_own_way_still_places_a_channel() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         let mut unchecked = voice(91, 4001);
         unchecked.crc_verified = Some(false);
 
@@ -1208,9 +1232,9 @@ mod tests {
     fn a_traffic_channel_that_repeats_a_grant_is_not_taken_for_a_control_channel() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
-        let mut payload = DvFrame::new(DvMode::Dmr, DvFrameKind::Control);
-        payload.trunk_protocol = Some(DvTrunkProtocol::TierThree);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
+        let mut payload = DvFrame::new("DMR", DvFrameKind::Control);
+        payload.trunk_protocol = Some("tier_three".to_owned());
         payload.control_channel = Some(false);
 
         prospector.note_probe(TRAFFIC_HZ, &payload, now);
@@ -1225,8 +1249,8 @@ mod tests {
     }
 
     fn control_channel_at(colour: u16) -> DvFrame {
-        let mut frame = DvFrame::new(DvMode::Dmr, DvFrameKind::Control);
-        frame.trunk_protocol = Some(DvTrunkProtocol::TierThree);
+        let mut frame = DvFrame::new("DMR", DvFrameKind::Control);
+        frame.trunk_protocol = Some("tier_three".to_owned());
         frame.control_channel = Some(true);
         frame.color_code = Some(colour);
         frame
@@ -1237,7 +1261,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.note_site(10);
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         prospector.note_probe(TRAFFIC_HZ, &control_channel_at(10), now);
 
@@ -1249,7 +1273,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.note_site(10);
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         prospector.note_probe(TRAFFIC_HZ, &control_channel_at(3), now);
 
@@ -1266,9 +1290,9 @@ mod tests {
     fn a_neighbouring_control_channel_leaves_the_search() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
-        let mut control = DvFrame::new(DvMode::Dmr, DvFrameKind::Control);
-        control.trunk_protocol = Some(DvTrunkProtocol::TierThree);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
+        let mut control = DvFrame::new("DMR", DvFrameKind::Control);
+        control.trunk_protocol = Some("tier_three".to_owned());
         control.control_channel = Some(true);
 
         prospector.note_probe(TRAFFIC_HZ, &control, now);
@@ -1286,9 +1310,9 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         for _ in 0..MAX_PENDING * 2 {
-            prospector.note_grant(LCN, 1, 91, None, now);
+            prospector.note_grant(LCN, Some(1), 91, None, now);
         }
-        prospector.note_grant(LCN + 1, 2, 92, Some(4002), now);
+        prospector.note_grant(LCN + 1, Some(2), 92, Some(4002), now);
 
         assert_eq!(
             prospector.pending.len(),
@@ -1302,8 +1326,8 @@ mod tests {
     fn a_repeated_grant_keeps_the_radio_it_learned_the_first_time() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
-        prospector.note_grant(LCN, 1, 91, None, now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, None, now);
 
         assert_eq!(prospector.pending.len(), 1);
         assert_eq!(prospector.pending[0].source, Some(4001));
@@ -1313,7 +1337,7 @@ mod tests {
     fn a_sighting_after_the_grant_window_binds_nothing() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         let late = now + GRANT_WINDOW + Duration::from_secs(1);
         assert!(
@@ -1327,27 +1351,51 @@ mod tests {
     fn a_manual_entry_answers_without_any_search() {
         let prospector = Prospector::new(
             &discovery(),
-            &[DmrChannelEntry {
+            &[TrunkChannelEntry {
                 lcn: LCN,
                 freq_hz: TRAFFIC_HZ,
             }],
+            None,
         );
 
         assert_eq!(prospector.frequency_of(LCN), Some(TRAFFIC_HZ));
     }
 
     #[test]
-    fn a_grant_for_a_known_channel_starts_no_search() {
+    fn a_band_places_every_numbered_channel_the_map_leaves() {
+        let band = TrunkBand {
+            base_hz: 423_000_000,
+            spacing_hz: 12_500,
+        };
         let mut prospector = Prospector::new(
             &discovery(),
-            &[DmrChannelEntry {
+            &[TrunkChannelEntry {
                 lcn: LCN,
                 freq_hz: TRAFFIC_HZ,
             }],
+            Some(band),
         );
         let now = Instant::now();
 
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        assert_eq!(prospector.frequency_of(LCN), Some(TRAFFIC_HZ));
+        assert_eq!(prospector.frequency_of(48), Some(423_600_000));
+        prospector.note_grant(48, None, 91, Some(4001), now);
+        assert_eq!(prospector.searching(), 0);
+    }
+
+    #[test]
+    fn a_grant_for_a_known_channel_starts_no_search() {
+        let mut prospector = Prospector::new(
+            &discovery(),
+            &[TrunkChannelEntry {
+                lcn: LCN,
+                freq_hz: TRAFFIC_HZ,
+            }],
+            None,
+        );
+        let now = Instant::now();
+
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         assert_eq!(prospector.searching(), 0);
         assert!(prospector.schedule(now, &[], |_| true).is_empty());
@@ -1359,7 +1407,7 @@ mod tests {
         let now = Instant::now();
         assert!(prospector.schedule(now, &[], |_| true).is_empty());
 
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         assert_eq!(prospector.schedule(now, &[], |_| true).len(), 4);
     }
@@ -1368,7 +1416,7 @@ mod tests {
     fn the_search_stops_once_the_grants_go_quiet() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         assert!(!prospector.schedule(now, &[], |_| true).is_empty());
 
         let later = now + SEARCH_IDLE + Duration::from_secs(1);
@@ -1381,7 +1429,7 @@ mod tests {
     fn the_search_walks_the_whole_raster() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         let mut seen: HashSet<u64> = HashSet::new();
         for _ in 0..2 {
             seen.extend(prospector.schedule(now, &[], |_| true));
@@ -1394,7 +1442,7 @@ mod tests {
     fn frequencies_outside_the_sampled_band_are_never_probed() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         let chosen = prospector.schedule(now, &[], |freq_hz| freq_hz <= 451_012_500);
 
@@ -1403,14 +1451,14 @@ mod tests {
     }
 
     fn a_plan_over(entries: &[(u16, u64)]) -> Prospector {
-        let map: Vec<DmrChannelEntry> = entries
+        let map: Vec<TrunkChannelEntry> = entries
             .iter()
-            .map(|(lcn, freq_hz)| DmrChannelEntry {
+            .map(|(lcn, freq_hz)| TrunkChannelEntry {
                 lcn: *lcn,
                 freq_hz: *freq_hz,
             })
             .collect();
-        Prospector::new(&discovery(), &map)
+        Prospector::new(&discovery(), &map, None)
     }
 
     #[test]
@@ -1460,7 +1508,7 @@ mod tests {
         let now = Instant::now();
         prospector.probes = 1;
 
-        prospector.note_grant(4, 1, 91, Some(4001), now);
+        prospector.note_grant(4, Some(1), 91, Some(4001), now);
 
         assert_eq!(prospector.schedule(now, &[], |_| true), vec![451_037_500]);
     }
@@ -1469,7 +1517,7 @@ mod tests {
     fn a_prediction_is_never_followed_until_traffic_confirms_it() {
         let mut prospector = a_plan_over(&[(1, 451_000_000), (2, 451_012_500), (3, 451_025_000)]);
         let now = Instant::now();
-        prospector.note_grant(4, 1, 91, Some(4001), now);
+        prospector.note_grant(4, Some(1), 91, Some(4001), now);
 
         assert_eq!(
             prospector.frequency_of(4),
@@ -1492,7 +1540,7 @@ mod tests {
         let now = Instant::now();
         assert_eq!(prospector.plan, None);
 
-        prospector.note_grant(3, 1, 91, Some(4001), now);
+        prospector.note_grant(3, Some(1), 91, Some(4001), now);
         bind_at(&mut prospector, 451_025_000, &voice(91, 4001), now);
 
         assert_eq!(prospector.predicted(4), Some(451_037_500));
@@ -1503,7 +1551,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.note_site(3);
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         let mut neighbour = voice(91, 4001);
         neighbour.color_code = Some(7);
@@ -1520,7 +1568,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.note_site(3);
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         let mut here = voice(91, 4001);
         here.color_code = Some(3);
@@ -1537,7 +1585,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.note_site(3);
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         let mut here = voice(91, 4001);
         here.color_code = Some(3);
         prospector.note_probe(TRAFFIC_HZ, &here, now);
@@ -1556,7 +1604,7 @@ mod tests {
     fn a_saved_plan_comes_back_as_something_the_search_found() {
         let mut prospector = prospector();
 
-        prospector.adopt(&[DmrChannelEntry {
+        prospector.adopt(&[TrunkChannelEntry {
             lcn: LCN,
             freq_hz: TRAFFIC_HZ,
         }]);
@@ -1572,10 +1620,10 @@ mod tests {
     fn a_saved_plan_never_overwrites_what_the_search_confirmed_itself() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         bind(&mut prospector, &voice(91, 4001), now);
 
-        prospector.adopt(&[DmrChannelEntry {
+        prospector.adopt(&[TrunkChannelEntry {
             lcn: LCN,
             freq_hz: 451_000_000,
         }]);
@@ -1588,7 +1636,7 @@ mod tests {
             slot: Some(1),
             destination: Some(destination),
             source: Some(source),
-            ..DvFrame::new(DvMode::Dmr, DvFrameKind::Data)
+            ..DvFrame::new("DMR", DvFrameKind::Data)
         }
     }
 
@@ -1596,7 +1644,7 @@ mod tests {
     fn a_system_that_only_carries_data_can_still_be_placed() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 9_999, Some(9_998), now);
+        prospector.note_grant(LCN, Some(1), 9_999, Some(9_998), now);
 
         let found = bind(&mut prospector, &data_call(9_999, 9_998), now);
 
@@ -1608,7 +1656,7 @@ mod tests {
     fn a_data_call_that_names_no_radio_places_nothing() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 9_999, None, now);
+        prospector.note_grant(LCN, Some(1), 9_999, None, now);
 
         assert!(
             bind(&mut prospector, &data_call(9_999, 9_998), now).is_none(),
@@ -1622,7 +1670,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.probes = 1;
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         prospector.note_carriers(&[loud(451_037_600)], now);
         prospector.note_carriers(&[loud(451_037_600)], now);
@@ -1638,7 +1686,7 @@ mod tests {
     fn a_carrier_between_two_raster_steps_is_left_alone() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         prospector.note_carriers(&[loud(451_006_250)], now);
 
@@ -1663,7 +1711,7 @@ mod tests {
         let mut prospector = prospector();
         let now = Instant::now();
         prospector.probes = 1;
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         prospector.note_carriers(&[loud(451_037_500)], now);
 
         let later = now + CARRIER_MEMORY + Duration::from_secs(1);
@@ -1673,9 +1721,9 @@ mod tests {
 
     #[test]
     fn a_disabled_search_probes_nothing() {
-        let mut prospector = Prospector::new(&DmrDiscovery::default(), &[]);
+        let mut prospector = Prospector::new(&TrunkDiscovery::default(), &[], None);
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
 
         assert!(prospector.schedule(now, &[], |_| true).is_empty());
         assert_eq!(prospector.searching(), 0);
@@ -1685,13 +1733,13 @@ mod tests {
     fn a_competing_frequency_loses_its_score_when_the_call_shows_up_elsewhere() {
         let mut prospector = prospector();
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         prospector.note_probe(451_000_000, &voice(91, 4001), now);
         prospector.note_probe(451_000_000, &voice(91, 4001), now);
 
         assert_eq!(prospector.frequency_of(LCN), Some(451_000_000));
 
-        prospector.note_grant(LCN + 1, 1, 92, Some(4002), now);
+        prospector.note_grant(LCN + 1, Some(1), 92, Some(4002), now);
         prospector.note_probe(451_000_000, &voice(92, 4002), now);
 
         assert_eq!(
@@ -1704,13 +1752,14 @@ mod tests {
     fn the_published_map_names_where_every_frequency_came_from() {
         let mut prospector = Prospector::new(
             &discovery(),
-            &[DmrChannelEntry {
+            &[TrunkChannelEntry {
                 lcn: 1,
                 freq_hz: 451_000_000,
             }],
+            None,
         );
         let now = Instant::now();
-        prospector.note_grant(LCN, 1, 91, Some(4001), now);
+        prospector.note_grant(LCN, Some(1), 91, Some(4001), now);
         bind(&mut prospector, &voice(91, 4001), now);
 
         let map = prospector.channel_map();

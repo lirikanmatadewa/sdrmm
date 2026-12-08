@@ -1,5 +1,5 @@
 import type { PatchGraph, PatchNode, Position, Size } from "../lib/types";
-import { isResizable, nodeOf, nodeSize } from "./graph";
+import { isResizable, naturalSize, nodeOf } from "./graph";
 
 export interface Geometry {
   position: Position;
@@ -13,11 +13,11 @@ export interface Placed {
   height?: number | null;
 }
 
-function geometryOf(placed: Placed, node: PatchNode): Geometry {
-  const natural = nodeSize(node.kind);
+function geometryOf(placed: Placed, node: PatchNode, scale: number): Geometry {
+  const natural = naturalSize(node, scale);
   const { width: w, height: h } = placed;
   const resized =
-    isResizable(node.kind) && w != null && h != null && (w !== natural.w || h !== natural.h);
+    isResizable(node) && w != null && h != null && (w !== natural.w || h !== natural.h);
   return {
     position: { x: placed.position.x, y: placed.position.y },
     size: resized ? { w, h } : null,
@@ -34,17 +34,23 @@ function sameGeometry(node: PatchNode, geometry: Geometry): boolean {
   );
 }
 
+/**
+ * Nodes among `only` whose place or size changed. A size equal to the face's own at `scale` is
+ * no resize. `only` keeps out a node a peer is still dragging.
+ */
 export function movedGeometry(
   placed: readonly Placed[],
   graph: PatchGraph,
+  scale: number,
+  only: ReadonlySet<string>,
 ): ReadonlyMap<string, Geometry> {
   const moved = new Map<string, Geometry>();
   for (const held of placed) {
-    const node = nodeOf(graph, held.id);
+    const node = only.has(held.id) ? nodeOf(graph, held.id) : undefined;
     if (node === undefined) {
       continue;
     }
-    const geometry = geometryOf(held, node);
+    const geometry = geometryOf(held, node, scale);
     if (!sameGeometry(node, geometry)) {
       moved.set(held.id, geometry);
     }

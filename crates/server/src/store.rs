@@ -6,14 +6,18 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use sdrmm_wire::{
-    Bookmark, CreateBookmarkRequest, DecoderLogEntry, DecoderLogQuery, DeviceSettings, LogScope,
-    PatchGraph, PresetInfo, PresetSnapshot, RecordingInfo, SaveRadioRequest, SavedRadio,
-    UpdateWorkspaceRequest, WORKSPACE_SNAPSHOT_VERSION, WorkspaceDetail, WorkspaceError,
-    WorkspaceExport, WorkspaceInfo, WorkspaceNoticeKind, WorkspaceSnapshot, WorkspaceState,
-    WorkspacesResponse,
+    Bookmark, CreateBookmarkRequest, DecoderLogEntry, DecoderLogQuery, DeviceBackend,
+    DeviceSettings, LogScope, NodeKind, PatchGraph, PresetInfo, PresetSnapshot, RecordingInfo,
+    SaveRadioRequest, SavedRadio, UpdateWorkspaceRequest, WORKSPACE_SNAPSHOT_VERSION,
+    WorkspaceDetail, WorkspaceError, WorkspaceExport, WorkspaceInfo, WorkspaceNoticeKind,
+    WorkspaceSnapshot, WorkspaceState, WorkspacesResponse,
 };
 
 use history::{RecordedSettings, Step};
+use upgraded::{
+    StoredRow, Upgraded, read_row, read_workspace_state, settle_workspace_state,
+    write_workspace_state,
+};
 
 use crate::events::Routed;
 
@@ -45,6 +49,10 @@ pub enum StoreError {
     CpsField(&'static str),
     #[error("that name is already taken")]
     CpsNameTaken,
+    #[error("account {0} not found")]
+    AccountNotFound(String),
+    #[error("unusable account {0}")]
+    AccountField(&'static str),
     #[error("antenna {0} not found")]
     NanoVnaAntennaNotFound(i64),
     #[error("measurement {0} not found")]
@@ -70,18 +78,20 @@ pub enum StoreError {
     #[error("stored snapshot corrupt: {0}")]
     Corrupt(#[from] serde_json::Error),
     #[error(
-        "this database is newer than SDR-- (schema {found}, supported {known}); update SDR-- or \
+        "this database is newer than SDRmm (schema {found}, supported {known}); update SDRmm or \
          delete the database"
     )]
     NewerSchema { found: i64, known: usize },
 }
 
 pub const DECODER_LOG_LIMIT_DEFAULT: u32 = 200;
-pub const DECODER_LOG_LIMIT_MAX: u32 = 2_000;
+pub const DECODER_LOG_LIMIT_MAX: u32 = sdrmm_wire::MAX_DECODER_LOG_ROWS;
 
 pub const DECODER_LOG_EXPORT_MAX: u32 = 100_000;
 
 const IMPORT_COPY_LIMIT: u32 = 999;
+
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 const MIGRATIONS: &[&str] = &[
     "
@@ -422,9 +432,74 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX nanovna_measurements_antenna ON nanovna_measurements (antenna_id, created_at DESC);
     ",
+    "
+    -- Foreign keys are enforced from now on, so the rows that outlived their parent while the
+    -- pragma was off are cleared before anything tries to write them again.
+    UPDATE cps_devices SET owner_id = NULL
+        WHERE owner_id NOT IN (SELECT id FROM cps_users);
+    UPDATE cps_codeplugs SET device_id = NULL
+        WHERE device_id NOT IN (SELECT id FROM cps_devices);
+    UPDATE cps_codeplugs SET user_id = NULL
+        WHERE user_id NOT IN (SELECT id FROM cps_users);
+    DELETE FROM nanovna_measurements
+        WHERE antenna_id NOT IN (SELECT id FROM nanovna_antennas);
+    ",
+    "
+    CREATE TABLE secrets (
+        id TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+    ",
+    "
+    CREATE TABLE chat_accounts (
+        id TEXT PRIMARY KEY,
+        body TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    ",
+    "
+    CREATE TABLE sessions (
+        id_sha256 BLOB PRIMARY KEY,
+        subject TEXT NOT NULL,
+        name TEXT NOT NULL,
+        email TEXT,
+        role TEXT NOT NULL,
+        id_token TEXT,
+        expires_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+    ",
+    "ALTER TABLE chat_accounts RENAME TO accounts;",
+    "
+    ALTER TABLE workspaces ADD COLUMN upgraded TEXT;
+    CREATE TRIGGER workspaces_unmark AFTER UPDATE OF snapshot ON workspaces
+    WHEN NEW.snapshot IS NOT OLD.snapshot
+    BEGIN
+        UPDATE workspaces SET upgraded = NULL WHERE id = NEW.id;
+    END;
+    ",
+    "
+    ALTER TABLE workspace_history ADD COLUMN upgraded TEXT;
+    CREATE TRIGGER workspace_history_unmark AFTER UPDATE OF snapshot, state ON workspace_history
+    WHEN NEW.snapshot IS NOT OLD.snapshot OR NEW.state IS NOT OLD.state
+    BEGIN
+        UPDATE workspace_history SET upgraded = NULL
+        WHERE workspace_id = NEW.workspace_id AND seq = NEW.seq;
+    END;
+    ALTER TABLE workspace_state ADD COLUMN upgraded TEXT;
+    CREATE TRIGGER workspace_state_unmark AFTER UPDATE OF state ON workspace_state
+    WHEN NEW.state IS NOT OLD.state
+    BEGIN
+        UPDATE workspace_state SET upgraded = NULL WHERE workspace_id = NEW.workspace_id;
+    END;
+    ",
 ];
 
 const SERVER_ID_KEY: &str = "server_id";
+
+const LEGACY_CHAT_OUTPUT: &str = "chat_output";
+const LEGACY_CALL_BUFFER: &str = "call_buffer";
+const LEGACY_SIGNAL_FINDER: &str = "signal_finder";
 
 /// A settings change as the history records it: whose dial moved, and where the workspace stood
 /// on either side of the move.
@@ -434,8 +509,24 @@ pub struct SettingsStep<'a> {
     pub after: &'a WorkspaceState,
 }
 
-/// A workspace after an undo or a redo, with the settings the step reached: `None` when the step
-/// only rearranged the canvas and the radios should be left where they are.
+/// A preset read from the store, beside the stored choices the read had to move.
+pub struct LoadedPreset {
+    pub snapshot: PresetSnapshot,
+    pub moved: Vec<MovedPresetChoices>,
+}
+
+/// The fields of one preset channel whose stored choice its form no longer offers: the
+/// channel at `channel` under the radio the preset drew as `device`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedPresetChoices {
+    pub device: String,
+    pub channel: usize,
+    pub fields: Vec<String>,
+}
+
+/// A workspace after an undo or a redo, with the settings the step reached as they are now
+/// stored: `None` when the step only rearranged the canvas and the radios should be left
+/// where they are.
 pub struct SteppedWorkspace {
     pub detail: WorkspaceDetail,
     pub settings: Option<WorkspaceState>,
@@ -459,6 +550,8 @@ pub struct Store {
     conn: Mutex<Connection>,
     run_start: String,
     server_id: std::sync::Arc<str>,
+    secret_changes: tokio::sync::watch::Sender<u64>,
+    account_changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl Store {
@@ -467,15 +560,20 @@ impl Store {
             Some(path) => Connection::open(path)?,
             None => Connection::open_in_memory()?,
         };
+        share_with_other_processes(&conn)?;
         migrate(&conn)?;
         audio_fx_lift::lift_audio_chains(&conn)?;
         coherent_break::break_old_snapshots(&conn)?;
         steps::upgrade_stored(&conn)?;
+        legacy_logins::lift_stored(&conn)?;
+        secrets::collect(&conn)?;
         let server_id = ensure_server_id(&conn)?.into();
         let store = Self {
             conn: Mutex::new(conn),
             run_start: now_rfc3339(),
             server_id,
+            secret_changes: tokio::sync::watch::Sender::new(0),
+            account_changes: tokio::sync::watch::Sender::new(0),
         };
         store.seed_workspaces()?;
         Ok(store)
@@ -512,6 +610,12 @@ impl Store {
     }
 
     pub fn preset_snapshot(&self, id: i64) -> Result<PresetSnapshot, StoreError> {
+        self.load_preset(id).map(|loaded| loaded.snapshot)
+    }
+
+    /// The preset as it enters a workspace: stored choices a form no longer offers moved onto
+    /// ones it does, each named in `moved`, and every channel held as its decoder shapes it.
+    pub fn load_preset(&self, id: i64) -> Result<LoadedPreset, StoreError> {
         let json: String = self
             .lock()
             .query_row(
@@ -522,12 +626,27 @@ impl Store {
             .optional()?
             .ok_or(StoreError::PresetNotFound(id))?;
         let mut snapshot: PresetSnapshot = serde_json::from_str(&json)?;
+        let mut moved = Vec::new();
         for device in &mut snapshot.devices {
-            if let Some(migrated) = migrated_recording_device_id(&device.device_id) {
+            if let Some(migrated) = migrated_recording_device_id(&device.device_id)
+                .or_else(|| steps::migrated_generator_device_id(&device.device_id))
+            {
                 device.device_id = migrated;
             }
+            for (index, channel) in device.channels.iter_mut().enumerate() {
+                let params = &mut channel.params;
+                let fields = steps::snap_choices(&params.type_id, &mut params.settings);
+                steps::shape_params(params);
+                if !fields.is_empty() {
+                    moved.push(MovedPresetChoices {
+                        device: device.node.clone(),
+                        channel: index,
+                        fields,
+                    });
+                }
+            }
         }
-        Ok(snapshot)
+        Ok(LoadedPreset { snapshot, moved })
     }
 
     pub fn delete_preset(&self, id: i64) -> Result<(), StoreError> {
@@ -640,32 +759,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn upsert_recording(&self, row: &RecordingRow) -> Result<(), StoreError> {
-        self.lock().execute(
-            "INSERT INTO recordings (stem, name, created_at, device_label, center_hz, \
-             sample_rate, samples, bytes, tags, note, lanes) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-             ON CONFLICT(stem) DO UPDATE SET name = excluded.name, \
-             created_at = excluded.created_at, \
-             device_label = excluded.device_label, center_hz = excluded.center_hz, \
-             sample_rate = excluded.sample_rate, samples = excluded.samples, \
-             bytes = excluded.bytes, tags = excluded.tags, note = excluded.note, \
-             lanes = excluded.lanes",
-            params![
-                row.stem,
-                row.name,
-                row.created_at,
-                row.device_label,
-                row.center_hz,
-                row.sample_rate,
-                row.samples as i64,
-                row.bytes as i64,
-                serde_json::to_string(&row.tags)?,
-                row.note,
-                row.lanes
-            ],
-        )?;
+    /// Brings the index to `rows` in one transaction. A row that matches its stored copy is
+    /// not rewritten, and stems missing from `rows` are dropped.
+    pub fn sync_recordings(&self, rows: &[RecordingRow]) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for row in rows {
+            upsert_recording_row(&tx, row)?;
+        }
+        let kept: Vec<&str> = rows.iter().map(|row| row.stem.as_str()).collect();
+        prune_recording_rows(&tx, &kept)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upsert_recording(&self, row: &RecordingRow) -> Result<(), StoreError> {
+        upsert_recording_row(&self.lock(), row)
     }
 
     pub fn list_recordings(&self) -> Result<Vec<RecordingInfo>, StoreError> {
@@ -680,7 +790,7 @@ impl Store {
             let samples = row.get::<_, i64>(6)? as u64;
             Ok(RecordingInfo {
                 id: row.get(0)?,
-                device_id: format!("{}:{stem}", sdrmm_wire::RECORDING_DRIVER_ID),
+                device_id: format!("{}:{stem}", DeviceBackend::RECORDING),
                 file: stem,
                 name: row.get(10)?,
                 created_at: row.get(2)?,
@@ -729,18 +839,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn prune_recordings(&self, keep_stems: &[String]) -> Result<(), StoreError> {
-        let conn = self.lock();
-        if keep_stems.is_empty() {
-            conn.execute("DELETE FROM recordings", [])?;
-            return Ok(());
-        }
-        let placeholders = vec!["?"; keep_stems.len()].join(", ");
-        conn.execute(
-            &format!("DELETE FROM recordings WHERE stem NOT IN ({placeholders})"),
-            params_from_iter(keep_stems),
-        )?;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn prune_recordings(&self, keep_stems: &[String]) -> Result<(), StoreError> {
+        let kept: Vec<&str> = keep_stems.iter().map(String::as_str).collect();
+        prune_recording_rows(&self.lock(), &kept)
     }
 
     pub(crate) fn insert_decoder_events(&self, records: &[Routed]) -> Result<usize, StoreError> {
@@ -794,7 +896,28 @@ impl Store {
         filter: &DecoderLogQuery,
     ) -> Result<DecoderLogPredicate, StoreError> {
         let workspace = self.active_workspace_id()?;
-        DecoderLogPredicate::build(filter, workspace, &self.run_start)
+        let named = match (filter.q.as_deref(), workspace) {
+            (Some(q), Some(id)) => self.nodes_named(id, q)?,
+            _ => Vec::new(),
+        };
+        DecoderLogPredicate::build(filter, workspace, &self.run_start, &named)
+    }
+
+    /// Nodes of workspace `id` whose operator-given name holds `q`, ignoring case.
+    fn nodes_named(&self, id: i64, q: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock();
+        let graph = read_row(&conn, id)?.snapshot(&conn, id)?.graph;
+        let q = q.to_lowercase();
+        Ok(graph
+            .nodes
+            .into_iter()
+            .filter(|node| {
+                node.label
+                    .as_deref()
+                    .is_some_and(|label| label.to_lowercase().contains(&q))
+            })
+            .map(|node| node.id)
+            .collect())
     }
 
     pub fn query_decoder_log(
@@ -830,18 +953,17 @@ impl Store {
 
     pub fn delete_decoder_log(&self, filter: &DecoderLogQuery) -> Result<u64, StoreError> {
         let predicate = self.decoder_log_predicate(filter)?;
-        match &filter.sink {
-            Some(sink) => self.unmark_decoder_log(sink, &predicate),
-            None => {
-                let deleted = self.lock().execute(
-                    &format!(
-                        "DELETE FROM decoder_log WHERE id IN (SELECT decoder_log.id FROM {}{})",
-                        predicate.from, predicate.clause
-                    ),
-                    params_from_iter(&predicate.params),
-                )?;
-                Ok(deleted as u64)
-            }
+        if let Some(sink) = &filter.sink {
+            self.unmark_decoder_log(sink, &predicate)
+        } else {
+            let deleted = self.lock().execute(
+                &format!(
+                    "DELETE FROM decoder_log WHERE id IN (SELECT decoder_log.id FROM {}{})",
+                    predicate.from, predicate.clause
+                ),
+                params_from_iter(&predicate.params),
+            )?;
+            Ok(deleted as u64)
         }
     }
 
@@ -852,29 +974,29 @@ impl Store {
     ) -> Result<u64, StoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let ids: Vec<i64> = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT decoder_log.id FROM {}{}",
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS unmarking (id INTEGER PRIMARY KEY); \
+             DELETE FROM temp.unmarking;",
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO temp.unmarking SELECT decoder_log.id FROM {}{}",
                 predicate.from, predicate.clause
-            ))?;
-            let rows = stmt.query_map(params_from_iter(&predicate.params), |row| row.get(0))?;
-            rows.collect::<Result<_, _>>()?
-        };
-        let mut removed = 0;
-        {
-            let mut unmark =
-                tx.prepare_cached("DELETE FROM decoder_log_sinks WHERE sink = ?1 AND entry = ?2")?;
-            let mut orphan = tx.prepare_cached(
-                "DELETE FROM decoder_log WHERE id = ?1 AND NOT EXISTS \
-                 (SELECT 1 FROM decoder_log_sinks AS m WHERE m.entry = decoder_log.id)",
-            )?;
-            for id in ids {
-                removed += unmark.execute(params![sink, id])? as u64;
-                orphan.execute(params![id])?;
-            }
-        }
+            ),
+            params_from_iter(&predicate.params),
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM decoder_log_sinks \
+             WHERE sink = ?1 AND entry IN (SELECT id FROM temp.unmarking)",
+            params![sink],
+        )?;
+        tx.execute_batch(
+            "DELETE FROM decoder_log WHERE id IN (SELECT id FROM temp.unmarking) AND NOT EXISTS \
+             (SELECT 1 FROM decoder_log_sinks AS m WHERE m.entry = decoder_log.id); \
+             DELETE FROM temp.unmarking;",
+        )?;
         tx.commit()?;
-        Ok(removed)
+        Ok(removed as u64)
     }
 
     pub fn prune_decoder_log_before(&self, cutoff: &str) -> Result<u64, StoreError> {
@@ -936,10 +1058,10 @@ impl Store {
     ) -> Result<i64, StoreError> {
         validate_name(name)?;
         let snapshot = settled(snapshot.clone());
-        snapshot.validate_against(sdrmm_channels::descriptor_table())?;
+        snapshot.validate_against(&sdrmm_decoder::descriptors())?;
+        let conn = self.lock();
         let json = serde_json::to_string(&snapshot)?;
         let now = now_rfc3339();
-        let conn = self.lock();
         conn.execute(
             "INSERT INTO workspaces (name, created_at, updated_at, revision, nodes, snapshot) \
              VALUES (?1, ?2, ?2, 1, ?3, ?4)",
@@ -963,14 +1085,25 @@ impl Store {
         export: &WorkspaceExport,
         notices: &[WorkspaceNoticeKind],
     ) -> Result<i64, StoreError> {
+        self.import_workspace_with(export, notices, &LegacyLogins::default())
+    }
+
+    /// Imports `export`, first giving each login an old output carried its account.
+    pub(crate) fn import_workspace_with(
+        &self,
+        export: &WorkspaceExport,
+        notices: &[WorkspaceNoticeKind],
+        logins: &LegacyLogins,
+    ) -> Result<i64, StoreError> {
         let mut document = export.clone();
         document.snapshot.graph.settle_arrays();
-        document.validate_against(sdrmm_channels::descriptor_table())?;
+        document.validate_against(&sdrmm_decoder::descriptors())?;
         document.forget_absent_nodes();
-        let json = serde_json::to_string(&document.snapshot)?;
         let now = now_rfc3339();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
+        logins.settle(&tx, &mut document.snapshot)?;
+        let json = serde_json::to_string(&document.snapshot)?;
         let name = free_workspace_name(&tx, document.name.trim())?;
         tx.execute(
             "INSERT INTO workspaces (name, created_at, updated_at, revision, nodes, snapshot) \
@@ -991,16 +1124,17 @@ impl Store {
         req: &UpdateWorkspaceRequest,
         author: Option<&str>,
     ) -> Result<WorkspaceDetail, StoreError> {
-        let settled = req.snapshot.clone().map(settled);
-        if let Some(snapshot) = &settled {
-            snapshot.validate_against(sdrmm_channels::descriptor_table())?;
-        }
+        let ours = req
+            .snapshot
+            .clone()
+            .map(|snapshot| Ours::prepare(settled(snapshot), req.revision))
+            .transpose()?;
         if let Some(name) = &req.name {
             validate_name(name)?;
         }
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let (current, held) = read_revision(&tx, id)?;
+        let row = read_row(&tx, id)?;
         if let Some(name) = &req.name {
             tx.execute(
                 "UPDATE workspaces SET name = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1008,18 +1142,11 @@ impl Store {
             )
             .map_err(|err| name_taken(err, name))?;
         }
-        if let Some(ours) = &settled {
-            let held = parse_workspace_snapshot(&held)?;
-            let merged = rebase(&tx, id, req.revision, current, &held, ours)?;
-            if merged != held {
-                let revision = current.saturating_add(1);
-                forget_released_radios(&tx, id, &merged.graph)?;
-                let json = serde_json::to_string(&merged)?;
-                history::record(&tx, id, &json, None, author, revision)?;
-                write_snapshot(&tx, id, &merged, revision)?;
-            }
-        }
-        let detail = read_workspace(&tx, id, author)?;
+        let snapshot = match ours {
+            Some(ours) => ours.write(&tx, id, &row, author)?,
+            None => row.snapshot(&tx, id)?,
+        };
+        let detail = workspace_detail(&tx, id, author, snapshot)?;
         tx.commit()?;
         Ok(detail)
     }
@@ -1054,18 +1181,18 @@ impl Store {
         let after = serde_json::to_string(step.after)?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let (revision, snapshot) = read_revision(&tx, id)?;
+        let row = read_row(&tx, id)?;
         let recorded = history::record(
             &tx,
             id,
-            &snapshot,
+            row.marked(),
             Some(RecordedSettings {
                 node: step.node,
                 before: &before,
                 after: &after,
             }),
             author,
-            revision,
+            row.revision,
         )?;
         tx.commit()?;
         Ok(recorded)
@@ -1086,17 +1213,18 @@ impl Store {
         };
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let (current, held) = read_revision(&tx, id)?;
-        let held = parse_workspace_snapshot(&held)?;
+        let row = read_row(&tx, id)?;
+        let held = row.snapshot(&tx, id)?;
         let saved = read_workspace_state(&tx, id)?;
-        let reached = history::reach(&tx, id, author, step, &held, &saved)?.ok_or(end)?;
-        let revision = current.saturating_add(1);
-        if let Some(settings) = &reached.settings {
-            write_workspace_state(&tx, id, settings)?;
+        let mut reached = history::reach(&tx, id, author, step, &held, &saved)?.ok_or(end)?;
+        let revision = row.revision.saturating_add(1);
+        if let Some(settings) = &mut reached.settings {
+            *settings = settle_workspace_state(&tx, id, settings)?;
         }
-        write_snapshot(&tx, id, &reached.snapshot, revision)?;
-        history::record_step(&tx, id, author, step, &reached, revision)?;
-        let detail = read_workspace(&tx, id, Some(author))?;
+        let upgraded = Upgraded::of(&reached.snapshot)?;
+        upgraded.write(&tx, id, revision)?;
+        history::record_step(&tx, id, author, step, &reached, upgraded.marked(), revision)?;
+        let detail = workspace_detail(&tx, id, Some(author), upgraded.snapshot)?;
         tx.commit()?;
         Ok(SteppedWorkspace {
             detail,
@@ -1158,6 +1286,7 @@ impl Store {
             "DELETE FROM workspace_notices WHERE workspace_id = ?1",
             params![id],
         )?;
+        secrets::collect(&tx)?;
         let active = active_workspace(&tx)?;
         tx.commit()?;
         Ok(active)
@@ -1222,6 +1351,11 @@ impl Store {
         self.conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> MutexGuard<'_, Connection> {
+        self.lock()
     }
 }
 
@@ -1294,54 +1428,89 @@ fn read_workspace_info(conn: &Connection, id: i64) -> Result<WorkspaceInfo, Stor
     .ok_or(StoreError::WorkspaceNotFound(id))
 }
 
+fn upsert_recording_row(conn: &Connection, row: &RecordingRow) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO recordings (stem, name, created_at, device_label, center_hz, \
+         sample_rate, samples, bytes, tags, note, lanes) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(stem) DO UPDATE SET name = excluded.name, \
+         created_at = excluded.created_at, \
+         device_label = excluded.device_label, center_hz = excluded.center_hz, \
+         sample_rate = excluded.sample_rate, samples = excluded.samples, \
+         bytes = excluded.bytes, tags = excluded.tags, note = excluded.note, \
+         lanes = excluded.lanes \
+         WHERE recordings.name IS NOT excluded.name \
+         OR recordings.created_at IS NOT excluded.created_at \
+         OR recordings.device_label IS NOT excluded.device_label \
+         OR recordings.center_hz IS NOT excluded.center_hz \
+         OR recordings.sample_rate IS NOT excluded.sample_rate \
+         OR recordings.samples IS NOT excluded.samples \
+         OR recordings.bytes IS NOT excluded.bytes \
+         OR recordings.tags IS NOT excluded.tags \
+         OR recordings.note IS NOT excluded.note \
+         OR recordings.lanes IS NOT excluded.lanes",
+    )?
+    .execute(params![
+        row.stem,
+        row.name,
+        row.created_at,
+        row.device_label,
+        row.center_hz,
+        row.sample_rate,
+        row.samples as i64,
+        row.bytes as i64,
+        serde_json::to_string(&row.tags)?,
+        row.note,
+        row.lanes
+    ])?;
+    Ok(())
+}
+
+fn prune_recording_rows(conn: &Connection, keep_stems: &[&str]) -> Result<(), StoreError> {
+    if keep_stems.is_empty() {
+        conn.execute("DELETE FROM recordings", [])?;
+        return Ok(());
+    }
+    let placeholders = vec!["?"; keep_stems.len()].join(", ");
+    conn.execute(
+        &format!("DELETE FROM recordings WHERE stem NOT IN ({placeholders})"),
+        params_from_iter(keep_stems),
+    )?;
+    Ok(())
+}
+
 fn read_workspace(
     conn: &Connection,
     id: i64,
     author: Option<&str>,
 ) -> Result<WorkspaceDetail, StoreError> {
-    let info = read_workspace_info(conn, id)?;
-    let json: String = conn.query_row(
-        "SELECT snapshot FROM workspaces WHERE id = ?1",
-        params![id],
-        |row| row.get(0),
-    )?;
+    let snapshot = read_row(conn, id)?.snapshot(conn, id)?;
+    workspace_detail(conn, id, author, snapshot)
+}
+
+/// The detail of workspace `id` around a `snapshot` already parsed from its stored row.
+fn workspace_detail(
+    conn: &Connection,
+    id: i64,
+    author: Option<&str>,
+    snapshot: WorkspaceSnapshot,
+) -> Result<WorkspaceDetail, StoreError> {
     Ok(WorkspaceDetail {
-        info,
-        snapshot: parse_workspace_snapshot(&json)?,
+        info: read_workspace_info(conn, id)?,
+        snapshot,
         history: history::read(conn, id, author)?,
         state: read_workspace_state(conn, id)?,
         notices: coherent_break::read_notices(conn, id)?,
     })
 }
 
-fn read_workspace_state(
-    conn: &Connection,
-    workspace_id: i64,
-) -> Result<WorkspaceState, StoreError> {
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT state FROM workspace_state WHERE workspace_id = ?1",
-            params![workspace_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match stored {
-        Some(json) => Ok(serde_json::from_str::<WorkspaceState>(&json)?.current()),
-        None => Ok(WorkspaceState::new()),
-    }
-}
-
 fn forget_released_radios(
     conn: &Connection,
     id: i64,
+    held: &PatchGraph,
     graph: &PatchGraph,
 ) -> Result<(), StoreError> {
-    let json: String = conn.query_row(
-        "SELECT snapshot FROM workspaces WHERE id = ?1",
-        params![id],
-        |row| row.get(0),
-    )?;
-    let released = graph.released_radios(&parse_workspace_snapshot(&json)?.graph);
+    let released = graph.released_radios(held);
     if released.is_empty() {
         return Ok(());
     }
@@ -1352,47 +1521,51 @@ fn forget_released_radios(
     write_workspace_state(conn, id, &state)
 }
 
-fn write_workspace_state(
-    conn: &Connection,
-    workspace_id: i64,
-    state: &WorkspaceState,
-) -> Result<(), StoreError> {
-    conn.execute(
-        "INSERT INTO workspace_state (workspace_id, updated_at, state) VALUES (?1, ?2, ?3) \
-         ON CONFLICT(workspace_id) DO UPDATE SET updated_at = ?2, state = ?3",
-        params![workspace_id, now_rfc3339(), serde_json::to_string(state)?],
-    )?;
-    Ok(())
+/// A client's snapshot on its way in: checked, and passed through the steps before the store
+/// is locked, so a write made against the revision it holds runs them only there.
+struct Ours {
+    snapshot: WorkspaceSnapshot,
+    sent: u64,
+    upgraded: Upgraded,
 }
 
-fn read_revision(conn: &Connection, id: i64) -> Result<(u64, String), StoreError> {
-    conn.query_row(
-        "SELECT revision, snapshot FROM workspaces WHERE id = ?1",
-        params![id],
-        |row| Ok((row.get::<_, i64>(0)?.unsigned_abs(), row.get(1)?)),
-    )
-    .optional()?
-    .ok_or(StoreError::WorkspaceNotFound(id))
-}
+impl Ours {
+    fn prepare(snapshot: WorkspaceSnapshot, sent: u64) -> Result<Self, StoreError> {
+        snapshot.validate_against(&sdrmm_decoder::descriptors())?;
+        let upgraded = Upgraded::of(&snapshot)?;
+        Ok(Self {
+            snapshot,
+            sent,
+            upgraded,
+        })
+    }
 
-fn write_snapshot(
-    conn: &Connection,
-    id: i64,
-    snapshot: &WorkspaceSnapshot,
-    revision: u64,
-) -> Result<(), StoreError> {
-    conn.execute(
-        "UPDATE workspaces SET snapshot = ?2, nodes = ?3, revision = ?4, updated_at = ?5 \
-         WHERE id = ?1",
-        params![
-            id,
-            serde_json::to_string(snapshot)?,
-            snapshot.graph.nodes.len() as i64,
-            i64::try_from(revision).unwrap_or(i64::MAX),
-            now_rfc3339()
-        ],
-    )?;
-    Ok(())
+    /// Writes this over `row`, merged first when it was made against an older revision, and
+    /// answers the snapshot a read now gives.
+    fn write(
+        self,
+        conn: &Connection,
+        id: i64,
+        row: &StoredRow,
+        author: Option<&str>,
+    ) -> Result<WorkspaceSnapshot, StoreError> {
+        let held = row.snapshot(conn, id)?;
+        let (merged, upgraded) = if self.sent == row.revision {
+            (self.snapshot, self.upgraded)
+        } else {
+            let merged = rebase(conn, id, self.sent, row.revision, &held, &self.snapshot)?;
+            let upgraded = Upgraded::of(&merged)?;
+            (merged, upgraded)
+        };
+        if merged == held {
+            return Ok(held);
+        }
+        let revision = row.revision.saturating_add(1);
+        forget_released_radios(conn, id, &held.graph, &merged.graph)?;
+        history::record(conn, id, upgraded.marked(), None, author, revision)?;
+        upgraded.write(conn, id, revision)?;
+        Ok(upgraded.snapshot)
+    }
 }
 
 fn rebase(
@@ -1403,24 +1576,34 @@ fn rebase(
     held: &WorkspaceSnapshot,
     ours: &WorkspaceSnapshot,
 ) -> Result<WorkspaceSnapshot, StoreError> {
-    if sent == current {
-        return Ok(ours.clone());
-    }
     let conflict = || StoreError::WorkspaceConflict { id, sent, current };
     let base = history::snapshot_at(conn, id, sent)?.ok_or_else(conflict)?;
-    let base = parse_workspace_snapshot(&base)?;
     let mut merged = crate::merge::merge_typed(&base, ours, held).map_err(|_| conflict())?;
     merged.drop_dangling();
     merged
-        .validate_against(sdrmm_channels::descriptor_table())
+        .validate_against(&sdrmm_decoder::descriptors())
         .map_err(|_| conflict())?;
     Ok(merged)
 }
 
+#[cfg(test)]
 fn parse_workspace_snapshot(json: &str) -> Result<WorkspaceSnapshot, serde_json::Error> {
     let mut value: serde_json::Value = serde_json::from_str(json)?;
     steps::upgrade(&mut value);
-    let snapshot: WorkspaceSnapshot = crate::json::from_value(&value)?;
+    typed_snapshot(&value)
+}
+
+/// A snapshot the steps already passed, read as this build's type.
+fn typed_snapshot(value: &serde_json::Value) -> Result<WorkspaceSnapshot, serde_json::Error> {
+    current_snapshot(&value.to_string())
+}
+
+/// A stored text the steps leave as it is, read as this build's type.
+fn current_snapshot(json: &str) -> Result<WorkspaceSnapshot, serde_json::Error> {
+    current_version(serde_json::from_str(json)?)
+}
+
+fn current_version(snapshot: WorkspaceSnapshot) -> Result<WorkspaceSnapshot, serde_json::Error> {
     if snapshot.version != WORKSPACE_SNAPSHOT_VERSION {
         return Err(serde::de::Error::custom(WorkspaceError::Version(
             snapshot.version,
@@ -1429,8 +1612,6 @@ fn parse_workspace_snapshot(json: &str) -> Result<WorkspaceSnapshot, serde_json:
     Ok(snapshot)
 }
 
-const SPLIT_SCOPE_OFFSET_Y: f64 = 420.0;
-
 fn drop_retired_channels(snapshot: &mut serde_json::Value) {
     let retired: HashSet<String> = snapshot
         .get("graph")
@@ -1438,7 +1619,7 @@ fn drop_retired_channels(snapshot: &mut serde_json::Value) {
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|node| node_kind(node) == Some("channel"))
+        .filter(|node| node_kind(node) == Some(NodeKind::Channel.as_str()))
         .filter(|node| {
             node.get("data")
                 .and_then(|data| data.get("channel_type"))
@@ -1488,6 +1669,8 @@ fn remove_nodes(snapshot: &mut serde_json::Value, retired: &HashSet<String>) {
     }
 }
 
+/// A scope wired only to a channel's baseband drew that baseband, so it retires as a baseband
+/// scope. A scope also fed IQ stays a scope and its baseband wire is refused.
 fn migrate_baseband_scopes(snapshot: &mut serde_json::Value) {
     let Some(graph) = snapshot.get_mut("graph") else {
         return;
@@ -1505,48 +1688,18 @@ fn migrate_baseband_scopes(snapshot: &mut serde_json::Value) {
             _ => false,
         };
     }
-    let mut split = HashMap::new();
-    let mut added = Vec::new();
     for node in graph
         .get_mut("nodes")
         .and_then(serde_json::Value::as_array_mut)
         .into_iter()
         .flatten()
     {
-        let Some(id) = node.get("id").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if node_kind(node) != Some("scope") || !tapped.contains(id) {
-            continue;
-        }
-        if !fed.contains(id) {
-            node["kind"] = serde_json::json!("baseband_scope");
-            continue;
-        }
-        let twin = format!("baseband_scope:{id}");
-        let x = node["position"]["x"].as_f64().unwrap_or_default();
-        let y = node["position"]["y"].as_f64().unwrap_or_default() + SPLIT_SCOPE_OFFSET_Y;
-        added.push(serde_json::json!({
-            "id": twin, "kind": "baseband_scope", "position": {"x": x, "y": y}
-        }));
-        split.insert(id.to_owned(), twin);
-    }
-    if let Some(nodes) = graph
-        .get_mut("nodes")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        nodes.extend(added);
-    }
-    for edge in graph
-        .get_mut("edges")
-        .and_then(serde_json::Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        if let Some((sink, "baseband")) = edge_end(edge, "to")
-            && let Some(twin) = split.get(sink)
-        {
-            edge["to"]["node"] = serde_json::json!(twin);
+        let drew_baseband = node
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| tapped.contains(id) && !fed.contains(id));
+        if drew_baseband && node_kind(node) == Some(NodeKind::Scope.as_str()) {
+            node["kind"] = serde_json::json!(steps::RETIRED_BASEBAND_SCOPE);
         }
     }
 }
@@ -1564,10 +1717,17 @@ fn migrate_dataless_nodes(snapshot: &mut serde_json::Value) {
         .into_iter()
         .flatten()
     {
-        let gained_data = matches!(
-            node_kind(node),
-            Some("recorder" | "audio_recorder" | "baseband_recorder" | "scanner" | "decoder_log")
-        );
+        let gained_data = node_kind(node)
+            .and_then(NodeKind::parse)
+            .is_some_and(|kind| {
+                matches!(
+                    kind,
+                    NodeKind::Recorder
+                        | NodeKind::AudioRecorder
+                        | NodeKind::Scanner
+                        | NodeKind::DecoderLog
+                )
+            });
         if gained_data && node.get("data").is_none() {
             node["data"] = serde_json::json!({});
         }
@@ -1583,10 +1743,10 @@ fn migrate_signal_finders(snapshot: &mut serde_json::Value) {
         return;
     };
     for node in nodes {
-        if node_kind(node) != Some("signal_finder") {
+        if node_kind(node) != Some(LEGACY_SIGNAL_FINDER) {
             continue;
         }
-        node["kind"] = serde_json::json!("spectrum_monitor");
+        node["kind"] = serde_json::json!(NodeKind::SpectrumMonitor.as_str());
         if let Some(data) = node
             .get_mut("data")
             .and_then(serde_json::Value::as_object_mut)
@@ -1606,7 +1766,7 @@ fn migrate_device_locks(snapshot: &mut serde_json::Value) {
         return;
     };
     for node in nodes {
-        if node_kind(node) != Some("device") {
+        if node_kind(node) != Some(NodeKind::Device.as_str()) {
             continue;
         }
         let Some(data) = node
@@ -1660,17 +1820,22 @@ fn migrate_control_wires(snapshot: &mut serde_json::Value) {
         .flatten();
     let mut radios: HashSet<String> = HashSet::new();
     let mut decoders: HashSet<String> = HashSet::new();
+    let mut sweepers: HashSet<String> = HashSet::new();
     for node in nodes {
         let Some(id) = node.get("id").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        match node_kind(node) {
-            Some("device") => radios.insert(id.to_owned()),
-            Some("channel") => decoders.insert(id.to_owned()),
-            _ => false,
-        };
+        let kind = node_kind(node);
+        if kind == Some(NodeKind::Device.as_str()) {
+            radios.insert(id.to_owned());
+        } else if kind == Some(NodeKind::Channel.as_str()) {
+            decoders.insert(id.to_owned());
+        } else if kind == Some(NodeKind::Scanner.as_str()) || kind == Some(NodeKind::Hunt.as_str())
+        {
+            sweepers.insert(id.to_owned());
+        }
     }
-    if radios.is_empty() {
+    if radios.is_empty() || sweepers.is_empty() {
         return;
     }
     let Some(edges) = graph
@@ -1699,12 +1864,14 @@ fn migrate_control_wires(snapshot: &mut serde_json::Value) {
     let mut taken: HashSet<String> = HashSet::new();
     let mut moved = Vec::with_capacity(edges.len());
     for edge in edges.drain(..) {
-        let Some((sink, port)) = edge_end(&edge, "to").map(|(n, p)| (n.to_owned(), p.to_owned()))
+        let (Some((source, _)), Some((sink, port))) =
+            (edge_end(&edge, "from"), edge_end(&edge, "to"))
         else {
             moved.push(edge);
             continue;
         };
-        if port != "control" || !radios.contains(&sink) {
+        let sink = sink.to_owned();
+        if port != "control" || !radios.contains(&sink) || !sweepers.contains(source) {
             moved.push(edge);
             continue;
         }
@@ -1734,7 +1901,7 @@ fn migrate_recording_devices(snapshot: &mut serde_json::Value) {
         return;
     };
     for node in nodes {
-        if node.get("kind").and_then(serde_json::Value::as_str) != Some("device") {
+        if node_kind(node) != Some(NodeKind::Device.as_str()) {
             continue;
         }
         let Some(device) = node.get("data").and_then(|data| data.get("device")) else {
@@ -1751,14 +1918,15 @@ fn migrate_recording_devices(snapshot: &mut serde_json::Value) {
         else {
             continue;
         };
-        node["kind"] = serde_json::Value::String("recording".to_owned());
-        node["data"] = serde_json::json!({ "recording": stem });
+        node["data"] = serde_json::json!({
+            "device": { "backend": DeviceBackend::RECORDING.as_str(), "key": stem }
+        });
     }
 }
 
 fn migrated_recording_device_id(device_id: &str) -> Option<String> {
     let stem = legacy_recording_stem(device_id.strip_prefix("virtual:file:")?)?;
-    Some(format!("{}:{stem}", sdrmm_wire::RECORDING_DRIVER_ID))
+    Some(format!("{}:{stem}", DeviceBackend::RECORDING))
 }
 
 fn legacy_recording_stem(path: &str) -> Option<String> {
@@ -1777,10 +1945,10 @@ fn migrate_event_outputs(snapshot: &mut serde_json::Value) {
         return;
     };
     for node in nodes {
-        if node.get("kind").and_then(serde_json::Value::as_str) != Some("chat_output") {
+        if node_kind(node) != Some(LEGACY_CHAT_OUTPUT) {
             continue;
         }
-        node["kind"] = serde_json::Value::String("event_output".to_owned());
+        node["kind"] = serde_json::json!(NodeKind::EventOutput.as_str());
         let Some(target) = node.get_mut("data").and_then(|data| data.get_mut("target")) else {
             continue;
         };
@@ -1806,7 +1974,7 @@ fn migrate_trunk_carriers(snapshot: &mut serde_json::Value) {
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|node| node.get("kind").and_then(serde_json::Value::as_str) == Some("dmr_trunk"))
+        .filter(|node| node_kind(node) == Some(NodeKind::Trunk.as_str()))
         .filter_map(|node| node.get("id")?.as_str().map(str::to_owned))
         .collect();
     if systems.is_empty() {
@@ -1840,7 +2008,7 @@ fn migrate_call_buffers(snapshot: &mut serde_json::Value) {
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|node| node.get("kind").and_then(serde_json::Value::as_str) == Some("call_buffer"))
+        .filter(|node| node_kind(node) == Some(LEGACY_CALL_BUFFER))
         .filter_map(|node| node.get("id")?.as_str().map(str::to_owned))
         .collect();
     if legacy_ids.is_empty() {
@@ -1851,7 +2019,7 @@ fn migrate_call_buffers(snapshot: &mut serde_json::Value) {
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|node| node.get("kind").and_then(serde_json::Value::as_str) == Some("dmr_trunk"))
+        .filter(|node| node_kind(node) == Some(NodeKind::Trunk.as_str()))
         .filter_map(|node| node.get("id")?.as_str().map(str::to_owned))
         .collect();
     if let Some(nodes) = graph
@@ -1877,14 +2045,14 @@ fn migrate_call_buffers(snapshot: &mut serde_json::Value) {
                 .get("to")
                 .and_then(|end| end.get("node"))
                 .and_then(serde_json::Value::as_str);
-            !source.is_some_and(|id| legacy_ids.contains(id))
-                && !target.is_some_and(|id| legacy_ids.contains(id))
-                && !(source.is_some_and(|id| systems.contains(id))
-                    && edge
-                        .get("from")
-                        .and_then(|end| end.get("port"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("trunk_audio"))
+            let legacy = |end: Option<&str>| end.is_some_and(|id| legacy_ids.contains(id));
+            let trunk_audio = source.is_some_and(|id| systems.contains(id))
+                && edge
+                    .get("from")
+                    .and_then(|end| end.get("port"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("trunk_audio");
+            !(legacy(source) || legacy(target) || trunk_audio)
         });
         for edge in edges {
             let target_is_system = edge
@@ -2021,8 +2189,10 @@ impl DecoderLogPredicate {
         filter: &DecoderLogQuery,
         workspace: Option<i64>,
         run_start: &str,
+        named: &[String],
     ) -> Result<Self, StoreError> {
         let sources_term: String;
+        let search_term: String;
         let mut terms: Vec<&str> = Vec::new();
         let mut params = Vec::new();
         let kinds_term: String;
@@ -2074,13 +2244,10 @@ impl DecoderLogPredicate {
             params.push(Value::Text(normalize_timestamp(until)?));
         }
         if let Some(q) = &filter.q {
-            terms.push(
-                "(decoder_log.station LIKE ? ESCAPE '\\' OR decoder_log.summary LIKE ? ESCAPE '\\')",
-            );
-            let pattern = Value::Text(format!("%{}%", escape_like(q)));
-            params.push(pattern.clone());
-            params.push(pattern);
+            search_term = search_clause(q, named, workspace, &mut params);
+            terms.push(&search_term);
         }
+
         let clause = if terms.is_empty() {
             String::new()
         } else {
@@ -2093,6 +2260,30 @@ impl DecoderLogPredicate {
             params,
         })
     }
+}
+
+/// The search term: a row matches on its station, summary or transcript, and a row naming no
+/// station also matches when the operator named the node that heard it after `q`.
+fn search_clause(
+    q: &str,
+    named: &[String],
+    workspace: Option<i64>,
+    params: &mut Vec<Value>,
+) -> String {
+    let pattern = Value::Text(format!("%{}%", escape_like(q)));
+    params.extend([pattern.clone(), pattern.clone(), pattern]);
+    let text = "decoder_log.station LIKE ? ESCAPE '\\' OR decoder_log.summary LIKE ? ESCAPE '\\' \
+                OR json_extract(decoder_log.event, '$.data.transcript') LIKE ? ESCAPE '\\'";
+    let Some(workspace) = workspace.filter(|_| !named.is_empty()) else {
+        return format!("({text})");
+    };
+    params.push(Value::Integer(workspace));
+    params.extend(named.iter().cloned().map(Value::Text));
+    let holes = vec!["?"; named.len()].join(", ");
+    format!(
+        "({text} OR (decoder_log.station IS NULL AND decoder_log.workspace = ? \
+         AND decoder_log.node IN ({holes})))"
+    )
 }
 
 fn scope_clause(
@@ -2155,6 +2346,13 @@ pub(crate) fn rfc3339(ts: jiff::Timestamp) -> String {
     format!("{ts:.9}")
 }
 
+fn share_with_other_processes(conn: &Connection) -> Result<(), StoreError> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(())
+}
+
 fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let done = usize::try_from(version).unwrap_or(0);
@@ -2194,20 +2392,27 @@ pub fn rfc3339_now() -> String {
     now_rfc3339()
 }
 
+mod accounts;
 mod arrays;
 mod audio_fx_lift;
 mod coherent_break;
 mod cps;
 mod history;
+mod legacy_logins;
 mod log_groups;
 mod nanovna;
 mod phones;
-mod remote;
+mod secrets;
+mod sessions;
 mod steps;
+mod upgraded;
 
+pub(crate) use legacy_logins::LegacyLogins;
 pub(crate) use phones::{OfferFailure, OfferRow, PairWrite, PhoneRow};
-pub use remote::RemotePairing;
+pub(crate) use sessions::SessionRow;
 pub(crate) use steps::upgrade_import;
 
+#[cfg(test)]
+mod recording_sync_tests;
 #[cfg(test)]
 mod tests;

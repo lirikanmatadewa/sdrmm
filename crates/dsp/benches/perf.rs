@@ -9,7 +9,7 @@ use std::hint::black_box;
 
 use criterion::{Criterion, Throughput};
 use num_complex::Complex;
-use sdrmm_dsp::{fft::FftPair, xcorr::XCorr};
+use sdrmm_dsp::{array::xcorr::XCorr, math::fft::FftPair};
 
 fn resampling(c: &mut Criterion) {
     let input = pseudo(2048, 0xF12);
@@ -31,6 +31,15 @@ fn resampling(c: &mut Criterion) {
             });
         });
     }
+    let real: Vec<f32> = input.iter().map(|sample| sample.re).collect();
+    let mut real_output = Vec::new();
+    let mut real_resampler = sdrmm_dsp::RealResampler::new(44_100.0 / 48_000.0, 0.18, 0.31, 60.0);
+    group.bench_function("real_48000_to_44100", |b| {
+        b.iter(|| {
+            real_resampler.process(black_box(&real), &mut real_output);
+            black_box(&real_output);
+        });
+    });
     group.finish();
 }
 
@@ -59,11 +68,42 @@ fn fir(c: &mut Criterion) {
             });
         });
     }
+    let mut halfband = sdrmm_dsp::Decimator::new(&sdrmm_dsp::design_halfband(63, 100.0), 2);
+    let mut output = Vec::new();
+    group.bench_function("complex_halfband_63_by_2", |b| {
+        b.iter(|| {
+            halfband.process(black_box(&input), &mut output);
+            black_box(&output);
+        });
+    });
     let mut filter = sdrmm_dsp::FirC::new(&complex_taps);
     let mut output = Vec::new();
     group.bench_function("complex_taps_127", |b| {
         b.iter(|| {
             filter.process(black_box(&input), &mut output);
+            black_box(&output);
+        });
+    });
+    let long_taps = sdrmm_dsp::design_lowpass_kaiser(511, 0.11, 90.0);
+    let mut direct_long = sdrmm_dsp::Decimator::new(&long_taps, 1);
+    let mut fast_long = sdrmm_dsp::FastFir::real(&long_taps);
+    let mut output = Vec::new();
+    group.bench_function("complex_511_direct", |b| {
+        b.iter(|| {
+            direct_long.process(black_box(&input), &mut output);
+            black_box(&output);
+        });
+    });
+    group.bench_function("complex_511_fast_fir", |b| {
+        b.iter(|| {
+            fast_long.process(black_box(&input), &mut output);
+            black_box(&output);
+        });
+    });
+    let mut interp = sdrmm_dsp::Interpolator::new(&sdrmm_dsp::design_halfband(63, 100.0), 2);
+    group.bench_function("interp_halfband_63_by_2", |b| {
+        b.iter(|| {
+            interp.process(black_box(&input), &mut output);
             black_box(&output);
         });
     });
@@ -96,7 +136,7 @@ fn tuning(c: &mut Criterion) {
         let mut downconverters: Vec<_> = (0..channels)
             .map(|index| {
                 let rate = if index % 4 == 1 { 240_000.0 } else { 48_000.0 };
-                let offset = 100_000.0 + index as f64 * 25_000.0;
+                let offset = 100_000.0 + f64::from(index) * 25_000.0;
                 let mut ddc = sdrmm_dsp::Ddc::new(20_000_000.0, rate, offset).expect("rates");
                 ddc.process(&input, &mut out);
                 ddc
@@ -112,12 +152,26 @@ fn tuning(c: &mut Criterion) {
             });
         });
     }
+    let mut channelizer =
+        sdrmm_dsp::Channelizer::new(12, 9, 0.044, &[-5, -1, 0, 3, 4]).expect("shape");
+    let mut lanes = vec![Vec::new(); 5];
+    group.bench_function("channelizer_12_bins", |b| {
+        b.iter(|| {
+            channelizer.process(black_box(&input), &mut lanes);
+            black_box(&lanes);
+        });
+    });
+    group.bench_function("ddc_design_48000", |b| {
+        b.iter(|| {
+            black_box(sdrmm_dsp::Ddc::new(20_000_000.0, 48_000.0, 187_500.0).expect("rates"))
+        });
+    });
     group.finish();
 }
 
 struct SharedBand {
     index: usize,
-    decimator: sdrmm_dsp::subband::SubbandDecimator,
+    decimator: sdrmm_dsp::tuning::subband::SubbandDecimator,
     output: Vec<Complex<f32>>,
 }
 
@@ -158,7 +212,7 @@ fn shared_tuning(c: &mut Criterion) {
 
 fn shared_tuning_at_rate(c: &mut Criterion, input_rate: f64, block_len: usize, name: &str) {
     let input = pseudo(block_len, 0x5B);
-    let plan = sdrmm_dsp::subband::SubbandPlan::new(input_rate).expect("rate");
+    let plan = sdrmm_dsp::tuning::subband::SubbandPlan::new(input_rate).expect("rate");
     let mut output = Vec::new();
     let mut group = c.benchmark_group(name);
     group.throughput(Throughput::Elements(input.len() as u64));
@@ -171,9 +225,9 @@ fn shared_tuning_at_rate(c: &mut Criterion, input_rate: f64, block_len: usize, n
             let settings: Vec<_> = (0..count)
                 .map(|index| {
                     let offset = if spread && count > 1 {
-                        input_rate * (0.88 * index as f64 / (count - 1) as f64 - 0.44)
+                        input_rate * (0.88 * f64::from(index) / f64::from(count - 1) - 0.44)
                     } else {
-                        start + index as f64 * 25_000.0
+                        start + f64::from(index) * 25_000.0
                     };
                     let rate = if index % 4 == 1 { 240_000.0 } else { 48_000.0 };
                     let offset = protected_offset(plan, offset, rate);
@@ -241,11 +295,11 @@ fn shared_tuning_at_rate(c: &mut Criterion, input_rate: f64, block_len: usize, n
     group.finish();
 }
 
-fn protected_offset(plan: sdrmm_dsp::subband::SubbandPlan, offset: f64, rate: f64) -> f64 {
+fn protected_offset(plan: sdrmm_dsp::tuning::subband::SubbandPlan, offset: f64, rate: f64) -> f64 {
     if plan.select(offset, rate).is_some() {
         return offset;
     }
-    let center = (0..sdrmm_dsp::subband::SUBBANDS)
+    let center = (0..sdrmm_dsp::tuning::subband::SUBBANDS)
         .map(|band| plan.center(band))
         .min_by(|a, b| (a - offset).abs().total_cmp(&(b - offset).abs()))
         .expect("subbands");
@@ -292,6 +346,22 @@ fn spectrum(c: &mut Criterion) {
         b.iter(|| {
             analyzer.power_db(black_box(&input), &mut out);
             black_box(&out);
+        });
+    });
+    let mut average = sdrmm_dsp::PowerAverage::new(4_096);
+    group.bench_function("average_4096", |b| {
+        b.iter(|| {
+            analyzer.accumulate(black_box(&input), &mut average);
+            average.take_db(&mut out);
+            black_box(&out);
+        });
+    });
+    let clipped = pseudo(65_536, 0xC11);
+    group.bench_function("clipped_and_peak_65536", |b| {
+        b.iter(|| {
+            black_box(sdrmm_dsp::audio::clip::clipped_and_peak(black_box(
+                &clipped,
+            )))
         });
     });
     group.finish();

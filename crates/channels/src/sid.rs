@@ -1,17 +1,22 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{KindSpec, NumberSpec, SettingField};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 mod stations;
 mod tracker;
 
 use std::{ops::Range, sync::LazyLock};
 
 use num_complex::Complex;
-use sdrmm_dsp::airtime::PowerFrames;
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EventKind,
-    MAX_SID_REPORT_S, MAX_SID_THRESHOLD_DB, MIN_SID_REPORT_S, MIN_SID_THRESHOLD_DB, SidParams,
-    SidReport, SidStationLevel,
-};
+use sdrmm_dsp::measure::airtime::PowerFrames;
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
+};
 use stations::Station;
 use tracker::Tracker;
 
@@ -26,21 +31,17 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "sid".to_owned(),
     name: "SID monitor".to_owned(),
     summary: "Solar flares in VLF transmitter levels".to_owned(),
-    family: DecoderFamily::Utility,
+    family: DecoderFamily::UTILITY,
+    verification: sdrmm_wire::Verification::OwnModulator,
     bandwidth_hz: 2.0 * USABLE_HALF_HZ,
     input_rate_hz: RATE,
     has_audio: false,
-    emits: vec![EventKind::Sid],
+    emits: vec![EventKind::named("sid")],
     ..ChannelDescriptor::default()
 });
 
 fn params(settings: &ChannelSettings) -> Result<SidParams, ChannelError> {
-    let ChannelParams::Sid(params) = &settings.params else {
-        return Err(ChannelError::InvalidSettings(format!(
-            "SID channel got {} params",
-            settings.params.type_id()
-        )));
-    };
+    let params: SidParams = sdrmm_decoder::settings_of(settings)?;
     if !(MIN_SID_REPORT_S..=MAX_SID_REPORT_S).contains(&params.report_s) {
         return Err(ChannelError::InvalidSettings(format!(
             "report interval must be {MIN_SID_REPORT_S}..={MAX_SID_REPORT_S} s, got {}",
@@ -55,15 +56,15 @@ fn params(settings: &ChannelSettings) -> Result<SidParams, ChannelError> {
             params.threshold_db
         )));
     }
-    Ok(*params)
+    Ok(params)
 }
 
 pub(crate) fn occupied_band() -> (f64, f64) {
     (-USABLE_HALF_HZ, USABLE_HALF_HZ)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    ChannelFilter::Passthrough
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::Passthrough
 }
 
 fn bin_of(offset_hz: f64) -> f64 {
@@ -88,22 +89,33 @@ fn db(power: f64) -> f32 {
 
 struct Lane {
     station: Station,
+    offset_hz: f64,
     bins: Range<usize>,
     tracker: Tracker,
+    /// The receiver's LO artifact sits on the station, so nothing is read from it.
+    hidden: bool,
 }
 
-fn lanes(frequency_hz: f64, artifact_hz: Option<f64>) -> Vec<Lane> {
+impl Lane {
+    /// Starts over with the LO artifact at `artifact_hz`.
+    fn restart(&mut self, artifact_hz: Option<f64>) {
+        self.hidden = artifact_hz
+            .is_some_and(|at| (self.offset_hz - at).abs() <= ARTIFACT_GUARD_HZ + STATION_HALF_HZ);
+        self.tracker.reset();
+    }
+}
+
+fn lanes(frequency_hz: f64) -> Vec<Lane> {
     stations::within(frequency_hz - USABLE_HALF_HZ, frequency_hz + USABLE_HALF_HZ)
-        .filter(|station| {
-            artifact_hz.is_none_or(|at| {
-                (station.frequency_hz - frequency_hz - at).abs()
-                    > ARTIFACT_GUARD_HZ + STATION_HALF_HZ
-            })
-        })
-        .map(|station| Lane {
-            bins: bins_around(station.frequency_hz - frequency_hz, STATION_HALF_HZ),
-            station,
-            tracker: Tracker::default(),
+        .map(|station| {
+            let offset_hz = station.frequency_hz - frequency_hz;
+            Lane {
+                bins: bins_around(offset_hz, STATION_HALF_HZ),
+                offset_hz,
+                station,
+                tracker: Tracker::default(),
+                hidden: false,
+            }
         })
         .collect()
 }
@@ -160,17 +172,28 @@ pub struct SidChannel {
 }
 
 impl SidChannel {
-    fn rebuild(&mut self) {
+    /// Starts every measurement over, which allocates nothing: the LO artifact moves on the
+    /// DSP thread.
+    fn restart(&mut self) {
         self.frames.reset();
         self.window.reset();
-        self.lanes = lanes(self.frequency_hz, self.artifact_hz);
+        let artifact_hz = self.artifact_hz;
+        self.lanes
+            .iter_mut()
+            .for_each(|lane| lane.restart(artifact_hz));
+    }
+
+    fn rebuild(&mut self) {
+        self.lanes = lanes(self.frequency_hz);
+        self.restart();
     }
 }
 
-fn report(params: &SidParams, window: &mut Window, lanes: &mut [Lane]) -> SidReport {
+fn report(params: SidParams, window: &mut Window, lanes: &mut [Lane]) -> SidReport {
     let floor = window.floor();
     let stations = lanes
         .iter_mut()
+        .filter(|lane| !lane.hidden)
         .map(|lane| {
             let power = window.band(lane.bins.clone());
             let noise = floor * lane.bins.len() as f64;
@@ -199,24 +222,29 @@ fn report(params: &SidParams, window: &mut Window, lanes: &mut [Lane]) -> SidRep
     }
 }
 
-impl ChannelRx for SidChannel {
+impl NativeChannel for SidChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         Ok(Self {
             params: params(&settings)?,
-            lanes: lanes(settings.frequency_hz, None),
+            lanes: lanes(settings.frequency_hz),
             frequency_hz: settings.frequency_hz,
             artifact_hz: None,
             frames: PowerFrames::new(FFT_LEN),
             window: Window::new(),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for SidChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let params = params(&settings)?;
         let moved = settings.frequency_hz != self.frequency_hz;
         let paced = params.report_s != self.params.report_s;
@@ -231,14 +259,10 @@ impl ChannelRx for SidChannel {
         Ok(())
     }
 
-    fn retuned(&mut self) {
-        self.rebuild();
-    }
-
     fn lo_artifact_at(&mut self, offset_hz: Option<f64>) {
         if offset_hz != self.artifact_hz {
             self.artifact_hz = offset_hz;
-            self.rebuild();
+            self.restart();
         }
     }
 
@@ -259,12 +283,58 @@ impl ChannelRx for SidChannel {
             window.add(power);
             if window.frames >= due {
                 out.events
-                    .push(DecoderEvent::Sid(report(params, window, lanes)));
+                    .push(DecoderEvent::of(&report(*params, window, lanes)));
                 window.reset();
             }
         });
     }
 }
 
+pub(crate) fn sid_decoder() -> Native<SidParams> {
+    let decoder = Native::new::<SidChannel>(|_| occupied_band())
+        .lossless("a measurement has no frames to lose")
+        .filter(|_| Ok(channel_filter()))
+        .home(30_000.0)
+        .form(sid_form)
+        .kinds(sid_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn sid_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new(
+            "report_s",
+            "Every",
+            NumberSpec::new(
+                f64::from(MIN_SID_REPORT_S),
+                f64::from(MAX_SID_REPORT_S),
+                1.0,
+            )
+            .unit("s"),
+        )
+        .title("Averaging interval of each report"),
+        SettingField::new(
+            "threshold_db",
+            "Threshold",
+            NumberSpec::new(
+                f64::from(MIN_SID_THRESHOLD_DB),
+                f64::from(MAX_SID_THRESHOLD_DB),
+                0.5,
+            )
+            .unit("dB"),
+        )
+        .title("Level change against the baseline that counts as a disturbance"),
+    ]
+}
+
+fn sid_kinds() -> Vec<KindSpec> {
+    vec![sid_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

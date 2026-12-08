@@ -1,8 +1,9 @@
 use std::f32::consts::FRAC_PI_4;
 use std::f64::consts::TAU;
 
+use crate::stanag::StanagInterleave;
+use crate::stanag::StanagRate;
 use num_complex::Complex;
-use sdrmm_wire::{StanagInterleave, StanagRate};
 
 const SAMPLES_PER_SYMBOL: usize = 2;
 const SEGMENT: usize = 32;
@@ -94,7 +95,8 @@ impl PreambleSearch {
         if x.len() <= span || x.len() > self.matched[0].len() {
             return Preamble::Missing;
         }
-        let rms = (x.iter().map(|s| s.norm_sqr()).sum::<f32>() / x.len() as f32).sqrt();
+        let rms =
+            (x.iter().map(num_complex::Complex::norm_sqr).sum::<f32>() / x.len() as f32).sqrt();
         if rms <= f32::MIN_POSITIVE {
             return Preamble::Missing;
         }

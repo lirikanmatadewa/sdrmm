@@ -1,5 +1,5 @@
 use num_complex::Complex;
-use sdrmm_dsp::fft::FftPair;
+use sdrmm_dsp::math::fft::FftPair;
 
 use super::super::CHANNEL_RATE;
 
@@ -39,7 +39,10 @@ fn gain(hz: f64) -> f64 {
     } else if hz >= STOP_HZ {
         0.0
     } else {
-        0.5 * (1.0 + (std::f64::consts::PI * (hz - PASS_HZ) / (STOP_HZ - PASS_HZ)).cos())
+        f64::midpoint(
+            1.0,
+            (std::f64::consts::PI * (hz - PASS_HZ) / (STOP_HZ - PASS_HZ)).cos(),
+        )
     }
 }
 
@@ -69,6 +72,11 @@ impl Channelizer {
 
     pub fn oldest(&self) -> u64 {
         self.frames.saturating_sub(HISTORY as u64)
+    }
+
+    /// Makes room for blocks of up to `block` samples, so the first one grows nothing.
+    pub fn hold(&mut self, block: usize) {
+        self.pending.reserve(self.size + block);
     }
 
     pub fn push(&mut self, input: &[Complex<f32>]) {

@@ -2,8 +2,7 @@ use std::time::Instant;
 
 use sdrmm_wire::{
     DfBearing, DfEstimate, NavMode, NavTargetKind, PositionFix, TriangulationParams,
-    fusion::{BearingSource, FusionDecay},
-    geo::{self, Enu, LatLon},
+    fusion::BearingSource, fusion::FusionDecay, geo, geo::Enu, geo::LatLon,
 };
 
 use super::{
@@ -95,6 +94,7 @@ fn fix_at(at: LatLon) -> PositionFix {
         speed_mps: None,
         track_deg: None,
         time: AT.to_owned(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude::default(),
     }
 }
@@ -249,7 +249,7 @@ fn with_heading(bearing: DfBearing, heading_sigma_deg: f32) -> DfBearing {
 fn hunt_mark(heading_accuracy_deg: f64) -> DfBearing {
     let params = sdrmm_wire::HuntSweepParams::default();
     let mut hunt =
-        sdrmm_channels::hunt_sweep::SweepDf::new("hunt".to_owned(), "car".to_owned(), &params)
+        sdrmm_array::hunt_sweep::SweepDf::new("hunt".to_owned(), "car".to_owned(), &params)
             .expect("hunt sweep");
     let at_s = AT.parse::<jiff::Timestamp>().expect("time").as_second() as f64;
     let fix = PositionFix {
@@ -879,6 +879,25 @@ fn a_reset_forgets_bearings_but_keeps_the_guide() {
 }
 
 #[test]
+fn a_guide_before_the_node_is_configured_is_kept() {
+    let hub = FusionHub::default();
+    assert!(hub.guide("cross", Some(&fix_at(HOME)), 0.0).is_none());
+    hub.configure("cross", &TriangulationParams::default());
+    let seen = hub
+        .observe("cross", &aimed("roof", HOME, 45.0, 3.0), 1.0, AT)
+        .expect("accepted");
+    assert!(!seen.state.no_guide_position);
+    assert!(seen.state.nav.is_some());
+    hub.guide("cross", None, 2.0);
+    hub.forget("cross");
+    hub.configure("cross", &TriangulationParams::default());
+    let unguided = hub
+        .observe("cross", &aimed("roof", HOME, 45.0, 3.0), 3.0, AT)
+        .expect("accepted");
+    assert!(unguided.state.no_guide_position);
+}
+
+#[test]
 fn a_frame_is_sent_at_most_once_a_second_with_the_north_row_first() {
     let target = geo::destination(HOME, 0.0, 4_000.0);
     let east = geo::destination(HOME, 90.0, 4_000.0);
@@ -989,13 +1008,22 @@ fn triangulation_graph(extent_km: f64) -> PatchGraph {
 async fn a_triangulation_with_bad_settings_stops_fusing() {
     let store = Arc::new(crate::Store::open(None).expect("store"));
     let state = crate::tests::state_over(store);
-    assert!(reconcile(&state, &triangulation_graph(12.8)).is_empty());
+    let settle = |extent_km: f64| {
+        FOLLOWER.part.pass(&state, |refusals| {
+            reconcile(&state, &triangulation_graph(extent_km), refusals);
+        });
+    };
+    settle(12.8);
+    assert!(state.problems.of("cross").is_empty());
     assert!(state.fusion.state("cross").is_some());
     assert!(state.surfaces.subscribe("cross").is_some());
-    let refused = reconcile(&state, &triangulation_graph(500.0));
+    settle(500.0);
     assert_eq!(
-        refused,
-        [("cross".to_owned(), "Extent out of range".to_owned())]
+        state
+            .problems
+            .from(sdrmm_wire::ProblemSource::Triangulation),
+        [("cross".to_owned(), "Extent out of range".to_owned())],
+        "the refusal is on the node"
     );
     assert!(state.fusion.state("cross").is_none());
     assert!(state.surfaces.subscribe("cross").is_none());
@@ -1005,6 +1033,11 @@ async fn a_triangulation_with_bad_settings_stops_fusing() {
             .observe("cross", &aimed("roof", HOME, 45.0, 3.0), 0.0, AT),
         Err(Refusal::Unknown)
     ));
+    settle(12.8);
+    assert!(
+        state.problems.of("cross").is_empty(),
+        "a fixed triangulation still says it is refused"
+    );
 }
 
 #[test]

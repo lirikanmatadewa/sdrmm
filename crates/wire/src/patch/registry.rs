@@ -2,25 +2,33 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::{
-    ARRAY_LANE_PORT, ARRAY_PORT, AUDIO_PORT, Accept, AudioRecorderNode, BASEBAND_PORT, BEAM_PORT,
-    BEARING_PORT, CONTROL_PORT, ChannelNode, DecoderLogNode, DeviceNode, DmrTrunkNode, EVENTS_PORT,
+    ARRAY_LANE_PORT, ARRAY_PORT, AUDIO_PORT, Accept, AudioOrigin, AudioRecorderNode, BASEBAND_PORT,
+    BasebandOrigin, CONTROL_PORT, ChannelNode, DecoderLogNode, DeviceNode, EVENTS_PORT,
     EventOutputNode, GpsNode, HuntNode, IQ_PORT, IqOrigin, Keeps, NodeCategory, POSITION_PORT,
-    Payload, PortRepeat, PortSpec, PortType as P, PortTypeInfo, RADAR_TRUTH_PORT, RADAR_TX_PORT,
-    RecorderNode, RecordingNode, STEER_PORT, STITCH_WIDE_PORT, ScannerNode, SignalGenNode,
-    SignalMapNode, TriangulationNode, VIDEO_PORT, input, output,
+    Payload, PortRepeat, PortSpec, PortType as P, PortTypeInfo, RecorderNode, ScannerNode,
+    SignalMapNode, SpeakerNode, TRANSMIT_PORT, TriangulationNode, TrunkNode, VIDEO_PORT, input,
+    output,
 };
 use crate::{
-    channel::ChannelDescriptor,
+    aim::AimNode,
+    channel::{ChannelDescriptor, DecoderFamily, SettingField},
     control::ControlVerb,
     decode::{Capability, EventKind, EventKindEntry, KindSet},
+    device::Direction,
     filter::EventFilterNode,
     monitor::SpectrumMonitorNode,
     network::NetworkExportNode,
-    processor::processors,
+    note::NoteNode,
+    processor::{ProcessorType, processor_type, processor_types},
     propagation::PropagationNode,
     rotator::RotatorNode,
     satellite::SatelliteNode,
-    timemachine::TimeMachineNode,
+    schedule::ScheduleNode,
+    sky_scan::SkyScanNode,
+    speech::TranscriberNode,
+    stream_out::StreamOutNode,
+    transmit::{EncoderNode, MicrophoneNode, TransmitNode},
+    voice_chat::VoiceChatNode,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -87,6 +95,26 @@ impl Face {
     }
 }
 
+/// The registry a node picks the type it runs from: decoders, encoders or plugin processors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Picks {
+    Decoder,
+    Encoder,
+    Processor,
+}
+
+impl Picks {
+    const fn of(body: &NodeBody) -> Option<Self> {
+        match body {
+            NodeBody::Channel(_) => Some(Self::Decoder),
+            NodeBody::Encoder(_) => Some(Self::Encoder),
+            NodeBody::Processor(_) => Some(Self::Processor),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct NodeTypeInfo {
     pub kind: NodeKind,
@@ -97,9 +125,13 @@ pub struct NodeTypeInfo {
     pub role: Role,
     pub face: Face,
     pub ports: Vec<PortSpec>,
-    #[serde(default)]
-    pub needs_channel_type: bool,
+    /// Where a node of this kind picks the type it runs, when it is added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picks: Option<Picks>,
     pub default_body: NodeBody,
+    /// The form a face renders for this node's settings, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SettingField>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -107,6 +139,30 @@ pub struct PatchCatalog {
     pub nodes: Vec<NodeTypeInfo>,
     pub port_types: Vec<PortTypeInfo>,
     pub event_kinds: Vec<EventKindEntry>,
+    #[serde(default)]
+    pub feeds: Vec<crate::decode::FeedEntry>,
+    /// Array processors, built in and from plugins.
+    #[serde(default)]
+    pub processors: Vec<ProcessorType>,
+    /// Decoder groups in palette order, built in first.
+    #[serde(default)]
+    pub families: Vec<FamilyEntry>,
+}
+
+/// A decoder group and the heading it shows under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FamilyEntry {
+    pub id: DecoderFamily,
+    pub title: String,
+}
+
+impl From<&DecoderFamily> for FamilyEntry {
+    fn from(family: &DecoderFamily) -> Self {
+        Self {
+            id: family.clone(),
+            title: family.title(),
+        }
+    }
 }
 
 impl PatchCatalog {
@@ -115,8 +171,32 @@ impl PatchCatalog {
         Self {
             nodes: NodeKind::ALL.iter().map(|kind| kind.info()).collect(),
             port_types: P::ALL.iter().map(|port_type| port_type.info()).collect(),
-            event_kinds: EventKind::entries(),
+            event_kinds: crate::decode::catalog().entries(),
+            feeds: crate::decode::catalog().feed_entries(),
+            processors: processor_types()
+                .iter()
+                .map(ProcessorType::resolved)
+                .collect(),
+            families: DecoderFamily::BUILT_IN
+                .iter()
+                .map(FamilyEntry::from)
+                .collect(),
         }
+    }
+
+    /// Adds the groups `decoders` bring beyond the built-in ones, by name.
+    #[must_use]
+    pub fn with_families_of(mut self, decoders: &[ChannelDescriptor]) -> Self {
+        let mut added: Vec<&DecoderFamily> = decoders
+            .iter()
+            .map(|decoder| &decoder.family)
+            .filter(|family| !DecoderFamily::BUILT_IN.contains(family))
+            .collect();
+        added.sort();
+        added.dedup();
+        self.families
+            .extend(added.into_iter().map(FamilyEntry::from));
+        self
     }
 }
 
@@ -132,8 +212,9 @@ impl NodeKind {
             role: self.role(),
             face: self.face(),
             ports: self.ports(),
-            needs_channel_type: matches!(default_body, NodeBody::Channel(_)),
+            picks: Picks::of(&default_body),
             default_body,
+            settings: self.settings(),
         }
     }
 }
@@ -145,15 +226,28 @@ impl std::fmt::Display for NodeKind {
 }
 
 const ANY_IQ: &[IqOrigin] = IqOrigin::ALL;
+const ANY_AUDIO: &[AudioOrigin] = AudioOrigin::ALL;
+const ANY_BASEBAND: &[BasebandOrigin] = BasebandOrigin::ALL;
+const CHANNEL_BASEBAND: &[BasebandOrigin] = &[BasebandOrigin::Channel];
+const ENCODED: &[BasebandOrigin] = &[BasebandOrigin::Encoder];
+const CHANNEL_AUDIO: &[AudioOrigin] = &[AudioOrigin::Channel];
+const VOICE: &[AudioOrigin] = &[AudioOrigin::Voice];
 const RADIO_IQ: &[IqOrigin] = &[IqOrigin::Radio];
-const DERIVED_IQ: &[IqOrigin] = &[IqOrigin::Derived];
 const CHANNEL_VERBS: &[ControlVerb] =
     &[ControlVerb::Tune, ControlVerb::Doppler, ControlVerb::Sweep];
 const SWEEP: &[ControlVerb] = &[ControlVerb::Sweep];
-const SATELLITE_VERBS: &[ControlVerb] =
-    &[ControlVerb::Tune, ControlVerb::Doppler, ControlVerb::Point];
+const SATELLITE_VERBS: &[ControlVerb] = &[
+    ControlVerb::Tune,
+    ControlVerb::Doppler,
+    ControlVerb::Point,
+    ControlVerb::Run,
+];
+const RUN: &[ControlVerb] = &[ControlVerb::Run];
 const POINT: &[ControlVerb] = &[ControlVerb::Point];
 const NETWORK_SOURCE: &str = "source";
+const TRANSMIT_SOURCE: &str = "source";
+const RECORD_SOURCE: &str = "source";
+const RUN_TAKE: &str = "Armed, it records only while a schedule or satellite says so";
 
 fn iq_in() -> PortSpec {
     input(IQ_PORT, Payload::iq(ANY_IQ))
@@ -167,12 +261,18 @@ fn position_in() -> PortSpec {
     input(POSITION_PORT, Payload::Position)
 }
 
-fn audio_in() -> PortSpec {
-    input(AUDIO_PORT, Payload::Audio).many()
+fn audio_in(origins: &[AudioOrigin]) -> PortSpec {
+    input(AUDIO_PORT, Payload::audio(origins)).many()
 }
 
-fn audio_out() -> PortSpec {
-    output(AUDIO_PORT, Payload::Audio)
+fn audio_out(origins: &[AudioOrigin]) -> PortSpec {
+    output(AUDIO_PORT, Payload::audio(origins))
+}
+
+fn run_in(note: &'static str) -> PortSpec {
+    input(CONTROL_PORT, Payload::control(RUN))
+        .many()
+        .noted(note)
 }
 
 fn events_in(accept: Accept) -> PortSpec {
@@ -187,54 +287,16 @@ fn events_out(accept: Accept) -> PortSpec {
     output(EVENTS_PORT, Payload::events(accept))
 }
 
-macro_rules! port_row {
-    (array_in) => {
-        input(ARRAY_PORT, Payload::Array)
-    };
-    (events_out($note:literal $(, $kind:ident)*)) => {
-        events_out(Accept::Kinds(&[$(EventKind::$kind),*])).noted($note)
-    };
-    (bearing_out($note:literal)) => {
-        output(BEARING_PORT, Payload::Bearing).noted($note)
-    };
-    (steer_in($note:literal)) => {
-        input(STEER_PORT, Payload::Bearing).noted($note)
-    };
-    (beam_out($note:literal)) => {
-        output(BEAM_PORT, Payload::iq(DERIVED_IQ)).noted($note)
-    };
-    (wide_out($note:literal)) => {
-        output(STITCH_WIDE_PORT, Payload::iq(DERIVED_IQ)).noted($note)
-    };
-    (tx_in($note:literal)) => {
-        input(RADAR_TX_PORT, Payload::Position).noted($note)
-    };
-    (adsb_in($note:literal)) => {
-        input(RADAR_TRUTH_PORT, Payload::events(Accept::Kinds(&[EventKind::Adsb])))
-            .many()
-            .takes("ADS-B")
-            .noted($note)
-    };
-}
-
-macro_rules! lane_outputs {
-    ([$($found:expr),*]) => {
-        &[$($found),*]
-    };
-    ([$($found:expr),*] beam_out $(($($arg:tt)*))? $(, $($rest:tt)*)?) => {
-        lane_outputs!([$($found,)* BEAM_PORT] $($($rest)*)?)
-    };
-    ([$($found:expr),*] wide_out $(($($arg:tt)*))? $(, $($rest:tt)*)?) => {
-        lane_outputs!([$($found,)* STITCH_WIDE_PORT] $($($rest)*)?)
-    };
-    ([$($found:expr),*] $skip:ident $(($($arg:tt)*))? $(, $($rest:tt)*)?) => {
-        lane_outputs!([$($found),*] $($($rest)*)?)
-    };
+macro_rules! kinds {
+    ($($kind:ident),+ $(,)?) => {{
+        const KINDS: &[EventKind] = &[$(EventKind::$kind),+];
+        Accept::Kinds(KINDS)
+    }};
 }
 
 macro_rules! nodes {
     ($((
-        $variant:ident $(($body:ty))?,
+        $variant:ident $(($body:ty))? $(| $alias:literal)?,
         $kind:literal,
         $category:ident,
         $name:literal,
@@ -246,7 +308,7 @@ macro_rules! nodes {
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
         #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
         pub enum NodeBody {
-            $($variant $(($body))?,)*
+            $($(#[serde(alias = $alias)])? $variant $(($body))?,)*
         }
 
         #[derive(
@@ -254,7 +316,7 @@ macro_rules! nodes {
         )]
         #[serde(rename_all = "snake_case")]
         pub enum NodeKind {
-            $($variant,)*
+            $($(#[serde(alias = $alias)])? $variant,)*
         }
 
         impl NodeKind {
@@ -270,7 +332,7 @@ macro_rules! nodes {
             #[must_use]
             pub fn parse(text: &str) -> Option<Self> {
                 match text {
-                    $($kind => Some(Self::$variant),)*
+                    $($kind $(| $alias)? => Some(Self::$variant),)*
                     _ => None,
                 }
             }
@@ -335,33 +397,15 @@ macro_rules! nodes {
     };
 }
 
-macro_rules! node_registry {
-    (
-        processors: [$((
-            $variant:ident,
-            $type_id:literal,
-            $params:ty,
-            $reading:ty,
-            $node:ident,
-            $name:literal,
-            $summary:literal,
-            $face:expr,
-            [$($port:ident $(($($arg:tt)*))?),* $(,)?]
-        )),* $(,)?],
-        probe: ($probe:ident, $probe_id:literal, $probe_params:ty) $(,)?
-    ) => {
-        nodes! {
-            (Device(DeviceNode), "device", Source, "Device", "A radio, where every patch starts",
-                Role::OpensRadio, Face::fit(420).dial(), [
-                iq_out(RADIO_IQ).repeated(PortRepeat::PerRxStream),
-            ]),
-            (Recording(RecordingNode), "recording", Source, "Recording",
-                "Plays back a recorded IQ file", Role::OpensRadio, Face::fit(420).dial(), [
-                iq_out(RADIO_IQ).repeated(PortRepeat::PerRxStream),
-            ]),
-            (SignalGen(SignalGenNode), "signal_gen", Source, "Signal generator",
-                "Test signals without a radio", Role::OpensRadio, Face::fit(420).dial(), [
-                iq_out(&[IqOrigin::Synthetic]),
+nodes! {
+            (Device(DeviceNode), "device", Source, "Device",
+                "A radio, a recording or a generator: where a patch starts",
+                Role::OpensRadio, Face::fit(320).dial(), [
+                iq_out(RADIO_IQ).repeated(PortRepeat::PerRxStream).on_side(Direction::Rx),
+                run_in("Opens the radio only while a schedule or satellite says so"),
+                input(TRANSMIT_PORT, Payload::Transmit)
+                    .on_side(Direction::Tx)
+                    .noted("The transmitter this radio sends"),
             ]),
             (Gps(GpsNode), "gps", Source, "GPS position", "Your station location, live or fixed",
                 Role::Plain, Face::fit(360), [
@@ -378,7 +422,7 @@ macro_rules! node_registry {
                 output(ARRAY_PORT, Payload::Array),
             ]),
             (Channel(ChannelNode), "channel", Channel, "Channel", "Tunes and decodes one signal",
-                Role::Plain, Face::fit(440).dial(), [
+                Role::Plain, Face::fit(320).dial(), [
                 iq_in().lanes().noted(
                     "every radio that may carry this decoder; it runs on the one that hears it",
                 ),
@@ -386,8 +430,8 @@ macro_rules! node_registry {
                     "a scanner, signal hunt or satellite drives this decoder; its radio follows",
                 ),
                 position_in(),
-                output(BASEBAND_PORT, Payload::Baseband),
-                audio_out(),
+                output(BASEBAND_PORT, Payload::baseband(CHANNEL_BASEBAND)),
+                audio_out(CHANNEL_AUDIO),
                 events_out(Accept::Any).noted("Decoded messages and calls. Analog calls need squelch"),
                 output(VIDEO_PORT, Payload::Video),
             ]),
@@ -395,14 +439,9 @@ macro_rules! node_registry {
                 Face::sized(520, 360).min(320, 200), [
                 iq_in(),
             ]),
-            (BasebandScope, "baseband_scope", Output, "Baseband scope",
-                "Constellation and eye of one channel", Role::Plain,
-                Face::sized(420, 340).min(320, 200), [
-                input(BASEBAND_PORT, Payload::Baseband),
-            ]),
-            (Speaker, "speaker", Output, "Speaker", "Plays channel audio", Role::Plain,
+            (Speaker(SpeakerNode), "speaker", Output, "Speaker", "Plays audio", Role::Plain,
                 Face::fit(320), [
-                audio_in(),
+                audio_in(ANY_AUDIO),
             ]),
             (Map, "map", Output, "Map", "Decoded positions on a map", Role::Plain,
                 Face::sized(520, 380).min(300, 220), [
@@ -416,7 +455,7 @@ macro_rules! node_registry {
                 position_in(),
             ]),
             (Propagation(PropagationNode), "propagation", Output, "Propagation map",
-                "Where FT8, FT4 and WSPR signals came from", Role::Plain,
+                "Where spotted signals came from", Role::Plain,
                 Face::sized(640, 560).min(440, 380), [
                 events_in(Accept::Caps(&[Capability::Spot])).keeps(Keeps::History),
                 position_in(),
@@ -436,24 +475,19 @@ macro_rules! node_registry {
                 iq_in(),
                 events_out(Accept::Any),
             ]),
-            (DmrTrunk(DmrTrunkNode), "dmr_trunk", Tool, "DMR trunk system",
-                "Follows calls across a DMR trunk system", Role::Plain,
+            (Trunk(TrunkNode) | "dmr_trunk", "trunk", Tool, "Trunk system",
+                "Follows calls across a trunked radio system", Role::Plain,
                 Face::sized(480, 360).min(380, 240), [
                 iq_in().noted(
                     "the radio the control channel sits on; the system runs its own decoders",
                 ),
-                events_out(Accept::Kinds(&[EventKind::Dv, EventKind::Call])),
-                audio_out(),
+                events_out(kinds!(DV, CALL)),
+                audio_out(CHANNEL_AUDIO),
             ]),
             (EventFilter(EventFilterNode), "event_filter", Tool, "Event filter",
                 "Passes only matching events", Role::Pass(P::Events), Face::fit(380), [
                 events_in(Accept::Any),
                 events_out(Accept::Any),
-            ]),
-            (AudioFx(crate::AudioFxNode), "audio_fx", Tool, "Audio FX",
-                "Filters, denoise and AGC", Role::Pass(P::Audio), Face::fit(400), [
-                audio_in(),
-                audio_out(),
             ]),
             (EventOutput(EventOutputNode), "event_output", Output, "Event output",
                 "Sends events out, saves call audio", Role::Plain, Face::fit(420), [
@@ -463,28 +497,31 @@ macro_rules! node_registry {
                 Face::sized(380, 320).min(240, 200), [
                 input(VIDEO_PORT, Payload::Video).many().keeps(Keeps::Pictures),
             ]),
-            (Recorder(RecorderNode), "recorder", Output, "Recorder", "Records a radio's full IQ",
+            (Recorder(RecorderNode), "recorder", Output, "Recorder",
+                "Records a radio's or channels' IQ, with an optional pre-roll",
                 Role::Plain, Face::fit(340), [
-                iq_in(),
+                iq_in().group(RECORD_SOURCE).noted("A radio's full IQ"),
+                input(BASEBAND_PORT, Payload::baseband(ANY_BASEBAND))
+                    .many()
+                    .group(RECORD_SOURCE)
+                    .noted("Channels, each to its own file"),
                 position_in(),
+                run_in(RUN_TAKE),
             ]),
             (AudioRecorder(AudioRecorderNode), "audio_recorder", Output, "Audio recorder",
-                "Records channel audio to WAV", Role::Plain, Face::fit(340), [
-                audio_in(),
-            ]),
-            (BasebandRecorder(RecorderNode), "baseband_recorder", Output, "Baseband recorder",
-                "Records one channel's IQ", Role::Plain, Face::fit(340), [
-                input(BASEBAND_PORT, Payload::Baseband).many(),
-            ]),
-            (TimeMachine(TimeMachineNode), "time_machine", Output, "Time machine",
-                "Saves IQ from before you pressed record", Role::Plain, Face::fit(360), [
-                iq_in(),
-                position_in(),
+                "Records audio to WAV", Role::Plain, Face::fit(340), [
+                audio_in(ANY_AUDIO),
+                run_in(RUN_TAKE),
             ]),
             (NetworkExport(NetworkExportNode), "network_export", Output, "Network IQ",
                 "Streams IQ to other programs", Role::Plain, Face::fit(380), [
                 iq_in().group(NETWORK_SOURCE),
-                input(BASEBAND_PORT, Payload::Baseband).group(NETWORK_SOURCE),
+                input(BASEBAND_PORT, Payload::baseband(ANY_BASEBAND)).group(NETWORK_SOURCE),
+            ]),
+            (StreamOut(StreamOutNode), "stream_out", Output, "Stream out",
+                "Video for VLC, OBS and other players", Role::Plain, Face::fit(340), [
+                input(VIDEO_PORT, Payload::Video),
+                input(AUDIO_PORT, Payload::audio(ANY_AUDIO)),
             ]),
             (Export, "export", Output, "Export", "Saves logged rows as CSV or JSON", Role::Plain,
                 Face::fit(320), [
@@ -500,84 +537,138 @@ macro_rules! node_registry {
                 iq_in().noted("The lane it watches"),
                 output(CONTROL_PORT, Payload::control(SWEEP)).one(),
                 position_in().noted("Where you stand and which way you point"),
-                events_out(Accept::Kinds(&[EventKind::Df])).noted("Sweep and mark bearings"),
+                events_out(kinds!(DF)).noted("Sweep and mark bearings"),
+            ]),
+            (Schedule(ScheduleNode), "schedule", Tool, "Schedule",
+                "Runs radios and recorders by the clock", Role::Plain, Face::fit(360), [
+                output(CONTROL_PORT, Payload::control(RUN))
+                    .noted("Radios and recorders to run in its windows"),
             ]),
             (Satellite(SatelliteNode), "satellite", Tool, "Satellite",
-                "Predicts passes and follows Doppler", Role::Plain, Face::fit(420).dial(), [
+                "Predicts passes and follows Doppler", Role::Plain, Face::fit(320).dial(), [
                 position_in(),
-                output(CONTROL_PORT, Payload::control(SATELLITE_VERBS))
-                    .noted("decoders to tune and Doppler correct, rotators to point"),
-                events_out(Accept::Kinds(&[EventKind::Satellite]))
+                output(CONTROL_PORT, Payload::control(SATELLITE_VERBS)).noted(
+                    "decoders to tune and Doppler correct, rotators to point, radios to run",
+                ),
+                events_out(kinds!(SATELLITE))
                     .noted("Position and ground track for a Map"),
             ]),
             (Rotator(RotatorNode), "rotator", Output, "Rotator",
-                "Points an antenna at a satellite", Role::Plain, Face::fit(340), [
-                input(CONTROL_PORT, Payload::control(POINT)).noted("The satellite to follow"),
+                "Points an antenna", Role::Plain, Face::fit(340), [
+                input(CONTROL_PORT, Payload::control(POINT))
+                    .many()
+                    .noted("Satellites, aims or sky scans. The best pass in view wins"),
             ]),
-            $(
-                ($variant($node), $type_id, Tool, $name, $summary, Role::Processor, $face, [
-                    $(port_row!($port $(($($arg)*))?)),*
-                ]),
-            )*
+            (Aim(AimNode), "aim", Tool, "Aim", "Points a rotator at a decoded position",
+                Role::Plain, Face::fit(340), [
+                events_in(Accept::Caps(&[Capability::Geo])).noted("Positions to follow"),
+                position_in().noted("Where the antenna stands"),
+                output(CONTROL_PORT, Payload::control(POINT)).noted("Rotators to point"),
+            ]),
+            (SkyScan(SkyScanNode), "sky_scan", Tool, "Sky scan",
+                "Sweeps a rotator and maps signal level", Role::Plain, Face::fit(400), [
+                iq_in().noted("The lane it measures"),
+                output(CONTROL_PORT, Payload::control(POINT)).one().noted("The rotator to sweep"),
+            ]),
+            (Processor(crate::processor::ProcessorNode), "processor", Tool, "Processor",
+                "Runs an array processor", Role::Processor, Face::fit(400), [
+                input(ARRAY_PORT, Payload::Array),
+                events_out(Accept::Any),
+            ]),
             (Triangulation(TriangulationNode), "triangulation", Tool, "Triangulation",
                 "Crosses bearings into a position", Role::Plain, Face::fit(400), [
-                events_in(Accept::Kinds(&[EventKind::Df])).takes("bearings").noted("Bearings"),
-                position_in().noted("Vehicle to guide"),
-                events_out(Accept::Kinds(&[EventKind::DfFix, EventKind::Nav])),
+                events_in(Accept::Caps(&[Capability::Bearing]))
+                    .takes("bearings")
+                    .noted("Bearings with a known origin"),
+                position_in().noted("Vehicle to guide on the grid"),
+                events_out(kinds!(DF_FIX, NAV, BEARING_FIX)),
             ]),
-        }
-    };
+            (Microphone(MicrophoneNode), "microphone", Source, "Microphone",
+                "Your voice on the air", Role::Plain, Face::fit(300), [
+                audio_out(VOICE),
+            ]),
+            (Encoder(EncoderNode), "encoder", Encoder, "Encoder",
+                "Turns audio or a message into a signal", Role::Plain, Face::fit(320).dial(), [
+                audio_in(ANY_AUDIO).noted("Voice for an analog mode"),
+                output(BASEBAND_PORT, Payload::baseband(ENCODED)),
+            ]),
+            (Transmit(TransmitNode), "transmit", Output, "Transmitter",
+                "Puts an encoder or a lane on the air", Role::Plain, Face::fit(320).dial(), [
+                iq_in().group(TRANSMIT_SOURCE).noted("A lane to send as it is"),
+                input(BASEBAND_PORT, Payload::baseband(ANY_BASEBAND)).group(TRANSMIT_SOURCE),
+                output(TRANSMIT_PORT, Payload::Transmit).one(),
+            ]),
+            (Transcriber(TranscriberNode), "transcriber", Tool, "Transcriber",
+                "Writes down what calls say", Role::Plain, Face::fit(320), [
+                events_in(Accept::Caps(&[Capability::Clip]))
+                    .keeps(Keeps::Clips)
+                    .noted("Calls and transmissions with their audio"),
+                events_out(kinds!(CALL, TRANSMISSION)).noted("The same events with their text"),
+            ]),
+            (Note(NoteNode), "note", Tool, "Note", "Markdown you leave on the canvas",
+                Role::Plain, Face::sized(320, 200).min(200, 120), []),
+            (VoiceChat(VoiceChatNode), "voice_chat", Output, "Voice chat",
+                "Discord, TeamSpeak or Matrix, both ways", Role::Plain, Face::fit(340), [
+                audio_in(ANY_AUDIO),
+                audio_out(VOICE),
+            ]),
 }
 
-macro_rules! processor_nodes {
-    (
-        processors: [$((
-            $variant:ident,
-            $type_id:literal,
-            $params:ty,
-            $reading:ty,
-            $node:ident,
-            $name:literal,
-            $summary:literal,
-            $face:expr,
-            [$($port:tt)*]
-        )),* $(,)?],
-        probe: ($probe:ident, $probe_id:literal, $probe_params:ty) $(,)?
-    ) => {
-        $(
-            #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-            pub struct $node {
-                #[serde(default)]
-                pub settings: $params,
-            }
-        )*
-
-        impl NodeBody {
-            #[must_use]
-            pub const fn lane_outputs(&self) -> &'static [&'static str] {
-                match self {
-                    $(Self::$variant(_) => lane_outputs!([] $($port)*),)*
-                    _ => &[],
-                }
-            }
-
-            #[must_use]
-            pub fn processor_params(&self) -> Option<crate::processor::ProcessorParams> {
-                match self {
-                    $(
-                        Self::$variant(node) => Some(crate::processor::ProcessorParams::$variant(
-                            Clone::clone(&node.settings),
-                        )),
-                    )*
-                    _ => None,
-                }
-            }
+impl NodeKind {
+    /// The settings form of a node that carries settings of its own.
+    #[must_use]
+    pub fn settings(self) -> Vec<SettingField> {
+        match self {
+            Self::Triangulation => crate::fusion::TriangulationParams::form(),
+            Self::Aim => crate::aim::AimParams::form(),
+            Self::SkyScan => crate::sky_scan::SkyScanParams::form(),
+            Self::Transcriber => crate::speech::TranscriberParams::form(),
+            _ => Vec::new(),
         }
-    };
+    }
 }
 
-processors!(processor_nodes);
-processors!(node_registry);
+impl NodeBody {
+    /// What a refusal calls this node: the processor type it runs, or its kind.
+    #[must_use]
+    pub fn name(&self) -> String {
+        match self {
+            Self::Processor(node) => processor_type(&node.processor_type)
+                .map_or_else(|| self.kind().name().to_owned(), |kind| kind.name),
+            _ => self.kind().name().to_owned(),
+        }
+    }
+
+    /// The lanes a processor node writes, in port order.
+    #[must_use]
+    pub fn lane_outputs(&self) -> Vec<String> {
+        match self {
+            Self::Processor(node) => processor_type(&node.processor_type)
+                .map_or_default(|kind| kind.lane_ports().map(str::to_owned).collect()),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The Audio FX chain on this node's audio output. Every node with an audio output has one.
+    #[must_use]
+    pub const fn audio_chain(&self) -> Option<&crate::AudioProcessing> {
+        match self {
+            Self::Channel(node) => Some(&node.audio),
+            Self::Trunk(node) => Some(&node.audio),
+            Self::Microphone(node) => Some(&node.audio),
+            Self::VoiceChat(node) => Some(&node.audio),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn processor_params(&self) -> Option<crate::processor::ProcessorParams> {
+        match self {
+            Self::Processor(node) => Some(node.params()),
+            _ => None,
+        }
+    }
+}
 
 impl NodeBody {
     #[must_use]
@@ -609,6 +700,7 @@ impl NodeBody {
     pub fn ports(&self, descriptors: Option<&[ChannelDescriptor]>) -> Vec<PortSpec> {
         let declared = self.kind().declared();
         match self {
+            Self::Device(device) => narrow_device(declared, device.device.as_ref()),
             Self::Channel(channel) => narrow_channel(
                 declared,
                 descriptors.and_then(|all| {
@@ -617,9 +709,12 @@ impl NodeBody {
                 }),
             ),
             Self::SpectrumMonitor(monitor) => {
-                carrying_events(declared, monitor_kinds(monitor, descriptors))
+                carrying_events(declared, &monitor_kinds(monitor, descriptors))
             }
-            Self::EventOutput(node) => carrying_events(declared, node.target.accepts())
+            Self::Processor(node) => {
+                processor_type(&node.processor_type).map_or(declared, |kind| kind.port_specs())
+            }
+            Self::EventOutput(node) => carrying_events(declared, &node.target.accepts())
                 .into_iter()
                 .map(|port| match port.port_type {
                     P::Events if node.target.keeps_clips() => port.keeps(Keeps::Clips),
@@ -651,6 +746,28 @@ pub fn channel_ports(descriptor: &ChannelDescriptor) -> Vec<PortSpec> {
     narrow_channel(NodeKind::Channel.declared(), Some(descriptor))
 }
 
+/// A generator makes its own samples, so its lane is synthetic rather than a radio's. A
+/// recording plays back the place it was made at, too. Neither has an antenna to send from.
+fn narrow_device(declared: Vec<PortSpec>, pinned: Option<&super::DeviceRef>) -> Vec<PortSpec> {
+    let receive_only = |port: &PortSpec| port.port_type != P::Transmit;
+    if pinned.is_some_and(super::DeviceRef::is_recording) {
+        let mut ports: Vec<PortSpec> = declared.into_iter().filter(receive_only).collect();
+        ports.push(output(POSITION_PORT, Payload::Position).noted("Recorded position"));
+        return ports;
+    }
+    if !pinned.is_some_and(super::DeviceRef::is_generator) {
+        return declared;
+    }
+    declared
+        .into_iter()
+        .filter(receive_only)
+        .map(|port| match port.payload {
+            Payload::Iq { .. } => port.carrying(Payload::iq(&[IqOrigin::Synthetic])),
+            _ => port,
+        })
+        .collect()
+}
+
 fn narrow_channel(
     declared: Vec<PortSpec>,
     descriptor: Option<&ChannelDescriptor>,
@@ -658,26 +775,30 @@ fn narrow_channel(
     let Some(descriptor) = descriptor else {
         return declared;
     };
-    let mut emitted: KindSet = descriptor.emits.iter().copied().collect();
+    let mut emitted: KindSet = descriptor.emits.iter().cloned().collect();
     if descriptor.calls.is_some() {
-        emitted = emitted.with(EventKind::Call);
+        emitted = emitted.with(EventKind::CALL);
     }
     declared
         .into_iter()
         .filter(|port| match port.payload {
             Payload::Position => descriptor.needs_position,
-            Payload::Audio => descriptor.has_audio,
+            Payload::Audio { .. } => descriptor.has_audio,
             Payload::Video => descriptor.has_video,
             Payload::Events { .. } => !emitted.is_empty(),
             _ => true,
         })
         .map(|port| match port.payload {
-            Payload::Events { .. } => port.carrying(Payload::Events { kinds: emitted }),
+            Payload::Events { .. } => port.carrying(Payload::Events {
+                kinds: emitted.clone(),
+            }),
             _ => port,
         })
         .collect()
 }
 
+/// A plugin processor's events port carries the kinds its type declares, and goes when it
+/// declares none. A type not loaded keeps every port, so its wires survive a reload.
 fn monitor_kinds(
     monitor: &SpectrumMonitorNode,
     descriptors: Option<&[ChannelDescriptor]>,
@@ -688,16 +809,18 @@ fn monitor_kinds(
     descriptors
         .iter()
         .filter(|descriptor| descriptor.identifiable && monitor.decodes(&descriptor.type_id))
-        .flat_map(|descriptor| descriptor.emits.iter().copied())
-        .chain([EventKind::Transmission])
+        .flat_map(|descriptor| descriptor.emits.iter().cloned())
+        .chain([EventKind::TRANSMISSION])
         .collect()
 }
 
-fn carrying_events(declared: Vec<PortSpec>, kinds: KindSet) -> Vec<PortSpec> {
+fn carrying_events(declared: Vec<PortSpec>, kinds: &KindSet) -> Vec<PortSpec> {
     declared
         .into_iter()
         .map(|port| match port.payload {
-            Payload::Events { .. } => port.carrying(Payload::Events { kinds }),
+            Payload::Events { .. } => port.carrying(Payload::Events {
+                kinds: kinds.clone(),
+            }),
             _ => port,
         })
         .collect()

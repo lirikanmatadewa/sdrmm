@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vitest";
-import type { ChannelDescriptor, PatchCatalog } from "../lib/types";
-import { catalogBody, catalogShape } from "../test/catalog";
+import type { ChannelDescriptor, EncoderDescriptor, PatchCatalog } from "../lib/types";
+import { catalogBody, catalogShape, CATALOG as WIRE_CATALOG } from "../test/catalog";
 import {
   channelPicker,
   decoderGroups,
   filterPalette,
   firstPaletteItem,
   paletteGroups,
+  SECTION_TITLES,
+  SECTIONS,
   sectionGroups,
 } from "./palette";
 
+const FAMILIES = WIRE_CATALOG.families ?? [];
+
 const CATALOG: PatchCatalog = {
+  families: FAMILIES,
   port_types: [],
   event_kinds: [],
   nodes: [
@@ -38,7 +43,7 @@ const CATALOG: PatchCatalog = {
       name: "Channel",
       category: "channel",
       ports: [],
-      needs_channel_type: true,
+      picks: "decoder",
     },
     {
       kind: "scope",
@@ -93,23 +98,23 @@ const CATALOG: PatchCatalog = {
 
 const TYPES: ChannelDescriptor[] = [
   {
-    type_id: "nfm",
-    name: "NFM",
+    type_id: "voice",
+    name: "Voice",
     summary: "Narrowband FM voice",
     family: "analog_voice",
-    bandwidth_hz: 12_500,
+    band: { low_hz: -6_250, high_hz: 6_250 },
     input_rate_hz: 48_000,
     has_audio: true,
   },
   {
-    type_id: "adsb",
+    type_id: "plane",
     name: "ADS-B (1090ES)",
     summary: "Aircraft positions",
     family: "aviation",
-    bandwidth_hz: 2_000_000,
+    band: { low_hz: -1_000_000, high_hz: 1_000_000 },
     input_rate_hz: 2_400_000,
     has_audio: false,
-    emits: ["adsb"],
+    emits: ["plane"],
   },
 ];
 
@@ -125,11 +130,12 @@ describe("paletteGroups", () => {
     ]);
     expect(groups[1]?.items).toEqual([
       {
-        id: "channel:nfm",
-        name: "NFM",
+        id: "channel:voice",
+        name: "Voice",
         summary: "Narrowband FM voice",
         kind: "channel",
-        type: TYPES[0],
+        typeId: "voice",
+        bandwidthHz: 12_500,
       },
     ]);
     expect(groups[3]?.items.map((item) => item.id)).toEqual(["scanner", "hunt", "triangulation"]);
@@ -150,10 +156,79 @@ describe("paletteGroups", () => {
   });
 });
 
+describe("encoders", () => {
+  const withEncoder: PatchCatalog = {
+    ...CATALOG,
+    nodes: [
+      ...CATALOG.nodes,
+      {
+        kind: "encoder",
+        default_body: catalogBody("encoder"),
+        ...catalogShape("encoder"),
+        name: "Encoder",
+        category: "encoder",
+        ports: [],
+        picks: "encoder",
+      },
+    ],
+  };
+  const NFM: EncoderDescriptor = {
+    type_id: "nfm",
+    name: "NFM",
+    summary: "Narrowband FM voice",
+    rate_hz: 48_000,
+    bandwidth_hz: 12_500,
+  };
+
+  it("get a section of their own, one entry per encoder", () => {
+    const groups = paletteGroups(withEncoder, TYPES, [NFM]);
+    expect(groups.map((group) => group.title)).toEqual([
+      "Sources",
+      "Analog voice",
+      "Aviation",
+      "Encoders",
+      "Tools",
+      "Outputs",
+    ]);
+    expect(groups[3]?.items).toEqual([
+      {
+        id: "encoder:nfm",
+        name: "NFM",
+        summary: "Narrowband FM voice",
+        kind: "encoder",
+        typeId: "nfm",
+        bandwidthHz: 12_500,
+      },
+    ]);
+  });
+
+  it("drop the section when the server brings none", () => {
+    const titles = paletteGroups(withEncoder, TYPES).map((group) => group.title);
+    expect(titles).not.toContain("Encoders");
+  });
+});
+
 describe("decoderGroups", () => {
   it("files a type without a family under utility", () => {
     const { family: _family, ...bare } = TYPES[0]!;
-    expect(decoderGroups([bare]).map((group) => group.title)).toEqual(["Utility"]);
+    expect(decoderGroups(FAMILIES, [bare]).map((group) => group.title)).toEqual(["Utility"]);
+  });
+
+  it("gives a plugin family its own group after the built-in ones", () => {
+    const plugin = { ...TYPES[0]!, type_id: "aurora", family: "space_weather" };
+    const families = [...FAMILIES, { id: "space_weather", title: "Space weather" }];
+    expect(decoderGroups(families, [plugin, ...TYPES]).map((group) => group.title)).toEqual([
+      "Analog voice",
+      "Aviation",
+      "Space weather",
+    ]);
+  });
+
+  it("files a family the server did not list under its id", () => {
+    const plugin = { ...TYPES[0]!, type_id: "aurora", family: "space_weather" };
+    expect(decoderGroups(FAMILIES, [plugin]).map((group) => group.title)).toEqual([
+      "space_weather",
+    ]);
   });
 });
 
@@ -166,20 +241,20 @@ describe("sectionGroups", () => {
 
 describe("channelPicker", () => {
   it("pins the suggested mode above the full list", () => {
-    const groups = channelPicker(TYPES, "adsb");
+    const groups = channelPicker(FAMILIES, TYPES, "plane");
     expect(groups.map((group) => group.title)).toEqual(["Suggested", "Analog voice", "Aviation"]);
-    expect(groups[0]?.items.map((item) => item.id)).toEqual(["suggested:adsb"]);
+    expect(groups[0]?.items.map((item) => item.id)).toEqual(["suggested:plane"]);
   });
 
   it("offers every type on a server that does not describe the suggested one", () => {
-    expect(channelPicker(TYPES, "atv").map((group) => group.section)).toEqual([
+    expect(channelPicker(FAMILIES, TYPES, "atv").map((group) => group.section)).toEqual([
       "channel",
       "channel",
     ]);
   });
 
   it("has only the suggestion to show when the server describes one type", () => {
-    expect(channelPicker([TYPES[0]!], "nfm").map((group) => group.id)).toEqual([
+    expect(channelPicker(FAMILIES, [TYPES[0]!], "voice").map((group) => group.id)).toEqual([
       "suggested",
       "family:analog_voice",
     ]);
@@ -188,16 +263,18 @@ describe("channelPicker", () => {
 
 describe("firstPaletteItem", () => {
   it("takes the suggestion when one is pinned", () => {
-    expect(firstPaletteItem(channelPicker(TYPES, "adsb"))?.id).toBe("suggested:adsb");
+    expect(firstPaletteItem(channelPicker(FAMILIES, TYPES, "plane"))?.id).toBe("suggested:plane");
   });
 
   it("takes the top of the narrowed list when a search has moved past it", () => {
-    const groups = filterPalette(channelPicker(TYPES, "adsb"), "nfm");
-    expect(firstPaletteItem(groups)?.type?.type_id).toBe("nfm");
+    const groups = filterPalette(channelPicker(FAMILIES, TYPES, "plane"), "voice");
+    expect(firstPaletteItem(groups)?.typeId).toBe("voice");
   });
 
   it("has nothing to take from a list that matches nothing", () => {
-    expect(firstPaletteItem(filterPalette(channelPicker(TYPES, "nfm"), "atv"))).toBeUndefined();
+    expect(
+      firstPaletteItem(filterPalette(channelPicker(FAMILIES, TYPES, "voice"), "atv")),
+    ).toBeUndefined();
   });
 });
 
@@ -209,14 +286,14 @@ describe("filterPalette", () => {
   });
 
   it("matches the type id an operator already knows, not just the display name", () => {
-    const hits = filterPalette(groups, "adsb");
+    const hits = filterPalette(groups, "plane");
     expect(hits).toHaveLength(1);
     expect(hits[0]?.items.map((item) => item.name)).toEqual(["ADS-B (1090ES)"]);
   });
 
   it("matches what a node does, not only its name", () => {
     const hits = filterPalette(groups, "aircraft");
-    expect(hits.flatMap((group) => group.items).map((item) => item.id)).toEqual(["channel:adsb"]);
+    expect(hits.flatMap((group) => group.items).map((item) => item.id)).toEqual(["channel:plane"]);
   });
 
   it("matches names case-insensitively and drops emptied sections", () => {
@@ -232,6 +309,24 @@ describe("filterPalette", () => {
     );
     for (const entry of CATALOG.nodes) {
       expect(offered.has(entry.kind), `${entry.kind} is not in the palette`).toBe(true);
+    }
+  });
+});
+
+describe("the palette sections", () => {
+  it("cover every category and node the wire catalog carries", () => {
+    const listed = new Set(SECTIONS.map((section) => section.id));
+    expect(Object.keys(SECTION_TITLES).length).toBe(listed.size);
+    const offered = new Set(
+      paletteGroups(WIRE_CATALOG, [])
+        .flatMap((group) => group.items)
+        .map((item) => item.kind),
+    );
+    for (const entry of WIRE_CATALOG.nodes) {
+      expect(listed, `${entry.kind} is in no section`).toContain(entry.category);
+      if (entry.picks == null) {
+        expect(offered.has(entry.kind), `${entry.kind} is in no palette group`).toBe(true);
+      }
     }
   });
 });

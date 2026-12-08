@@ -1,9 +1,12 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use rustls::ClientConfig;
 use rustls_platform_verifier::BuilderVerifierExt;
-use sdrmm_wire::{EventOutputTarget, valid_sql_identifier};
-use tokio_postgres::{Client, Config};
+use sdrmm_wire::valid_sql_identifier;
+use tokio_postgres::{
+    Client, Config,
+    config::{Host, SslMode},
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::{Delivery, DeliveryError, REQUEST_TIMEOUT};
@@ -16,7 +19,7 @@ pub(super) struct PostgresTarget<'a> {
 }
 
 struct Open {
-    target: EventOutputTarget,
+    settings: [String; 4],
     client: Client,
 }
 
@@ -29,34 +32,18 @@ impl Connections {
     pub(super) async fn insert(
         &mut self,
         node: &str,
-        target: &EventOutputTarget,
+        settings: &PostgresTarget<'_>,
         batch: &[Delivery],
     ) -> Result<(), DeliveryError> {
-        let EventOutputTarget::Postgres {
-            url,
-            table,
-            username,
-            password,
-        } = target
-        else {
-            return Err(DeliveryError::Failed(
-                "Postgres output got another service's settings".to_owned(),
-            ));
-        };
-        let target_settings = PostgresTarget {
-            url,
-            table,
-            username,
-            password,
-        };
-        let client = self.client(node, target, &target_settings).await?;
-        let inserted = tokio::time::timeout(REQUEST_TIMEOUT, insert_rows(client, table, batch))
-            .await
-            .unwrap_or_else(|_| {
-                Err(DeliveryError::Failed(
-                    "Postgres did not finish the insert in time".to_owned(),
-                ))
-            });
+        let client = self.client(node, settings).await?;
+        let inserted =
+            tokio::time::timeout(REQUEST_TIMEOUT, insert_rows(client, settings.table, batch))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(DeliveryError::Failed(
+                        "Postgres did not finish the insert in time".to_owned(),
+                    ))
+                });
         if inserted.is_err() {
             self.open.remove(node);
         }
@@ -66,19 +53,31 @@ impl Connections {
     async fn client(
         &mut self,
         node: &str,
-        target: &EventOutputTarget,
         settings: &PostgresTarget<'_>,
     ) -> Result<&Client, DeliveryError> {
+        let wanted = [
+            settings.url,
+            settings.table,
+            settings.username,
+            settings.password,
+        ]
+        .map(str::to_owned);
         let reusable = self
             .open
             .get(node)
-            .is_some_and(|open| open.target == *target && !open.client.is_closed());
+            .is_some_and(|open| open.settings == wanted && !open.client.is_closed());
         if !reusable {
-            let client = connect(settings).await?;
+            let client = tokio::time::timeout(REQUEST_TIMEOUT, connect(settings))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(DeliveryError::Failed(
+                        "Postgres did not answer in time".to_owned(),
+                    ))
+                })?;
             self.open.insert(
                 node.to_owned(),
                 Open {
-                    target: target.clone(),
+                    settings: wanted,
                     client,
                 },
             );
@@ -102,7 +101,7 @@ async fn connect(target: &PostgresTarget<'_>) -> Result<Client, DeliveryError> {
         .connect(tls()?)
         .await
         .map_err(|error| DeliveryError::Failed(format!("Postgres connect: {error}")))?;
-    tokio::spawn(async move {
+    crate::supervise::detach("Postgres connection", async move {
         if let Err(error) = connection.await {
             tracing::error!(%error, "Postgres output connection closed");
         }
@@ -126,7 +125,24 @@ pub(super) fn config(target: &PostgresTarget<'_>) -> Result<Config, DeliveryErro
     if !target.password.is_empty() {
         config.password(target.password);
     }
+    if !target.url.to_ascii_lowercase().contains("sslmode") && !on_this_host(&config) {
+        config.ssl_mode(SslMode::Require);
+    }
     Ok(config)
+}
+
+/// Whether every server is on this machine. Any other one must speak TLS unless the URL names an
+/// `sslmode`: the default `prefer` sends the password in the clear once TLS is stripped.
+fn on_this_host(config: &Config) -> bool {
+    let named = config.get_hosts().iter().all(|host| match host {
+        Host::Tcp(name) => {
+            name.eq_ignore_ascii_case("localhost")
+                || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }
+        #[cfg(unix)]
+        Host::Unix(_) => true,
+    });
+    named && config.get_hostaddrs().iter().all(IpAddr::is_loopback)
 }
 
 fn tls() -> Result<MakeRustlsConnect, DeliveryError> {
@@ -172,7 +188,7 @@ pub(super) fn insert_statement(table: &str) -> String {
 pub(super) struct Columns {
     pub at: Vec<String>,
     pub output: Vec<String>,
-    pub kind: Vec<&'static str>,
+    pub kind: Vec<String>,
     pub device_set: Vec<i64>,
     pub channel: Vec<i64>,
     pub freq_hz: Vec<f64>,
@@ -187,7 +203,7 @@ pub(super) fn columns(batch: &[Delivery]) -> Columns {
         let facts = &delivery.message.facts;
         columns.at.push(facts.at.clone());
         columns.output.push(delivery.node.clone());
-        columns.kind.push(facts.kind);
+        columns.kind.push(facts.kind.clone());
         columns.device_set.push(i64::from(facts.device_set));
         columns.channel.push(i64::from(facts.channel));
         columns.freq_hz.push(facts.freq_hz);

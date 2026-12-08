@@ -1,21 +1,23 @@
+use crate::noise_figure::NoiseFigureParams;
+use crate::noise_figure::NoiseFigureReport;
 use num_complex::Complex;
-use sdrmm_wire::{
-    ChannelParams, ChannelSettings, DecoderEvent, NoiseFigureParams, NoiseFigureReport,
-};
+use sdrmm_decoder::NativeChannel;
+use sdrmm_wire::{ChannelParams, ChannelSettings};
 
 use super::{NoiseFigureChannel, RATE, levels::Pair, noise_factor};
-use crate::{
-    ChannelCtx, ChannelOutputs, ChannelRx,
-    synth::noise_figure::{self, switched},
-    testutil::settings,
-};
+use crate::synth::noise_figure::{self, switched};
+use sdrmm_decoder::{Channel, ChannelCtx, ChannelOutputs};
+use sdrmm_decoder_test_support::settings;
 
 fn tuned(enr_db: f32) -> ChannelSettings {
-    settings(ChannelParams::NoiseFigure(NoiseFigureParams { enr_db }))
+    settings(
+        ChannelParams::new("noise_figure", &NoiseFigureParams { enr_db })
+            .expect("noise_figure settings"),
+    )
 }
 
 fn channel(enr_db: f32) -> NoiseFigureChannel {
-    NoiseFigureChannel::new(ChannelCtx { input_rate: RATE }, tuned(enr_db)).expect("builds")
+    NoiseFigureChannel::new(ChannelCtx::at(RATE), tuned(enr_db)).expect("builds")
 }
 
 fn noise(seconds: f64, amp: f32, seed: u32) -> Vec<Complex<f32>> {
@@ -28,10 +30,11 @@ fn reports(channel: &mut NoiseFigureChannel, iq: &[Complex<f32>]) -> Vec<NoiseFi
     for block in iq.chunks(7_777) {
         out.reset();
         channel.process(block, &mut out);
-        found.extend(out.events.drain(..).filter_map(|event| match event {
-            DecoderEvent::NoiseFigure(report) => Some(report),
-            _ => None,
-        }));
+        found.extend(
+            out.events
+                .drain(..)
+                .filter_map(|event| event.read::<NoiseFigureReport>()),
+        );
     }
     found
 }
@@ -134,18 +137,18 @@ fn a_y_factor_beyond_the_enr_has_no_noise_figure() {
 
 #[test]
 fn settings_out_of_range_are_refused() {
-    assert!(NoiseFigureChannel::new(ChannelCtx { input_rate: RATE }, tuned(0.0)).is_err());
-    assert!(NoiseFigureChannel::new(ChannelCtx { input_rate: RATE }, tuned(f32::NAN)).is_err());
-    assert!(
-        NoiseFigureChannel::new(
-            ChannelCtx {
-                input_rate: 48_000.0
-            },
-            tuned(15.0)
-        )
-        .is_err()
-    );
+    assert!(NoiseFigureChannel::new(ChannelCtx::at(RATE), tuned(0.0)).is_err());
+    assert!(NoiseFigureChannel::new(ChannelCtx::at(RATE), tuned(f32::NAN)).is_err());
+    assert!(NoiseFigureChannel::new(ChannelCtx::at(48_000.0), tuned(15.0)).is_err());
     let mut channel = channel(15.0);
-    assert!(channel.apply(tuned(99.0)).is_err());
-    assert!(channel.apply(tuned(5.0)).is_ok());
+    assert!(
+        channel
+            .apply(tuned(99.0), &mut ChannelOutputs::default())
+            .is_err()
+    );
+    assert!(
+        channel
+            .apply(tuned(5.0), &mut ChannelOutputs::default())
+            .is_ok()
+    );
 }

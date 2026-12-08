@@ -7,11 +7,11 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use sdrmm_wire::{
-    ApiError, ArrayNode, Attitude, BearingSource, ChannelNode, DecodedRecord, DecoderEvent,
-    DeviceNode, DeviceRef, DfNode, GpsNode, HeadingSource, HuntMission, HuntNode,
-    MissionActionResponse, NodeBody, PassiveRadarNode, PatchEdge, PatchNode, PortRef, Position,
-    PositionFix, PositionLink, PositionSource, RackLayout, ServerEvent, SignalMapNode, SweepState,
-    TriangulationNode, WorkspaceSnapshot, patch::stream_port,
+    ApiError, ArrayNode, Attitude, BearingSource, ChannelNode, DeviceBackend, DeviceNode,
+    DeviceRef, GpsNode, HeadingSource, HuntMission, HuntNode, MissionActionResponse, NodeBody,
+    PatchEdge, PatchNode, PortRef, Position, PositionFix, PositionLink, PositionSource, RackLayout,
+    ServerEvent, SignalMapNode, SweepState, TriangulationNode, WorkspaceSnapshot,
+    patch::stream_port,
 };
 use tokio::sync::broadcast::{self, error::RecvError};
 use tower::ServiceExt;
@@ -22,6 +22,7 @@ use crate::{
     phones::{scope::PHONE_ROUTES, tests::pair_one},
     tests::state_over,
 };
+use sdrmm_array::passive_radar::PassiveRadarParams;
 
 const WAIT: Duration = Duration::from_secs(10);
 const HUNT: &str = "hunt";
@@ -56,12 +57,11 @@ fn radio(id: &str, key: &str) -> PatchNode {
         id,
         NodeBody::Device(DeviceNode {
             device: Some(DeviceRef {
-                backend: "virtual".to_owned(),
+                backend: DeviceBackend::VIRTUAL,
                 serial: None,
                 key: Some(key.to_owned()),
             }),
-            locked_streams: Vec::new(),
-            split_tuning: false,
+            ..DeviceNode::default()
         }),
     )
 }
@@ -72,6 +72,7 @@ fn channel(id: &str) -> PatchNode {
         NodeBody::Channel(ChannelNode {
             channel_type: "nfm".to_owned(),
             tuning_locked: false,
+            audio: Default::default(),
         }),
     )
 }
@@ -434,6 +435,22 @@ async fn hunts_start_and_stop_through_the_mission() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_hunt_started_through_the_mission_is_the_authors_to_undo() {
+    let (app, state, id) = bench(hunt_graph(None)).await;
+    let undoable = || {
+        state
+            .store
+            .workspace_for(id, Some(OPERATOR))
+            .expect("workspace")
+            .history
+            .can_undo
+    };
+    assert!(!undoable(), "nothing is the operator's yet");
+    act(&app, HUNT, r#"{"action":"start_hunt"}"#).await;
+    assert!(undoable(), "the started hunt is in the operator's history");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_scanning_decoder_offers_no_hunt() {
     let (app, state, _) = bench(hunt_graph(Some(fixed()))).await;
     let (device_set, decoder) = voice(&state);
@@ -618,6 +635,34 @@ async fn triangulation_lists_sources_and_clears() {
     assert!(update.is_some(), "clearing tells the clients");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triangulation_crossing_lines_is_no_mission() {
+    let lines = TriangulationNode {
+        settings: sdrmm_wire::TriangulationParams {
+            method: sdrmm_wire::FixMethod::Lines,
+            ..sdrmm_wire::TriangulationParams::default()
+        },
+    };
+    let graph = PatchGraph {
+        nodes: vec![
+            node(
+                "grid",
+                NodeBody::Triangulation(TriangulationNode::default()),
+            ),
+            node("lines", NodeBody::Triangulation(lines)),
+        ],
+        edges: Vec::new(),
+    };
+    let (app, _, _) = bench(graph).await;
+    let listed = listing(&app).await;
+    let nodes: Vec<&str> = listed
+        .missions
+        .iter()
+        .map(|mission| mission.node.as_str())
+        .collect();
+    assert_eq!(nodes, ["grid"]);
+}
+
 fn surveyed(positioned: bool) -> PatchGraph {
     let mut graph = PatchGraph {
         nodes: vec![
@@ -664,7 +709,8 @@ async fn survey_records_through_the_mission() {
     let mut events = state.engine.subscribe_events();
     let started = act(&app, "map", r#"{"action":"start_survey"}"#).await;
     assert!(survey_of(&started).recording);
-    assert_eq!(started.controls, vec![MissionControl::StopSurvey]);
+    assert_eq!(started.controls.first(), Some(&MissionControl::StopSurvey));
+    assert!(!started.controls.contains(&MissionControl::StartSurvey));
     let cell = next_event(&mut events, |event| {
         matches!(event, ServerEvent::SurveyUpdate { node, update } if node == "map" && update.cell.is_some())
     })
@@ -889,10 +935,19 @@ fn array_graph() -> PatchGraph {
         nodes: vec![
             radio("kraken", "kraken5"),
             node("arr", NodeBody::Array(ArrayNode::default())),
-            node("df", NodeBody::Df(DfNode::default())),
-            node("lonely", NodeBody::Df(DfNode::default())),
+            node(
+                "df",
+                crate::tests::processor_node(&sdrmm_array::df::DfParams::default()),
+            ),
+            node(
+                "lonely",
+                crate::tests::processor_node(&sdrmm_array::df::DfParams::default()),
+            ),
             node("tri", NodeBody::Triangulation(TriangulationNode::default())),
-            node("radar", NodeBody::PassiveRadar(PassiveRadarNode::default())),
+            node(
+                "radar",
+                crate::tests::processor_node(&PassiveRadarParams::default()),
+            ),
             gps("roof", fixed()),
             gps("mast", fixed()),
         ],
@@ -987,6 +1042,7 @@ fn pose(heading_deg: f64) -> PositionFix {
         speed_mps: Some(0.0),
         track_deg: None,
         time: crate::store::rfc3339_now(),
+        time_synced: false,
         attitude: Attitude {
             heading_deg: Some(heading_deg),
             heading_accuracy_deg: Some(4.0),
@@ -994,6 +1050,22 @@ fn pose(heading_deg: f64) -> PositionFix {
             ..Attitude::default()
         },
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_array_tuned_through_the_mission_is_the_authors_to_undo() {
+    let (app, state, id) = bench(array_graph()).await;
+    let undoable = || {
+        state
+            .store
+            .workspace_for(id, Some(OPERATOR))
+            .expect("workspace")
+            .history
+            .can_undo
+    };
+    assert!(!undoable(), "nothing is the operator's yet");
+    act(&app, "df", r#"{"action":"tune","frequency_hz":433920000}"#).await;
+    assert!(undoable(), "the array tune is in the operator's history");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1052,10 +1124,12 @@ async fn hunt_with_a_position_wire_offers_sweep_and_mark() {
     let bearing = tokio::time::timeout(WAIT, async {
         loop {
             match records.recv().await {
-                Ok(DecodedRecord {
-                    event: DecoderEvent::Df(bearing),
-                    ..
-                }) => return bearing,
+                Ok(record) if record.event.is::<sdrmm_wire::DfBearing>() => {
+                    return record
+                        .event
+                        .read::<sdrmm_wire::DfBearing>()
+                        .expect("a bearing");
+                }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => panic!("the decoded feed closed"),
             }

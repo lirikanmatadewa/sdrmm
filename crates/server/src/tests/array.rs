@@ -4,16 +4,17 @@ use futures::StreamExt;
 use sdrmm_engine::ArrayEvent;
 use sdrmm_wire::{
     ArrayCalRecord, ArrayCalSource, ArrayGain, ArrayNode, ArrayOrientation, ArrayStatus, Attitude,
-    BeamformerNode, CalSourceKind, ChannelNode, DeviceNode, DeviceRef, DfNode, FusionGridOwned,
-    GpsNode, HeadingSource, LaneKey, LaneSolution, NodeBody, PassiveRadarNode, PatchApplyReport,
-    PatchEdge, PatchGraph, PatchNode, PatchRefusal, PortRef, Position, PositionFix, PositionSource,
-    ProcessorReading, RackLayout, RadarTrackEvent, RadarUpdate, RecordingNode, ServerEvent,
-    SurfaceFrame, TrackChange, WorkspaceNoticeKind, WorkspaceSnapshot,
+    CalSourceKind, ChannelNode, DeviceBackend, DeviceNode, DeviceRef, FusionGridOwned, GpsNode,
+    HeadingSource, LaneKey, LaneSolution, NodeBody, PatchApplyReport, PatchEdge, PatchGraph,
+    PatchNode, PatchRefusal, PortRef, Position, PositionFix, PositionSource, RackLayout,
+    RadarTrackEvent, RadarUpdate, ServerEvent, SurfaceFrame, TrackChange, WorkspaceNoticeKind,
+    WorkspaceSnapshot,
 };
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::*;
 use crate::array::{self, ArrayWiring};
+use sdrmm_array::passive_radar::PassiveRadarParams;
 
 const WAIT: Duration = Duration::from_secs(10);
 const RADIO: &str = "radio";
@@ -47,12 +48,11 @@ fn radio(id: &str, key: &str) -> PatchNode {
         id,
         NodeBody::Device(DeviceNode {
             device: Some(DeviceRef {
-                backend: "virtual".to_owned(),
+                backend: DeviceBackend::VIRTUAL,
                 serial: None,
                 key: Some(key.to_owned()),
             }),
-            locked_streams: Vec::new(),
-            split_tuning: false,
+            ..DeviceNode::default()
         }),
     )
 }
@@ -166,6 +166,7 @@ fn phone_fix(lat: f64, heading_deg: f64) -> PositionFix {
         speed_mps: Some(0.0),
         track_deg: None,
         time: crate::store::rfc3339_now(),
+        time_synced: false,
         attitude: Attitude {
             heading_deg: Some(heading_deg),
             heading_accuracy_deg: Some(4.0),
@@ -264,8 +265,14 @@ async fn processors_bind_to_the_array_they_are_wired_from() {
     graph.nodes.extend([
         radio("quad", "array4"),
         node("second", NodeBody::Array(ArrayNode::default())),
-        node("df1", NodeBody::Df(DfNode::default())),
-        node("df2", NodeBody::Df(DfNode::default())),
+        node(
+            "df1",
+            crate::tests::processor_node(&sdrmm_array::df::DfParams::default()),
+        ),
+        node(
+            "df2",
+            crate::tests::processor_node(&sdrmm_array::df::DfParams::default()),
+        ),
     ]);
     graph
         .edges
@@ -280,8 +287,7 @@ async fn processors_bind_to_the_array_they_are_wired_from() {
 
     let processors = |array: &str| -> Vec<String> {
         status_of(&state, array)
-            .map(|status| status.processors.into_iter().map(|p| p.node).collect())
-            .unwrap_or_default()
+            .map_or_default(|status| status.processors.into_iter().map(|p| p.node).collect())
     };
     assert_eq!(processors(ARRAY), vec!["df1"]);
     assert_eq!(processors("second"), vec!["df2"]);
@@ -321,9 +327,10 @@ async fn processors_bind_to_the_array_they_are_wired_from() {
 async fn removing_a_processor_node_stops_it_without_an_apply() {
     let (app, state) = test_router_with_state();
     let mut graph = kraken_graph(ArrayNode::default());
-    graph
-        .nodes
-        .push(node("df", NodeBody::Df(DfNode::default())));
+    graph.nodes.push(node(
+        "df",
+        crate::tests::processor_node(&sdrmm_array::df::DfParams::default()),
+    ));
     graph.edges.push(wire((ARRAY, "array"), ("df", "array")));
     let report = put_and_apply(&app, graph.clone()).await;
     assert!(report.refused.is_empty(), "{:?}", report.refused);
@@ -340,12 +347,16 @@ async fn removing_a_processor_node_stops_it_without_an_apply() {
 fn beam_graph(listened: bool) -> PatchGraph {
     let mut graph = kraken_graph(ArrayNode::default());
     graph.nodes.extend([
-        node("bf", NodeBody::Beamformer(BeamformerNode::default())),
+        node(
+            "bf",
+            crate::tests::processor_node(&sdrmm_array::beamformer::BeamformerParams::default()),
+        ),
         node(
             "voice",
             NodeBody::Channel(ChannelNode {
                 channel_type: "nfm".to_owned(),
                 tuning_locked: false,
+                audio: Default::default(),
             }),
         ),
     ]);
@@ -845,6 +856,31 @@ async fn an_array_records_every_lane_until_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_array_left_recording_records_again_until_stopped() {
+    let dir = tempfile::tempdir().expect("recordings dir");
+    let state = recording_state(dir.path());
+    let (app, background) = router_with_state(state.clone(), &ServerOptions::default());
+    background.detach();
+    put_and_apply(&app, kraken_graph(ArrayNode::default())).await;
+    let (status, _) = request(app.clone(), "POST", "/api/arrays/arr/recording", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    state
+        .engine
+        .stop_array_recording(ARRAY)
+        .expect("lost, as on a restart");
+    crate::resolved::once(&state, array::RECORDINGS);
+    let taking = status_of(&state, ARRAY).and_then(|status| status.recording);
+    assert!(taking.is_some(), "the take starts again");
+
+    let (status, _) = request(app, "DELETE", "/api/arrays/arr/recording", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    crate::resolved::once(&state, array::RECORDINGS);
+    let taking = status_of(&state, ARRAY).and_then(|status| status.recording);
+    assert!(taking.is_none(), "a stopped array stays stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_collection_feeds_an_array_through_its_lane_outputs() {
     let dir = tempfile::tempdir().expect("recordings dir");
     super::recordings::planted_collection(dir.path(), "take");
@@ -856,8 +892,13 @@ async fn a_recorded_collection_feeds_an_array_through_its_lane_outputs() {
         nodes: vec![
             node(
                 "rec",
-                NodeBody::Recording(RecordingNode {
-                    recording: Some("take".to_owned()),
+                NodeBody::Device(DeviceNode {
+                    device: Some(DeviceRef {
+                        backend: DeviceBackend::RECORDING,
+                        serial: None,
+                        key: Some("take".to_owned()),
+                    }),
+                    ..DeviceNode::default()
                 }),
             ),
             node(ARRAY, NodeBody::Array(ArrayNode::default())),
@@ -878,7 +919,7 @@ fn radar_graph() -> PatchGraph {
     let mut graph = kraken_graph(ArrayNode::default());
     graph.nodes.push(node(
         "radar",
-        NodeBody::PassiveRadar(PassiveRadarNode::default()),
+        crate::tests::processor_node(&PassiveRadarParams::default()),
     ));
     graph.edges.push(wire((ARRAY, "array"), ("radar", "array")));
     graph
@@ -929,11 +970,11 @@ async fn processor_reports_and_surfaces_are_forwarded() {
             bearing_deg: None,
             lat: None,
             lon: None,
-            icao: None,
+            target: None,
         }],
         ..RadarUpdate::default()
     };
-    let reading = ProcessorReading::PassiveRadar(update);
+    let reading = crate::tests::radar_reading(update);
 
     let reported = array::handle(
         &state,
@@ -950,12 +991,12 @@ async fn processor_reports_and_surfaces_are_forwarded() {
             if let Ok(ServerEvent::ProcessorUpdate {
                 node,
                 reading: sent,
+                ..
             }) = events.recv().await
                 && node == "radar"
-                && matches!(
-                    &*sent,
-                    ProcessorReading::PassiveRadar(done) if done.seq == 3 && done.events.is_empty()
-                )
+                && sent
+                    .parse::<RadarUpdate>()
+                    .is_ok_and(|done| done.seq == 3 && done.events.is_empty())
             {
                 return;
             }
@@ -1061,9 +1102,10 @@ async fn a_rewired_array_keeps_its_live_tune() {
 async fn switching_workspaces_stops_the_old_arrays() {
     let (app, state) = test_router_with_state();
     let mut graph = radar_graph();
-    graph
-        .nodes
-        .push(node("df1", NodeBody::Df(DfNode::default())));
+    graph.nodes.push(node(
+        "df1",
+        crate::tests::processor_node(&sdrmm_array::df::DfParams::default()),
+    ));
     graph.edges.push(wire((ARRAY, "array"), ("df1", "array")));
     put_and_apply(&app, graph).await;
     assert!(status_of(&state, ARRAY).is_some());
@@ -1076,4 +1118,49 @@ async fn switching_workspaces_stops_the_old_arrays() {
     assert!(state.arrays.binding(ARRAY).is_none());
     assert_eq!(array::processor_array(&state, "df1"), None);
     assert!(state.surfaces.subscribe("radar").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_array_tune_is_the_tuners_to_undo() {
+    let (app, state) = test_router_with_state();
+    let workspace = put_workspace(&app, &snapshot(kraken_graph(ArrayNode::default()))).await;
+    apply(&app, workspace).await;
+    let center = || status_of(&state, ARRAY).map(|status| status.center_hz);
+    let was = center().expect("the array runs");
+    let (status, body) = tune(&app, ARRAY, r#"{"center_hz":868000000}"#).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let undone = step(&app, workspace, "undo").await;
+    assert!(undone.history.can_redo);
+    assert!(
+        undone.snapshot.graph.node(ARRAY).is_some(),
+        "undo kept the canvas"
+    );
+    assert_eq!(center(), Some(was), "undo puts the array back");
+    step(&app, workspace, "redo").await;
+    assert_eq!(center(), Some(868e6), "redo tunes it again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_array_tuned_over_mcp_is_mcps_to_undo() {
+    let (app, state) = test_router_with_state();
+    put_and_apply(&app, kraken_graph(ArrayNode::default())).await;
+    let center = || status_of(&state, ARRAY).map(|status| status.center_hz);
+    let was = center().expect("the array runs");
+
+    let tuned = mcp_call(
+        &app,
+        "tune_array",
+        serde_json::json!({ "node": ARRAY, "tune": { "center_hz": 868_000_000.0 } }),
+    )
+    .await;
+    let tuned = &tuned["result"]["structuredContent"];
+    assert_eq!(tuned["center_hz"], 868_000_000.0, "{tuned}");
+
+    let undone = mcp_call(&app, "undo", serde_json::json!({})).await;
+    assert!(
+        undone["result"]["structuredContent"].is_object(),
+        "{undone}"
+    );
+    assert_eq!(center(), Some(was), "the MCP undo takes back its own tune");
 }

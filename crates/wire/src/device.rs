@@ -3,9 +3,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+mod backend;
+
+pub use backend::{BackendReach, BackendSpec, DeviceBackend, UsbIdentity};
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DeviceInfo {
-    pub driver: String,
+    pub driver: DeviceBackend,
     pub key: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +33,8 @@ pub struct DeviceProfile {
     pub coherence: Coherence,
     #[serde(default)]
     pub noise_source: NoiseSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<ClockBank>,
 }
 
 impl DeviceProfile {
@@ -185,6 +191,97 @@ impl Duplex {
     }
 }
 
+/// What the operator uses a radio for. Receive keeps a transmitter off it; Send runs no
+/// receive stream, so a half-duplex radio never has to stop listening for a burst.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RadioUse {
+    #[default]
+    Receive,
+    Send,
+    Both,
+}
+
+impl RadioUse {
+    pub const ALL: [Self; 3] = [Self::Receive, Self::Send, Self::Both];
+
+    #[must_use]
+    pub const fn receives(self) -> bool {
+        matches!(self, Self::Receive | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn sends(self) -> bool {
+        matches!(self, Self::Send | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn is_receive(&self) -> bool {
+        matches!(self, Self::Receive)
+    }
+
+    #[must_use]
+    pub const fn does(self, side: Direction) -> bool {
+        match side {
+            Direction::Rx => self.receives(),
+            Direction::Tx => self.sends(),
+        }
+    }
+
+    /// The uses that do `side`.
+    #[must_use]
+    pub fn doing(side: Direction) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|used| used.does(side))
+            .collect()
+    }
+
+    /// The uses a radio of this duplex offers.
+    #[must_use]
+    pub fn offered(duplex: Duplex) -> Vec<Self> {
+        match duplex {
+            Duplex::RxOnly => vec![Self::Receive],
+            Duplex::TxOnly => vec![Self::Send],
+            Duplex::Half | Duplex::Full => vec![Self::Receive, Self::Send, Self::Both],
+        }
+    }
+
+    /// This use, narrowed to what a radio of `duplex` can do.
+    #[must_use]
+    pub const fn within(self, duplex: Duplex) -> Self {
+        match duplex {
+            Duplex::RxOnly => Self::Receive,
+            Duplex::TxOnly => Self::Send,
+            Duplex::Half | Duplex::Full => self,
+        }
+    }
+}
+
+/// What a radio does right now, for its node's header.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RadioActivity {
+    #[default]
+    Idle,
+    Receiving,
+    Sending,
+    /// A half-duplex radio on air: its receiver waits for the burst to end.
+    ReceivePaused,
+}
+
+impl RadioActivity {
+    #[must_use]
+    pub const fn of(radio_use: RadioUse, duplex: Duplex, running: bool, on_air: bool) -> Self {
+        match (on_air, running && radio_use.receives()) {
+            (true, true) if !duplex.simultaneous() => Self::ReceivePaused,
+            (true, _) => Self::Sending,
+            (false, true) => Self::Receiving,
+            (false, false) => Self::Idle,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Range {
     pub min: f64,
@@ -202,6 +299,12 @@ impl Range {
 
 fn reaches(ranges: &[Range], hz: f64) -> bool {
     ranges.is_empty() || any_range_holds(ranges, hz)
+}
+
+fn runs_at(capabilities: &Capabilities, rate: f64) -> bool {
+    (capabilities.sample_rates.is_empty() && capabilities.sample_rate_ranges.is_empty())
+        || capabilities.sample_rates.contains(&rate)
+        || any_range_holds(&capabilities.sample_rate_ranges, rate)
 }
 
 fn supported_gains(gains: &[GainValue], capabilities: &Capabilities) -> Vec<GainValue> {
@@ -610,8 +713,36 @@ pub struct Readout {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReadoutValue {
-    Number { value: f64, unit: String },
-    Flag { on: bool },
+    /// A measurement, shown with `decimals` places.
+    Number {
+        value: f64,
+        unit: String,
+        #[serde(default = "one_decimal")]
+        decimals: u8,
+    },
+    /// A yes-or-no state, shown with the driver's own words. `warn_when` names the state that
+    /// lights the readout as a warning; none means neither does.
+    Flag {
+        on: bool,
+        #[serde(default = "on_text")]
+        on_text: String,
+        #[serde(default = "off_text")]
+        off_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warn_when: Option<bool>,
+    },
+}
+
+const fn one_decimal() -> u8 {
+    1
+}
+
+fn on_text() -> String {
+    "on".to_owned()
+}
+
+fn off_text() -> String {
+    "off".to_owned()
 }
 
 impl Readout {
@@ -629,18 +760,57 @@ impl Readout {
             value: ReadoutValue::Number {
                 value,
                 unit: unit.into(),
+                decimals: one_decimal(),
             },
         }
     }
 
+    /// A flag shown as "on" or "off" that never warns. [`Readout::words`] and
+    /// [`Readout::warn_when`] say more.
     #[must_use]
     pub fn flag(name: impl Into<String>, label: impl Into<String>, on: bool) -> Self {
         Self {
             name: name.into(),
             label: label.into(),
             stream: None,
-            value: ReadoutValue::Flag { on },
+            value: ReadoutValue::Flag {
+                on,
+                on_text: on_text(),
+                off_text: off_text(),
+                warn_when: None,
+            },
         }
+    }
+
+    /// How many decimal places a number shows, such as 0 for a count.
+    #[must_use]
+    pub fn decimals(mut self, places: u8) -> Self {
+        if let ReadoutValue::Number { decimals, .. } = &mut self.value {
+            *decimals = places;
+        }
+        self
+    }
+
+    /// The words a flag shows for each state, such as "locked" and "unlocked".
+    #[must_use]
+    pub fn words(mut self, on: &str, off: &str) -> Self {
+        if let ReadoutValue::Flag {
+            on_text, off_text, ..
+        } = &mut self.value
+        {
+            on.clone_into(on_text);
+            off.clone_into(off_text);
+        }
+        self
+    }
+
+    /// Lights a flag as a warning while it is in `state`.
+    #[must_use]
+    pub fn warn_when(mut self, state: bool) -> Self {
+        if let ReadoutValue::Flag { warn_when, .. } = &mut self.value {
+            *warn_when = Some(state);
+        }
+        self
     }
 
     #[must_use]
@@ -894,6 +1064,8 @@ pub struct Capabilities {
     pub rx_inputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<ClockBank>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
@@ -961,6 +1133,13 @@ impl Coherence {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ClockBank {
+    pub id: String,
+    pub lane: u32,
+    pub lanes: u32,
+}
+
 const fn one_stream() -> u32 {
     1
 }
@@ -996,7 +1175,7 @@ impl Capabilities {
     /// The same radio seen through a converter: every frequency it reaches, moved by the
     /// converter's local oscillator.
     #[must_use]
-    pub fn shifted_by(&self, offset_hz: f64) -> Capabilities {
+    pub fn shifted_by(&self, offset_hz: f64) -> Self {
         if offset_hz == 0.0 {
             return self.clone();
         }
@@ -1029,12 +1208,12 @@ impl Capabilities {
             per_stream: self.per_stream,
             coherence: self.coherence,
             noise_source: self.noise_source,
+            bank: self.bank.clone(),
         }
     }
 }
 
-pub const RECORDING_DRIVER_ID: &str = "recording";
-pub const SIGGEN_DRIVER_ID: &str = "siggen";
+pub const GENERATOR_PREFIX: &str = "gen-";
 pub const MAX_RECORDING_STEM_LEN: usize = 200;
 
 #[must_use]
@@ -1126,7 +1305,7 @@ pub struct StreamSettings {
 }
 
 impl StreamSettings {
-    fn merge_from(&mut self, delta: &StreamSettings) {
+    fn merge_from(&mut self, delta: &Self) {
         if delta.agc.is_some() {
             self.agc.clone_from(&delta.agc);
         }
@@ -1163,7 +1342,7 @@ fn merge_gains(gains: &mut Vec<GainValue>, delta: &[GainValue]) {
 }
 
 impl DeviceSettings {
-    pub fn merge_from(&mut self, delta: &DeviceSettings) {
+    pub fn merge_from(&mut self, delta: &Self) {
         if delta.center_hz.is_some() {
             self.center_hz = delta.center_hz;
         }
@@ -1219,19 +1398,16 @@ impl DeviceSettings {
     /// no other receiver's gain stages; dropping what the radio never offered lets the rest of the
     /// settings land instead of the whole patch being refused.
     #[must_use]
-    pub fn supported_by(&self, capabilities: &Capabilities) -> DeviceSettings {
+    pub fn supported_by(&self, capabilities: &Capabilities) -> Self {
         let scope = capabilities.per_stream;
         let offset_hz = self.offset_hz.filter(|_| capabilities.tunes());
         let offset = offset_hz.unwrap_or(0.0);
-        DeviceSettings {
+        Self {
             center_hz: self
                 .center_hz
                 .filter(|hz| reaches(&capabilities.freq_ranges, *hz - offset)),
             tuning: self.tuning,
-            sample_rate: self.sample_rate.filter(|rate| {
-                capabilities.sample_rates.contains(rate)
-                    || any_range_holds(&capabilities.sample_rate_ranges, *rate)
-            }),
+            sample_rate: self.sample_rate.filter(|rate| runs_at(capabilities, *rate)),
             ppm: self.ppm.filter(|_| capabilities.ppm),
             offset_hz,
             antenna: self
@@ -1311,16 +1487,16 @@ impl DeviceSettings {
     }
 
     #[must_use]
-    pub fn calibration(&self) -> DeviceSettings {
-        DeviceSettings {
+    pub fn calibration(&self) -> Self {
+        Self {
             ppm: self.ppm,
             offset_hz: self.offset_hz,
-            ..DeviceSettings::default()
+            ..Self::default()
         }
     }
 
     #[must_use]
-    pub fn calibrated(mut self, calibration: &DeviceSettings) -> DeviceSettings {
+    pub fn calibrated(mut self, calibration: &Self) -> Self {
         self.ppm = calibration.ppm.or(self.ppm);
         self.offset_hz = calibration.offset_hz.or(self.offset_hz);
         self
@@ -1341,7 +1517,7 @@ impl DeviceSettings {
     /// The settings the driver is handed: the front end's own controls stay with the engine and
     /// every frequency is the one the radio itself has to reach.
     #[must_use]
-    pub fn to_hardware(&self) -> DeviceSettings {
+    pub fn to_hardware(&self) -> Self {
         let mut hardware = self.clone();
         hardware.dc_block = None;
         hardware.tuning = None;
@@ -1355,7 +1531,7 @@ impl DeviceSettings {
 
     /// What a radio reports back, seen through the converter in front of it.
     #[must_use]
-    pub fn from_hardware(mut hardware: DeviceSettings, offset_hz: Option<f64>) -> DeviceSettings {
+    pub fn from_hardware(mut hardware: Self, offset_hz: Option<f64>) -> Self {
         shift_centers(&mut hardware, offset_hz.unwrap_or(0.0));
         hardware.offset_hz = offset_hz;
         hardware
@@ -1363,7 +1539,7 @@ impl DeviceSettings {
 
     /// Gives a delta the converter offset it is applied under. A delta that moves the offset
     /// without naming a frequency leaves the radio where it is, so what is shown moves instead.
-    pub fn carry_offset(&self, delta: &mut DeviceSettings) {
+    pub fn carry_offset(&self, delta: &mut Self) {
         let Some(offset_hz) = delta.offset_hz else {
             delta.offset_hz = self.offset_hz;
             return;
@@ -1389,8 +1565,8 @@ impl DeviceSettings {
     }
 
     #[must_use]
-    pub fn for_stream(&self, index: u32, scope: &StreamScope) -> DeviceSettings {
-        let mut resolved = DeviceSettings {
+    pub fn for_stream(&self, index: u32, scope: &StreamScope) -> Self {
+        let mut resolved = Self {
             streams: Vec::new(),
             ..self.clone()
         };
@@ -1419,6 +1595,45 @@ impl DeviceSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_radio_offers_only_the_uses_its_duplex_allows() {
+        assert_eq!(RadioUse::offered(Duplex::RxOnly), [RadioUse::Receive]);
+        assert_eq!(RadioUse::offered(Duplex::TxOnly), [RadioUse::Send]);
+        assert_eq!(RadioUse::offered(Duplex::Half).len(), 3);
+        assert_eq!(RadioUse::Both.within(Duplex::RxOnly), RadioUse::Receive);
+        assert_eq!(RadioUse::Receive.within(Duplex::TxOnly), RadioUse::Send);
+        assert_eq!(RadioUse::Send.within(Duplex::Full), RadioUse::Send);
+    }
+
+    #[test]
+    fn a_half_duplex_radio_on_air_pauses_its_receiver() {
+        let of = RadioActivity::of;
+        assert_eq!(
+            of(RadioUse::Both, Duplex::Half, true, true),
+            RadioActivity::ReceivePaused
+        );
+        assert_eq!(
+            of(RadioUse::Both, Duplex::Full, true, true),
+            RadioActivity::Sending
+        );
+        assert_eq!(
+            of(RadioUse::Send, Duplex::Half, true, true),
+            RadioActivity::Sending
+        );
+        assert_eq!(
+            of(RadioUse::Send, Duplex::Half, true, false),
+            RadioActivity::Idle
+        );
+        assert_eq!(
+            of(RadioUse::Receive, Duplex::Half, true, false),
+            RadioActivity::Receiving
+        );
+        assert_eq!(
+            of(RadioUse::Receive, Duplex::Half, false, false),
+            RadioActivity::Idle
+        );
+    }
 
     fn caps(freq_ranges: Vec<Range>, sample_rates: Vec<f64>, duplex: Duplex) -> Capabilities {
         Capabilities {
@@ -1453,6 +1668,7 @@ mod tests {
             retune_keeps_phase: false,
             rx_inputs: Vec::new(),
             clean_fraction: None,
+            bank: None,
         }
     }
 
@@ -1725,7 +1941,7 @@ mod tests {
     #[test]
     fn identity_drops_the_probe_time_profile() {
         let probed = DeviceInfo {
-            driver: "rtlsdr".to_string(),
+            driver: DeviceBackend::RTLSDR,
             key: "00000001".to_string(),
             label: "RTL-SDR 00000001".to_string(),
             serial: Some("00000001".to_string()),
@@ -1739,19 +1955,19 @@ mod tests {
 
     #[test]
     fn a_radio_is_its_serial_or_else_its_address() {
-        let radio = |driver: &str, key: &str, serial: Option<&str>| DeviceInfo {
-            driver: driver.to_string(),
+        let radio = |driver: DeviceBackend, key: &str, serial: Option<&str>| DeviceInfo {
+            driver,
             key: key.to_string(),
             label: String::new(),
             serial: serial.map(str::to_string),
             profile: None,
         };
         assert_eq!(
-            radio("rtlsdr", "0@rx", Some("00000001")).radio(),
+            radio(DeviceBackend::RTLSDR, "0@rx", Some("00000001")).radio(),
             "rtlsdr:00000001"
         );
         assert_eq!(
-            radio("rtltcp", "10.0.0.5:1234", None).radio(),
+            radio(DeviceBackend::RTLTCP, "10.0.0.5:1234", None).radio(),
             "rtltcp:10.0.0.5:1234"
         );
     }
@@ -2056,6 +2272,32 @@ mod tests {
     }
 
     #[test]
+    fn a_radio_that_advertises_no_rates_keeps_the_stored_one() {
+        let silent = caps(Vec::new(), Vec::new(), Duplex::RxOnly);
+        let stored = DeviceSettings {
+            center_hz: Some(145_500_000.0),
+            sample_rate: Some(2.048e6),
+            ..DeviceSettings::default()
+        };
+        let taken = stored.supported_by(&silent);
+        assert_eq!(
+            taken.center_hz,
+            Some(145_500_000.0),
+            "an empty tuning range is unconstrained"
+        );
+        assert_eq!(
+            taken.sample_rate,
+            Some(2.048e6),
+            "an empty rate menu is unconstrained too"
+        );
+        assert_eq!(
+            silent.profile().rate_for(2.048e6),
+            Some(2.048e6),
+            "rates_in agrees"
+        );
+    }
+
+    #[test]
     fn a_pick_names_inputs_the_radio_has_once_each_in_order() {
         let mut capabilities = tuner(70e6, 6e9);
         capabilities.rx_inputs = vec!["RX1".to_string(), "RX2".to_string()];
@@ -2349,5 +2591,52 @@ mod tests {
         assert_eq!(lane.center_hz, None, "this radio's lanes share one tuning");
         assert_eq!(lane.antenna, None);
         assert_eq!(lane.gains.len(), 1);
+    }
+
+    #[test]
+    fn a_flag_says_its_own_words_and_warns_only_when_asked() {
+        let lock = Readout::flag("ref", "Ref", false)
+            .words("locked", "unlocked")
+            .warn_when(false);
+        assert_eq!(
+            serde_json::to_value(&lock).expect("serializes")["value"],
+            serde_json::json!({
+                "kind": "flag", "on": false, "on_text": "locked", "off_text": "unlocked",
+                "warn_when": false,
+            })
+        );
+        let plain = serde_json::to_value(Readout::flag("fix", "Fix", true)).expect("serializes");
+        assert_eq!(plain["value"]["on_text"], "on");
+        assert!(plain["value"].get("warn_when").is_none());
+    }
+
+    #[test]
+    fn a_number_shows_one_decimal_unless_its_driver_says_otherwise() {
+        let count = Readout::number("sats", "Satellites", 7.0, "").decimals(0);
+        assert_eq!(
+            serde_json::to_value(&count).expect("serializes")["value"]["decimals"],
+            0
+        );
+        let old: ReadoutValue = serde_json::from_value(
+            serde_json::json!({ "kind": "number", "value": 1.0, "unit": "V" }),
+        )
+        .expect("reads");
+        assert!(matches!(old, ReadoutValue::Number { decimals: 1, .. }));
+    }
+
+    #[test]
+    fn a_flag_from_an_older_driver_reads_as_on_or_off() {
+        let old: ReadoutValue =
+            serde_json::from_value(serde_json::json!({ "kind": "flag", "on": true }))
+                .expect("reads");
+        assert_eq!(
+            old,
+            ReadoutValue::Flag {
+                on: true,
+                on_text: "on".to_owned(),
+                off_text: "off".to_owned(),
+                warn_when: None,
+            }
+        );
     }
 }

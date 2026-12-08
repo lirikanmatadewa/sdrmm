@@ -14,7 +14,10 @@ const AIRTIME: &str = "SUM(CASE WHEN decoder_log.kind IN ('call', 'transmission'
 fn key_of(by: LogGroupKey) -> &'static str {
     match by {
         LogGroupKey::Frequency => "CAST(ROUND(decoder_log.freq_hz / 100.0) AS INTEGER)",
-        LogGroupKey::Station => "decoder_log.kind || char(31) || COALESCE(decoder_log.station, '')",
+        LogGroupKey::Station => {
+            "decoder_log.kind || char(31) || \
+             COALESCE(decoder_log.station, char(30) || decoder_log.node, '')"
+        }
     }
 }
 
@@ -52,7 +55,7 @@ impl Store {
              {AIRTIME} FROM {}{} GROUP BY {key} ORDER BY MAX(decoder_log.at) DESC LIMIT ?",
             predicate.from, predicate.clause
         ))?;
-        let mut params = predicate.params.clone();
+        let mut params = predicate.params;
         params.push(Value::Integer(i64::from(limit)));
         let tallies = stmt
             .query_map(params_from_iter(params), |row| {

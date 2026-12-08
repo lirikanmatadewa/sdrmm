@@ -1,4 +1,5 @@
 import { type APIRequestContext, expect, type Locator, type Page } from "@playwright/test";
+import { confirmLabel } from "../src/lib/confirm";
 import type {
   DeviceRef,
   PatchEdge,
@@ -10,6 +11,7 @@ import type {
 } from "../src/lib/types";
 
 const WIRE_ATTEMPTS = 3;
+const SETTLE_MS = 30_000;
 
 export interface Box {
   x: number;
@@ -153,6 +155,8 @@ export async function dragWire(page: Page, from: Locator, to: Locator): Promise<
   throw new Error("the wire never landed");
 }
 
+/** Right-clicks a whole pixel of the wire: the browser rounds a click, and a pixel off another
+ * wire may lie on top. */
 export async function deleteWire(page: Page, key: string): Promise<void> {
   const edge = page.locator(`.react-flow__edge[data-id="${key}"]`);
   const exposed = await edge
@@ -168,9 +172,11 @@ export async function deleteWire(page: Page, key: string): Promise<void> {
         const offset = (step % 2 === 0 ? 1 : -1) * Math.ceil(step / 2);
         const along = path.getPointAtLength((length * (steps / 2 + offset)) / steps);
         const at = new DOMPoint(along.x, along.y).matrixTransform(screen);
-        const hit = document.elementFromPoint(at.x, at.y);
+        const x = Math.round(at.x);
+        const y = Math.round(at.y);
+        const hit = document.elementFromPoint(x, y);
         if (hit?.closest(".react-flow__edge")?.getAttribute("data-id") === id) {
-          return { x: at.x, y: at.y };
+          return { x, y };
         }
       }
       return null;
@@ -179,7 +185,7 @@ export async function deleteWire(page: Page, key: string): Promise<void> {
     throw new Error(`a visible stretch of the wire ${key}`);
   }
   await page.mouse.click(exposed.x, exposed.y, { button: "right" });
-  await page.getByRole("menu").getByRole("button", { name: "Delete wire" }).click();
+  await menuItem(page, "Delete wire").click();
   await expect(edge).toHaveCount(0);
 }
 
@@ -187,11 +193,14 @@ export async function viewSettled(page: Page): Promise<void> {
   const viewport = page.locator(".react-flow__viewport");
   const transform = () => viewport.evaluate((element) => (element as HTMLElement).style.transform);
   await expect
-    .poll(async () => {
-      const before = await transform();
-      await page.waitForTimeout(150);
-      return before === (await transform());
-    })
+    .poll(
+      async () => {
+        const before = await transform();
+        await page.waitForTimeout(150);
+        return before === (await transform());
+      },
+      { timeout: SETTLE_MS },
+    )
     .toBe(true);
 }
 
@@ -203,23 +212,57 @@ export async function fitPatch(page: Page): Promise<void> {
   }
   await expect(page.locator('.react-flow__node[style*="visibility: hidden"]')).toHaveCount(0);
   await page.mouse.click(box.x + 40, box.y + box.height - 40, { button: "right" });
-  await page
-    .getByRole("menu")
-    .getByRole("button", { name: /fit the patch/i })
-    .click();
+  await menuItem(page, /fit the patch/i).click();
   await viewSettled(page);
+}
+
+/** Presses a two-step button: once to arm it, once more to act. */
+export async function confirmClick(scope: Locator, label: string): Promise<void> {
+  await scope.getByRole("button", { name: label, exact: true }).click();
+  await scope.getByRole("button", { name: confirmLabel(label), exact: true }).click();
+}
+
+/** An entry of the open canvas context menu. */
+export function menuItem(page: Page, name: string | RegExp): Locator {
+  return page.getByRole("menu").getByRole("menuitem", { name });
 }
 
 export async function activate(shell: Locator): Promise<void> {
   await shell.locator("header").click();
 }
 
-export async function addNode(page: Page, name: string): Promise<void> {
+/** Adds the palette entry `name`; `group` picks between entries that share a name. */
+export async function addNode(page: Page, name: string, group?: string): Promise<void> {
   await page.getByRole("button", { name: "Add a node" }).click();
   const search = page.getByRole("textbox", { name: "Search nodes" });
   await search.fill(name);
   const palette = search.locator("xpath=ancestor::div[nav][1]");
-  await palette.getByRole("button", { name, exact: true }).click();
+  const scope =
+    group === undefined
+      ? palette
+      : palette.locator("section").filter({ has: page.getByText(group, { exact: true }) });
+  await scope.getByRole("button", { name, exact: true }).click();
+}
+
+function ids(locator: Locator): Promise<string[]> {
+  return locator.evaluateAll((all) => all.map((element) => element.getAttribute("data-id") ?? ""));
+}
+
+/** Adds a node from the palette and waits for its face: the selected `kind` face that was not
+ * on the canvas before, since an older one may still be the last. */
+export async function addFace(page: Page, name: string, kind: string): Promise<Locator> {
+  const faces = page.locator(`.react-flow__node[data-id^="${kind}:"]`);
+  const before = new Set(await ids(faces));
+  await addNode(page, name);
+  const selected = page.locator(`.react-flow__node.selected[data-id^="${kind}:"]`);
+  let added = "";
+  await expect
+    .poll(async () => {
+      added = (await ids(selected)).find((id) => id !== "" && !before.has(id)) ?? "";
+      return added;
+    })
+    .not.toBe("");
+  return face(page, added);
 }
 
 export function face(page: Page, id: string): Locator {

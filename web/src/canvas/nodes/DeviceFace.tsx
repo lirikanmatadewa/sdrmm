@@ -2,9 +2,18 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link2, Radar } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "../../components/BaseControls";
-import { BTN_PRIMARY, BTN_QUIET_DANGER, BTN_SM, ICON_BTN } from "../../components/controls";
+import { ConfirmButton } from "../../components/ConfirmButton";
+import {
+  BTN_PRIMARY,
+  BTN_SM,
+  FACE_BTN,
+  FACE_BTN_DANGER,
+  FACE_BTN_GO,
+  ICON_BTN,
+} from "../../components/controls";
 import { inTuningRange, isTunable, tuningRange } from "../../components/dial";
 import { dialId, FrequencyDial } from "../../components/FrequencyDial";
+import { Chips, ReadoutChip } from "../../components/face/Chips";
 import { FaceFault } from "../../components/face/Fault";
 import { Stat } from "../../components/face/Stats";
 import { formatMhz } from "../../components/format";
@@ -16,9 +25,8 @@ import { Tip } from "../../components/Tip";
 import { TuneTo } from "../../components/TuneTo";
 import { TuningLock } from "../../components/TuningLock";
 import { addNetworkRadio, STATE_KEY } from "../../lib/api";
-import { readoutStats, useDeviceReadouts } from "../../lib/readouts";
+import { faultStats, type ReadoutStat, readoutStats, useDeviceReadouts } from "../../lib/readouts";
 import { resolvedNode, runsOf } from "../../lib/resolved";
-import { toastError } from "../../lib/toasts";
 import type {
   DeviceInfo,
   DeviceRef,
@@ -28,30 +36,42 @@ import type {
   ResolvedPatch,
 } from "../../lib/types";
 import { useRadioTune } from "../../lib/useRadioTune";
-import { useWorkspaceContext } from "../context";
+import { useWorkspaceNow, useWorkspaceSelect } from "../context";
 import { patchNode, rxStreamCount } from "../graph";
+import { Inspect, InspectSection } from "../inspector";
+import { activitySignal } from "./activity";
 import { dialHold, type LaneHold, laneHolds } from "./arrayNode";
 import {
   allAutoTuning,
   anyLocked,
   autoTuning,
   bondSaid,
+  capturesOn,
   clippingLanes,
   deviceRefOf,
   faultSaid,
+  generatorRef,
   type Hearing,
   hearing,
+  isGeneratorRef,
+  isRecordingRef,
   lanesMerged,
   lockAll,
   lockStream,
   lossSaid,
+  recordingRef,
   refLabel,
   refusalSaid,
+  stopSaid,
   type TunerDial,
   tunerDials,
 } from "./deviceNode";
 import { MakeArrayButton } from "./MakeArrayButton";
-import { FaceBody, FaceFooter, NodeShell, useFaceActive } from "./NodeShell";
+import { FaceBody, FaceFooter, NodeShell, PortAnchor, useFaceActive } from "./NodeShell";
+import { RadioUseChip } from "./RadioUseChip";
+import { Library, RecordingFace } from "./RecordingFace";
+import { activityOf, radioUseOf, withRadioUse } from "./radioUse";
+import { SignalGenFace } from "./SignalGenFace";
 import { SourceHealth } from "./SourceHealth";
 
 type DeviceNodeData = PatchNodeOf<"device">["data"];
@@ -83,7 +103,7 @@ function AutoTuning({
       render={
         <Button
           type="button"
-          className={`${ICON_BTN} ${auto ? "bg-accent/15" : ""}`}
+          className={ICON_BTN}
           aria-label={auto ? "Tune by hand" : "Follow the decoders"}
           aria-pressed={auto}
           disabled={locked}
@@ -105,7 +125,7 @@ function LinkLanes({ linked, onLink }: { linked: boolean; onLink: (linked: boole
       render={
         <Button
           type="button"
-          className={`${ICON_BTN} ${linked ? "bg-accent/15" : ""}`}
+          className={ICON_BTN}
           aria-label={linked ? "Tune lanes one by one" : "Tune all lanes together"}
           aria-pressed={linked}
           onClick={() => onLink(!linked)}
@@ -130,13 +150,13 @@ interface TunerProps {
 }
 
 function HeldBadge({ hold }: { hold: LaneHold }) {
-  const workspace = useWorkspaceContext();
+  const now = useWorkspaceNow();
   return (
     <Button
       type="button"
       className={`${BTN_SM} text-hue-indigo`}
       title={`Tuned by ${hold.label}`}
-      onClick={() => workspace.select(hold.array)}
+      onClick={() => now().select(hold.array)}
     >
       <Icon glyph={Link2} size={12} />
       Array
@@ -208,12 +228,14 @@ function LaneDial({
   dial,
   locked,
   hold,
+  port,
 }: {
   node: string;
   set: DeviceSet;
   dial: TunerDial;
   locked: boolean;
   hold: LaneHold | null;
+  port: string | undefined;
 }) {
   const { tuneRadio } = useRadioTune();
   const active = useFaceActive();
@@ -225,6 +247,7 @@ function LaneDial({
       className="flex h-7 items-center gap-2"
       title={hold === null ? undefined : `Tuned by ${hold.label}`}
     >
+      {port !== undefined && <PortAnchor port={port} />}
       <span className="w-14 shrink-0 truncate font-mono text-2xs text-hue-blue">{dial.port}</span>
       <div className="@container w-52 min-w-0">
         <FrequencyDial
@@ -325,6 +348,12 @@ const TONE: Record<Hearing["tone"], string> = {
 
 const INSIDE = "Decoders wired to this radio that sit inside its window";
 
+/** While the radio listens, how many of its decoders it hears; what it does is on the dot. */
+export function DeviceStatus({ set }: { set: DeviceSet }) {
+  const activity = activityOf(set);
+  return activity === "receiving" || activity === "receive_paused" ? <Heard set={set} /> : null;
+}
+
 function Heard({ set }: { set: DeviceSet }) {
   const heard = hearing(set);
   return (
@@ -352,6 +381,37 @@ function Refused({ set }: { set: DeviceSet }) {
   return said == null ? null : <FaceFault message={said} detail={set.refused?.error} />;
 }
 
+function idleSaid(stopped: boolean, waiting: boolean, onBus: boolean): string {
+  if (stopped) {
+    return "stopped";
+  }
+  if (waiting) {
+    return "waiting";
+  }
+  return onBus ? "not open" : "disconnected";
+}
+
+function openSaid(waiting: boolean, onBus: boolean): string {
+  if (waiting) {
+    return "Opens when its schedule or satellite says so";
+  }
+  return onBus
+    ? "Open this radio and start the channels wired to it"
+    : "Nothing to open until the radio is plugged back in";
+}
+
+function StopButton({ set, onStop }: { set: DeviceSet; onStop: () => void }) {
+  const said = stopSaid(set);
+  if (capturesOn(set).length > 0) {
+    return <ConfirmButton label="Stop" title={said} onConfirm={onStop} />;
+  }
+  return (
+    <Button type="button" className={FACE_BTN_DANGER} title={said} onClick={onStop}>
+      Stop
+    </Button>
+  );
+}
+
 function iqOutputs(resolved: ResolvedPatch | null, node: string): string[] {
   return (resolvedNode(resolved, node)?.ports ?? [])
     .filter((port) => port.direction === "out" && port.port_type === "iq")
@@ -359,39 +419,124 @@ function iqOutputs(resolved: ResolvedPatch | null, node: string): string[] {
     .map((port) => port.name);
 }
 
+interface ClosedRadioProps {
+  node: PatchNode;
+  reference: DeviceRef;
+  stopped: boolean;
+  waiting: boolean;
+  onBus: boolean;
+  onForget: () => void;
+  onStart: () => void;
+  onOpen: () => void;
+}
+
+function ClosedRadioFace({
+  node,
+  reference,
+  stopped,
+  waiting,
+  onBus,
+  onForget,
+  onStart,
+  onOpen,
+}: ClosedRadioProps) {
+  return (
+    <NodeShell
+      node={node}
+      title="Device"
+      category="source"
+      subtitle={idleSaid(stopped, waiting, onBus)}
+    >
+      <FaceBody>
+        <p className="p-3 font-mono text-sm text-ink">{refLabel(reference)}</p>
+      </FaceBody>
+      <FaceFooter>
+        {stopped ? (
+          <Button
+            type="button"
+            className={FACE_BTN_GO}
+            title="Open this radio again and start the decoders wired to it"
+            onClick={onStart}
+          >
+            Start
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            className={FACE_BTN}
+            title={openSaid(waiting, onBus)}
+            onClick={onOpen}
+            disabled={!onBus}
+          >
+            Open radio
+          </Button>
+        )}
+        <Button
+          type="button"
+          className={FACE_BTN_DANGER}
+          title="Free this node so you can pick a different radio"
+          onClick={onForget}
+        >
+          Forget radio
+        </Button>
+      </FaceFooter>
+    </NodeShell>
+  );
+}
+
 export function DeviceFace({ node }: { node: PatchNode }) {
-  const workspace = useWorkspaceContext();
+  const now = useWorkspaceNow();
   const queryClient = useQueryClient();
   const reference = node.kind === "device" ? (node.data.device ?? null) : null;
   const lockedStreams = node.kind === "device" ? (node.data.locked_streams ?? []) : [];
   const split = node.kind === "device" && node.data.split_tuning === true;
-  const set = workspace.devices.get(node.id) ?? null;
-  const runs = runsOf(workspace.resolved, node.id);
+  const stopped = node.kind === "device" && node.data.stopped === true;
+  const set = useWorkspaceSelect((workspace) => workspace.devices.get(node.id) ?? null);
+  const runs = useWorkspaceSelect((workspace) => runsOf(workspace.resolved, node.id));
+  const holdEntries = useWorkspaceSelect((workspace) => {
+    const open = workspace.devices.get(node.id);
+    return open === undefined ? [] : [...laneHolds(workspace.graph, open)];
+  });
+  const iqPorts = useWorkspaceSelect((workspace) => iqOutputs(workspace.resolved, node.id));
   const onBus = runs?.runs === "unbound" && runs.reason === "radio_closed";
+  const waiting = runs?.runs === "unbound" && runs.reason === "waiting";
 
   const editNode = (next: Partial<DeviceNodeData>): void =>
-    workspace.edit((snapshot) => ({
+    now().edit((snapshot) => ({
       ...snapshot,
       graph: patchNode(snapshot.graph, node.id, (stored) =>
         stored.kind === "device" ? { ...stored, data: { ...stored.data, ...next } } : stored,
       ),
     }));
 
-  const nameRadio = (chosen: DeviceRef | null): void => editNode({ device: chosen });
+  const nameRadio = (chosen: DeviceRef | null): void =>
+    editNode({ device: chosen, stopped: false });
 
   const forget = (): void => nameRadio(null);
 
   const bind = (device: DeviceInfo): void => {
     nameRadio(deviceRefOf(device));
-    workspace.apply();
+    now().apply();
+  };
+
+  const stop = (): void => editNode({ stopped: true });
+
+  const start = (): void => {
+    editNode({ stopped: false });
+    now().apply();
   };
 
   const openNetwork = useMutation({
+    meta: { errors: "inline" },
     mutationFn: addNetworkRadio,
     onSuccess: bind,
-    onError: (error: Error) => toastError(error),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: STATE_KEY }),
   });
+
+  const pin = (chosen: DeviceRef): void => {
+    nameRadio(chosen);
+    now().apply();
+  };
 
   if (reference === null) {
     return (
@@ -404,6 +549,19 @@ export function DeviceFace({ node }: { node: PatchNode }) {
               busy={openNetwork.isPending}
               error={openNetwork.error?.message ?? null}
               claimant={node.id}
+              recordings={
+                <Library node={node.id} onPick={(take) => pin(recordingRef(take.file))} />
+              }
+              generator={
+                <Button
+                  type="button"
+                  className={BTN_PRIMARY}
+                  title="Generate a decodable signal to try a decoder without a radio"
+                  onClick={() => pin(generatorRef(node.id))}
+                >
+                  Signal generator
+                </Button>
+              }
             />
           </div>
         </FaceBody>
@@ -411,52 +569,35 @@ export function DeviceFace({ node }: { node: PatchNode }) {
     );
   }
 
+  if (isRecordingRef(reference)) {
+    return <RecordingFace node={node} />;
+  }
+
+  if (isGeneratorRef(reference)) {
+    return <SignalGenFace node={node} />;
+  }
+
   if (set === null) {
     return (
-      <NodeShell
+      <ClosedRadioFace
         node={node}
-        title="Device"
-        category="source"
-        subtitle={onBus ? "not open" : "disconnected"}
-      >
-        <FaceBody>
-          <p className="p-3 font-mono text-sm text-ink">{refLabel(reference)}</p>
-        </FaceBody>
-        <FaceFooter>
-          <Button
-            type="button"
-            className={BTN_QUIET_DANGER}
-            title="Free this node so you can pick a different radio"
-            onClick={forget}
-          >
-            Forget radio
-          </Button>
-          <Button
-            type="button"
-            className={BTN_PRIMARY}
-            title={
-              onBus
-                ? "Open this radio and start the channels wired to it"
-                : "Nothing to open until the radio is plugged back in"
-            }
-            onClick={() => workspace.apply()}
-            disabled={!onBus}
-          >
-            Open radio
-          </Button>
-        </FaceFooter>
-      </NodeShell>
+        reference={reference}
+        stopped={stopped}
+        waiting={waiting}
+        onBus={onBus}
+        onForget={forget}
+        onStart={start}
+        onOpen={() => now().apply()}
+      />
     );
   }
 
-  const holds = laneHolds(workspace.graph, set);
+  const holds = new Map(holdEntries);
   const heldBy = new Map([...holds].map(([stream, hold]) => [stream, hold.label]));
-  const merged = lanesMerged(set);
-  const dials = tunerDials(set);
-  const streams = rxStreamCount(set.capabilities);
+  const perLane = lanesMerged(set) && split;
   const rowPorts =
-    laneLayout(set.capabilities).lanes === streams
-      ? iqOutputs(workspace.resolved, node.id)
+    perLane && laneLayout(set.capabilities).lanes === rxStreamCount(set.capabilities)
+      ? iqPorts
       : undefined;
 
   return (
@@ -464,53 +605,70 @@ export function DeviceFace({ node }: { node: PatchNode }) {
       node={node}
       title={set.device.label}
       category="source"
-      subtitle={<Heard set={set} />}
+      subtitle={<DeviceStatus set={set} />}
+      live={activitySignal(activityOf(set)) ?? false}
       rowPorts={rowPorts}
     >
       <FaceBody>
-        <RadioSettings
-          node={node.id}
-          active={set}
-          className="p-2"
-          advised={new Set(holds.keys())}
-          heldBy={heldBy}
-          lead={
-            <Tuner
-              node={node.id}
-              set={set}
-              holds={holds}
-              lockedStreams={lockedStreams}
-              onLock={(locked_streams) => editNode({ locked_streams })}
-              split={split}
-              onSplit={(split_tuning) => editNode({ split_tuning })}
-            />
-          }
-          laneLeads={
-            merged && split
-              ? dials.map((dial) => (
-                  <LaneDial
-                    key={dial.stream}
-                    node={node.id}
-                    set={set}
-                    dial={dial}
-                    locked={lockedStreams.includes(dial.stream)}
-                    hold={dialHold(holds, dial.stream, true)}
-                  />
-                ))
-              : undefined
-          }
-          ports={rowPorts}
-        />
-
+        <div className="flex flex-col gap-2 p-2">
+          <Tuner
+            node={node.id}
+            set={set}
+            holds={holds}
+            lockedStreams={lockedStreams}
+            onLock={(locked_streams) => editNode({ locked_streams })}
+            split={split}
+            onSplit={(split_tuning) => editNode({ split_tuning })}
+          />
+          {perLane && (
+            <div className="flex flex-col gap-px">
+              {tunerDials(set).map((dial) => (
+                <LaneDial
+                  key={dial.stream}
+                  node={node.id}
+                  set={set}
+                  dial={dial}
+                  locked={lockedStreams.includes(dial.stream)}
+                  hold={dialHold(holds, dial.stream, true)}
+                  port={rowPorts?.[dial.stream]}
+                />
+              ))}
+            </div>
+          )}
+        </div>
         {set.error != null && <Fault set={set} />}
         <Refused set={set} />
       </FaceBody>
+      <Inspect node={node.id}>
+        <InspectSection label="Radio">
+          <RadioSettings
+            node={node.id}
+            active={set}
+            advised={new Set(holds.keys())}
+            heldBy={heldBy}
+            lead={
+              <RadioUseChip
+                set={set}
+                value={radioUseOf(node, set)}
+                onChange={(radioUse) =>
+                  now().edit((snapshot) => ({
+                    ...snapshot,
+                    graph: withRadioUse(snapshot.graph, now().context, node.id, radioUse),
+                  }))
+                }
+              />
+            }
+          />
+        </InspectSection>
+        <ReadoutSection set={set} />
+      </Inspect>
       <FaceFooter>
         <DeviceHealth set={set} />
         <MakeArrayButton node={node.id} />
+        <StopButton set={set} onStop={stop} />
         <Button
           type="button"
-          className={BTN_QUIET_DANGER}
+          className={FACE_BTN_DANGER}
           title="Close this radio and free the node: the device is released and the wires stay drawn"
           onClick={forget}
         >
@@ -528,6 +686,34 @@ const READOUT_TITLES: Record<string, string> = {
   reference: "Reference clock lock",
 };
 
+function readoutTitle(stat: ReadoutStat): string {
+  return READOUT_TITLES[stat.name] ?? stat.label;
+}
+
+/** Every readout the radio reports, in the inspector; the face keeps only the faults. */
+function ReadoutSection({ set }: { set: DeviceSet }) {
+  const stats = readoutStats(useDeviceReadouts(set.id));
+  if (set.status !== "running" || stats.length === 0) {
+    return null;
+  }
+  return (
+    <InspectSection label="Health">
+      <Chips inset="none">
+        {stats.map((stat) => (
+          <ReadoutChip
+            key={stat.name}
+            label={stat.label}
+            value={stat.text}
+            unit={stat.unit}
+            title={readoutTitle(stat)}
+            tone={stat.warn ? "warn" : undefined}
+          />
+        ))}
+      </Chips>
+    </InspectSection>
+  );
+}
+
 const LOSS_HINT =
   "The radio sends more than its link or this computer carries. Lower the rate or the lanes";
 
@@ -535,15 +721,15 @@ function DeviceHealth({ set }: { set: DeviceSet }) {
   const clipping = clippingLanes(set);
   const loss = lossSaid(set);
   const bond = lanesMerged(set) ? bondSaid(set.capabilities.coherence) : null;
-  const readouts = readoutStats(useDeviceReadouts(set.id));
+  const faults = faultStats(readoutStats(useDeviceReadouts(set.id)));
   return (
     <SourceHealth set={set}>
       {set.status === "running" &&
-        readouts.map((stat) => (
+        faults.map((stat) => (
           <Stat
             key={stat.name}
             label={stat.label}
-            title={READOUT_TITLES[stat.name] ?? stat.label}
+            title={readoutTitle(stat)}
             tone={stat.warn ? "warn" : undefined}
           >
             {stat.text}

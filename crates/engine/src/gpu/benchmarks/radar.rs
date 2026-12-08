@@ -1,17 +1,17 @@
 use std::{sync::Arc, time::Instant};
 
-use sdrmm_channels::passive_radar::{
-    CafBackend, CpiJob, CpuCaf, CubeOut, RadarCtx, RadarPlan, plan,
+use sdrmm_array::passive_radar::{
+    CafBackend, CpiJob, CpuCaf, CubeOut, Illuminator, PassiveRadarParams, RadarCtx, RadarPlan,
+    ReferenceCleaning, plan,
 };
-use sdrmm_wire::radar::{Illuminator, PassiveRadarParams, ReferenceCleaning};
 
 use super::{super::caf::GpuCaf, samples};
 
 const KRAKEN_RATE: f64 = 2_400_000.0;
 const ELEMENTS: usize = 5;
-const RUNS: usize = 5;
+const RUNS: usize = 11;
 
-fn kraken(center_hz: f64, illuminator: Illuminator) -> RadarPlan {
+pub(super) fn kraken(center_hz: f64, illuminator: Illuminator) -> RadarPlan {
     let params = PassiveRadarParams {
         illuminator,
         reference: ReferenceCleaning::Off,
@@ -29,7 +29,7 @@ fn kraken(center_hz: f64, illuminator: Illuminator) -> RadarPlan {
     plan(&ctx, &params).unwrap()
 }
 
-fn job(stage: &RadarPlan) -> CpiJob {
+pub(super) fn job(stage: &RadarPlan) -> CpiJob {
     let mut job = CpiJob::new(stage.shape.lanes + 1, stage.shape.window());
     job.samples = samples(job.samples.len(), 0x5EED);
     job
@@ -59,7 +59,7 @@ fn benchmark_radar_caf() {
         let job = job(&stage);
         let mut out = CubeOut::new(&stage.shape);
         let mut cpu = CpuCaf::new(&stage).unwrap();
-        let mut gpu = GpuCaf::new(Arc::clone(&context), &stage).unwrap();
+        let mut gpu = GpuCaf::new(Arc::clone(&context), &stage.caf()).unwrap();
         let cpu_ms = median_ms(|| cpu.run(&job, &mut out).unwrap());
         let gpu_ms = median_ms(|| gpu.run(&job, &mut out).unwrap());
         println!("radar_caf/{name},cpu_ms={cpu_ms:.2},gpu_ms={gpu_ms:.2}");

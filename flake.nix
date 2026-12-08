@@ -1,5 +1,5 @@
 {
-  description = "SDR-- software-defined radio receiver";
+  description = "SDRmm software-defined radio receiver";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -16,64 +16,67 @@
       ...
     }:
     let
-      systems = [
+      linuxSystems = [
         "aarch64-linux"
         "x86_64-linux"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
+      shellSystems = linuxSystems ++ [
+        "aarch64-darwin"
+        "x86_64-darwin"
+      ];
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ rust-overlay.overlays.default ];
+        };
+      toolchainConfig = builtins.fromTOML (builtins.readFile ./rust-toolchain.toml);
+      rustBin = pkgs: pkgs.rust-bin.stable.${toolchainConfig.toolchain.channel};
     in
     {
-      packages = forAllSystems (
+      packages = nixpkgs.lib.genAttrs linuxSystems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
-          toolchainConfig = builtins.fromTOML (builtins.readFile ./rust-toolchain.toml);
-          toolchain = pkgs.rust-bin.stable.${toolchainConfig.toolchain.channel}.minimal;
+          pkgs = pkgsFor system;
+          toolchain = (rustBin pkgs).minimal;
           rustPlatform = pkgs.makeRustPlatform {
             cargo = toolchain;
             rustc = toolchain;
           };
-          pnpmExe =
-            {
-              aarch64-linux = {
-                arch = "arm64";
-                hash = "sha256-VJHwSZxAB2dUM+RMfdhn0VJ1RjuLzKBTsSNbbj4gNyA=";
-              };
-              x86_64-linux = {
-                arch = "x64";
-                hash = "sha256-xwEBMvujPSv6ApKDVdGsgpGHOqsvTISaNPU4YsS3Qrs=";
-              };
-            }
-            .${system};
-          pnpm = pkgs.stdenv.mkDerivation rec {
-            pname = "pnpm";
-            version = "12.8.0";
-            src = pkgs.fetchurl {
-              url = "https://registry.npmjs.org/@pnpm/exe.linux-${pnpmExe.arch}/-/exe.linux-${pnpmExe.arch}-${version}.tgz";
-              inherit (pnpmExe) hash;
-            };
-            nativeBuildInputs = [ pkgs.autoPatchelfHook ];
-            buildInputs = [ pkgs.stdenv.cc.cc.lib ];
-            installPhase = ''
-              install -Dm755 pnpm $out/bin/pnpm
-            '';
-            passthru = {
-              inherit (pkgs.pnpm_12) nodejs-slim;
-              majorVersion = pkgs.lib.versions.major version;
-            };
-            meta.mainProgram = "pnpm";
-          };
           sdrmmDesktop = pkgs.callPackage ./packaging/nix/package.nix {
-            inherit pnpm rustPlatform;
+            inherit rustPlatform;
           };
         in
         {
           default = sdrmmDesktop;
           sdrmm = sdrmmDesktop;
           sdrmm-desktop = sdrmmDesktop;
+        }
+      );
+
+      devShells = nixpkgs.lib.genAttrs shellSystems (
+        system:
+        let
+          pkgs = pkgsFor system;
+          toolchain = (rustBin pkgs).default.override {
+            inherit (toolchainConfig.toolchain) targets;
+          };
+        in
+        {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              toolchain
+              cargo-nextest
+              nodejs_26
+              pnpm_12
+              python3
+              clang
+              cmake
+              gnumake
+              nasm
+            ];
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+          };
         }
       );
     };

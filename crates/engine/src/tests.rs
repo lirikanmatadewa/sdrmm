@@ -1,20 +1,23 @@
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use num_complex::Complex;
+use sdrmm_channels::AdsbParams;
+use sdrmm_channels::NfmParams;
+use sdrmm_channels::SsbParams;
 use sdrmm_device::{DeviceDriver, DeviceRegistry, RxSink, SdrDevice, lock, single_rx_sink};
 use sdrmm_wire::{
-    AdsbParams, ChannelParams, ChannelSettings, DcArtifact, DecoderEvent, Duplex,
-    MAX_TIME_MACHINE_SECONDS, NfmParams, ScanState, Sideband, SsbParams, StreamScope,
-    TimeMachineAction, TimeMachineNode, TimeMachineStatus, Tuning,
+    ChannelParams, ChannelSettings, DcArtifact, DeviceBackend, Duplex, MAX_PRE_ROLL_S,
+    PreRollStatus, ScanState, Sideband, StreamScope, Tuning,
 };
 
 use super::*;
 use crate::planning::{centre_clears_channels, dc_block};
 
+mod armed;
 mod auto_tuning;
 #[cfg(all(feature = "rtlsdr", feature = "hackrf"))]
 mod capture_health;
@@ -23,6 +26,7 @@ mod channels;
 mod clipping;
 mod device_patch;
 mod discovery;
+mod ended;
 mod front_end;
 #[cfg(all(feature = "rtlsdr", feature = "hackrf", feature = "soapy"))]
 mod hardware;
@@ -31,6 +35,8 @@ mod lanes;
 mod origin;
 mod placement;
 mod recording;
+mod reopen;
+mod replug;
 mod scanning;
 mod time_machine;
 
@@ -48,7 +54,7 @@ fn hold_tuning(engine: &Engine, ds: u32) {
 
 fn mock_info(key: &str, serial: Option<&str>) -> DeviceInfo {
     DeviceInfo {
-        driver: "mock".to_string(),
+        driver: DeviceBackend::RTLSDR,
         key: key.to_string(),
         label: format!("Mock {key}"),
         serial: serial.map(str::to_string),
@@ -97,14 +103,15 @@ fn empty_capabilities() -> Capabilities {
         retune_keeps_phase: false,
         rx_inputs: Vec::new(),
         clean_fraction: None,
+        bank: None,
     }
 }
 
 struct DyingDriver;
 
 impl DeviceDriver for DyingDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -161,8 +168,8 @@ impl SdrDevice for DyingDevice {
 struct InstantFailDriver;
 
 impl DeviceDriver for InstantFailDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -209,8 +216,8 @@ struct VanishingDriver {
 }
 
 impl DeviceDriver for VanishingDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -229,14 +236,74 @@ impl DeviceDriver for VanishingDriver {
     }
 }
 
+/// A radio whose sender retunes it: once `moved` is set it asks to be opened again, and opens
+/// at whatever `center` holds by then.
+#[derive(Default)]
+struct MovingDriver {
+    center: Arc<AtomicU64>,
+    moved: Arc<AtomicBool>,
+}
+
+impl DeviceDriver for MovingDriver {
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
+    }
+
+    fn probe(&self) -> Vec<DeviceInfo> {
+        vec![mock_info("moving", None)]
+    }
+
+    fn open(&self, _info: &DeviceInfo) -> Result<Box<dyn SdrDevice>, DeviceError> {
+        self.moved.store(false, Ordering::SeqCst);
+        Ok(Box::new(MovingDevice {
+            capabilities: empty_capabilities(),
+            settings: DeviceSettings {
+                center_hz: Some(self.center.load(Ordering::SeqCst) as f64),
+                ..mock_settings()
+            },
+            moved: self.moved.clone(),
+        }))
+    }
+}
+
+struct MovingDevice {
+    capabilities: Capabilities,
+    settings: DeviceSettings,
+    moved: Arc<AtomicBool>,
+}
+
+impl SdrDevice for MovingDevice {
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    fn settings(&self) -> &DeviceSettings {
+        &self.settings
+    }
+
+    fn apply(&mut self, _settings: &DeviceSettings) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn rx_start(&mut self, sinks: Vec<RxSink>) -> Result<(), DeviceError> {
+        single_rx_sink(sinks).map(|_| ())
+    }
+
+    fn rx_stop(&mut self) {}
+
+    fn moved(&self) -> bool {
+        self.moved.load(Ordering::SeqCst)
+    }
+}
+
 #[derive(Default)]
 struct AdoptingDriver {
     adopted: AtomicBool,
 }
 
 impl DeviceDriver for AdoptingDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -265,8 +332,8 @@ struct CountingDriver {
 }
 
 impl DeviceDriver for CountingDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -285,8 +352,8 @@ impl DeviceDriver for CountingDriver {
 struct RatelessDriver;
 
 impl DeviceDriver for RatelessDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -329,8 +396,8 @@ impl SdrDevice for SilentDevice {
 struct FloodingDriver;
 
 impl DeviceDriver for FloodingDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -378,8 +445,8 @@ struct FaultOnDemandDriver {
 }
 
 impl DeviceDriver for FaultOnDemandDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -450,8 +517,8 @@ struct BlockingApplyDriver {
 }
 
 impl DeviceDriver for BlockingApplyDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -511,8 +578,8 @@ struct SlowTunerDriver {
 }
 
 impl DeviceDriver for SlowTunerDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -585,8 +652,8 @@ impl SdrDevice for SlowTunerDevice {
 struct RefusedSweepDriver;
 
 impl DeviceDriver for RefusedSweepDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -654,14 +721,74 @@ impl SdrDevice for RefusedSweepDevice {
     }
 }
 
+/// A radio that refuses a firmware sweep and then will not take its settings back, as one that
+/// dropped off the bus during the switch does.
+struct LostOnReturnDriver;
+
+impl DeviceDriver for LostOnReturnDriver {
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
+    }
+
+    fn probe(&self) -> Vec<DeviceInfo> {
+        vec![mock_info("lost-on-return", Some("MOCK-LOST"))]
+    }
+
+    fn open(&self, info: &DeviceInfo) -> Result<Box<dyn SdrDevice>, DeviceError> {
+        Ok(Box::new(LostOnReturnDevice {
+            inner: RefusedSweepDriver.open(info)?,
+            lost: false,
+        }))
+    }
+}
+
+struct LostOnReturnDevice {
+    inner: Box<dyn SdrDevice>,
+    lost: bool,
+}
+
+impl SdrDevice for LostOnReturnDevice {
+    fn capabilities(&self) -> &Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn settings(&self) -> &DeviceSettings {
+        self.inner.settings()
+    }
+
+    fn apply(&mut self, settings: &DeviceSettings) -> Result<(), DeviceError> {
+        if self.lost {
+            return Err(DeviceError::Io("the radio dropped off the bus".to_string()));
+        }
+        self.inner.apply(settings)
+    }
+
+    fn rx_start(&mut self, sinks: Vec<RxSink>) -> Result<(), DeviceError> {
+        self.inner.rx_start(sinks)
+    }
+
+    fn rx_stop(&mut self) {
+        self.inner.rx_stop();
+    }
+
+    fn sweep_start(
+        &mut self,
+        plan: &sdrmm_device::SweepPlan,
+        sink: sdrmm_device::SweepSink,
+    ) -> Result<(), DeviceError> {
+        self.lost = true;
+        self.inner.sweep_start(plan, sink)
+    }
+}
+
 const SIGNAL_HZ: f64 = 100_100_000.0;
 const SIGNAL_RATE_HZ: f64 = 240_000.0;
 
 struct SignalDriver;
 
 impl DeviceDriver for SignalDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -762,13 +889,13 @@ impl SdrDevice for SignalDevice {
 struct AdsbTestDriver;
 
 impl DeviceDriver for AdsbTestDriver {
-    fn id(&self) -> &'static str {
-        "test-adsb"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::AIRSPY
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
         vec![DeviceInfo {
-            driver: self.id().to_owned(),
+            driver: self.id(),
             key: "surface".to_owned(),
             label: "Synthetic ADS-B".to_owned(),
             serial: None,
@@ -859,8 +986,8 @@ struct SnappingDriver;
 const SNAPPED_RATE: f64 = 2_400_000.0;
 
 impl DeviceDriver for SnappingDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -916,8 +1043,8 @@ struct HeldSinkDriver {
 }
 
 impl DeviceDriver for HeldSinkDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -969,8 +1096,8 @@ struct ExclusiveDriver {
 }
 
 impl DeviceDriver for ExclusiveDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -1052,8 +1179,8 @@ struct UnopenableDriver {
 }
 
 impl DeviceDriver for UnopenableDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -1100,8 +1227,8 @@ fn a_fault_the_operator_can_act_on_keeps_its_own_name() {
 struct BusyDriver;
 
 impl DeviceDriver for BusyDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -1120,8 +1247,8 @@ struct FlappingDriver {
 }
 
 impl DeviceDriver for FlappingDriver {
-    fn id(&self) -> &'static str {
-        "mock"
+    fn id(&self) -> DeviceBackend {
+        DeviceBackend::RTLSDR
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -1172,8 +1299,7 @@ fn peak_hz(snap: &runtime::SpectrumSnapshot) -> f64 {
         .iter()
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+        .map_or(0, |(i, _)| i);
     snap.center_hz + (peak as f64 - n as f64 / 2.0) * f64::from(snap.span_hz) / n as f64
 }
 
@@ -1211,6 +1337,7 @@ const ADSB_CENTER_HZ: f64 = 1_090_000_000.0;
 
 fn parked(id: u32, offset_hz: f64) -> ChannelInfo {
     ChannelInfo {
+        band: None,
         id,
         stream: 0,
         node: None,
@@ -1247,8 +1374,9 @@ fn nfm_settings(offset_hz: f64) -> ChannelSettings {
     ChannelSettings {
         frequency_hz: TEST_CENTER_HZ + offset_hz,
         squelch: sdrmm_wire::Squelch::Off,
-        params: ChannelParams::Nfm(NfmParams::default()),
+        params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
         blanker: Default::default(),
+        if_filter: Default::default(),
     }
 }
 
@@ -1309,7 +1437,7 @@ async fn wait_for_baseband_samples(engine: &Engine, ds: u32, ch: u32, min: u64) 
     }
 }
 
-async fn wait_for_history(engine: &Engine, ds: u32, min: u64) -> TimeMachineStatus {
+async fn wait_for_history(engine: &Engine, ds: u32, min: u64) -> PreRollStatus {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let history = engine
@@ -1317,7 +1445,7 @@ async fn wait_for_history(engine: &Engine, ds: u32, min: u64) -> TimeMachineStat
             .device_sets
             .iter()
             .find(|set| set.id == ds)
-            .and_then(|set| set.time_machine.clone());
+            .and_then(|set| set.pre_roll.clone());
         if let Some(history) = history
             && history.held_samples >= min
         {

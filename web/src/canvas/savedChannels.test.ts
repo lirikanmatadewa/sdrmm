@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
+import limits from "../generated/limits.json" with { type: "json" };
 import type { ChannelSettings, WorkspaceDetail } from "../lib/types";
 import { savedChannelsOf, withSavedChannel } from "./savedChannels";
 
 function settings(frequencyHz: number): ChannelSettings {
-  return { frequency_hz: frequencyHz, params: { type: "nfm", settings: {} } };
+  return { frequency_hz: frequencyHz, params: { type: "voice", settings: {} } };
 }
 
 type SavedChannel = NonNullable<NonNullable<WorkspaceDetail["state"]>["channels"]>[number];
@@ -21,7 +22,12 @@ function detail(channels: SavedChannel[]): WorkspaceDetail {
       graph: {
         nodes: [
           { id: "dev", kind: "device", position: { x: 0, y: 0 }, data: {} },
-          { id: "voice", kind: "channel", position: { x: 0, y: 0 }, data: { channel_type: "nfm" } },
+          {
+            id: "voice",
+            kind: "channel",
+            position: { x: 0, y: 0 },
+            data: { channel_type: "voice" },
+          },
         ],
         edges: [{ from: { node: "dev", port: "iq" }, to: { node: "voice", port: "iq" } }],
       },
@@ -54,5 +60,13 @@ describe("withSavedChannel", () => {
     const before = detail([]);
     const after = withSavedChannel(before, "voice", settings(433_920_000));
     expect(savedChannelsOf(after).get("voice")?.frequency_hz).toBe(433_920_000);
+  });
+});
+
+describe("a workspace without node state", () => {
+  it("is seeded at the version the server writes", () => {
+    const bare = { ...detail([]), state: undefined };
+    const seeded = withSavedChannel(bare, "ch1", settings(145_500_000));
+    expect(seeded.state?.version).toBe(limits.workspace_state_version);
   });
 });

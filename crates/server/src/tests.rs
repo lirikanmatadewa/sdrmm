@@ -5,17 +5,21 @@ use axum::{
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
+use sdrmm_channels::AdsbMessage;
+use sdrmm_channels::AprsPacket;
+use sdrmm_channels::NfmParams;
 use sdrmm_wire::{
-    AdsbMessage, ApiError, AprsPacket, Bookmark, CapturedImagesResponse, ChannelParams,
-    ChannelSettings, ChannelTypesResponse, CreatedRowId, DecodedRecord, DecoderEvent,
-    DecoderLogEntry, DecoderLogResponse, DeletedCount, DeviceSettings, NetworkExportStatus,
-    NfmParams, NmeaDevicesResponse, PresetInfo, PresetSnapshot, RecordingStatus,
-    RecordingsResponse, SavedRadio, StateSnapshot, TimeMachineStatus,
+    ApiError, Bookmark, CapturedImagesResponse, ChannelParams, ChannelSettings,
+    ChannelTypesResponse, CreatedRowId, DecodedRecord, DecoderEvent, DecoderLogEntry,
+    DecoderLogResponse, DeletedCount, DeviceBackend, DeviceSettings, DevicesResponse,
+    NetworkExportStatus, PreRollStatus, PresetInfo, PresetSnapshot, RecordingStatus,
+    RecordingsResponse, SavedRadio, SerialDevicesResponse, StateSnapshot,
 };
 use tower::ServiceExt;
 
 use super::*;
 
+mod accounts;
 mod array;
 mod auth_mcp;
 mod calls;
@@ -26,6 +30,7 @@ mod cps;
 mod decoderlog;
 mod devices;
 mod diagnostics;
+mod examples;
 mod fusion;
 mod mcp_canvas;
 mod nanovna;
@@ -35,10 +40,11 @@ mod phones;
 mod presets;
 mod rebind;
 mod recordings;
-mod remote;
 mod scanning;
+mod supervisor;
 mod templates;
 mod tls;
+mod transmit;
 mod workspaces;
 
 struct NanoVnaStub;
@@ -89,7 +95,7 @@ fn test_router() -> Router {
 
 fn test_router_with_store() -> (Router, Arc<Store>) {
     let (router, state) = test_router_with_state();
-    (router, state.store.clone())
+    (router, state.store)
 }
 
 pub(crate) fn test_router_with_state() -> (Router, AppState) {
@@ -122,8 +128,13 @@ fn tls_router_with_state() -> (Router, AppState) {
 
 pub(crate) fn state_over(store: Arc<Store>) -> AppState {
     let mut registry = sdrmm_device::DeviceRegistry::new();
-    registry.register(1, Box::new(sdrmm_device_virtual::VirtualDriver::new()));
-    registry.register(1, Box::new(sdrmm_device_siggen::SigGenDriver::new()));
+    registry.register(
+        1,
+        Box::new(
+            sdrmm_device_virtual::VirtualDriver::new()
+                .with_signals(sdrmm_decoder::signal_catalog()),
+        ),
+    );
     let mut state = AppState::new(Engine::with_registry(registry, None), store);
     let mut tools = sdrmm_tools::ToolRegistry::default();
     tools
@@ -177,12 +188,20 @@ fn recording_router_with_shell(dir: &Path) -> (Router, Arc<FakeShell>) {
     (router, shell)
 }
 
+/// Serves the API without the background runtime: no recorder reconciler may stop a recording the
+/// test started by hand.
 fn recording_router_without_reconcilers(dir: &Path) -> (Router, Arc<Engine>) {
-    let state = recording_state(dir);
+    let mut state = recording_state(dir);
+    configure(&mut state, &ServerOptions::default()).expect("configure");
     let engine = state.engine.clone();
-    let (router, background) = router_with_state(state, &ServerOptions::default());
-    drop(background);
-    (router, engine)
+    (app(&state, auth::ListenerRole::Main, false), engine)
+}
+
+pub(crate) fn recording_router_with_state(dir: &Path) -> (Router, AppState) {
+    let state = recording_state(dir);
+    let (router, background) = router_with_state(state.clone(), &ServerOptions::default());
+    background.detach();
+    (router, state)
 }
 
 fn recording_router(dir: &Path) -> Router {
@@ -193,8 +212,13 @@ fn recording_router(dir: &Path) -> Router {
 
 fn recording_state(dir: &Path) -> AppState {
     let mut registry = sdrmm_device::DeviceRegistry::new();
-    registry.register(1, Box::new(sdrmm_device_virtual::VirtualDriver::new()));
-    registry.register(1, Box::new(sdrmm_device_siggen::SigGenDriver::new()));
+    registry.register(
+        1,
+        Box::new(
+            sdrmm_device_virtual::VirtualDriver::new()
+                .with_signals(sdrmm_decoder::signal_catalog()),
+        ),
+    );
     registry.register(
         1,
         Box::new(sdrmm_device_recording::RecordingDriver::new(Some(
@@ -265,27 +289,22 @@ fn radio_node(device_id: &str) -> String {
 }
 
 async fn open_radio(app: &Router, device_id: &str) -> u32 {
-    let (backend, key) = device_id
+    let (driver, key) = device_id
         .split_once(':')
         .expect("a device id is driver:key");
+    let backend = DeviceBackend::parse(driver).expect("a known backend");
     let node = radio_node(device_id);
     let workspace = workspaces(app).await.active.expect("seeded workspace");
     let mut snapshot = workspace_detail(app, workspace).await.snapshot;
     if snapshot.graph.node(&node).is_none() {
-        let body = if backend == sdrmm_wire::RECORDING_DRIVER_ID {
-            sdrmm_wire::NodeBody::Recording(sdrmm_wire::RecordingNode {
-                recording: Some(key.to_owned()),
-            })
-        } else {
-            sdrmm_wire::NodeBody::Device(sdrmm_wire::DeviceNode {
-                device: Some(sdrmm_wire::DeviceRef {
-                    backend: backend.to_owned(),
-                    serial: None,
-                    key: Some(key.to_owned()),
-                }),
-                ..sdrmm_wire::DeviceNode::default()
-            })
-        };
+        let body = sdrmm_wire::NodeBody::Device(sdrmm_wire::DeviceNode {
+            device: Some(sdrmm_wire::DeviceRef {
+                backend,
+                serial: None,
+                key: Some(key.to_owned()),
+            }),
+            ..sdrmm_wire::DeviceNode::default()
+        });
         snapshot.graph.nodes.push(sdrmm_wire::PatchNode {
             id: node,
             body,
@@ -301,8 +320,10 @@ async fn open_radio(app: &Router, device_id: &str) -> u32 {
         .device_sets
         .iter()
         .find(|set| set.device.id() == device_id)
-        .map(|set| set.id)
-        .unwrap_or_else(|| panic!("{device_id} did not open: {report:?}"))
+        .map_or_else(
+            || panic!("{device_id} did not open: {report:?}"),
+            |set| set.id,
+        )
 }
 
 async fn open_virtual_radio(app: &Router) -> u32 {
@@ -335,8 +356,10 @@ async fn open_channel(app: &Router, ds: u32, node: &str, settings: serde_json::V
                 .iter()
                 .find(|channel| channel.node.as_deref() == Some(node))
         })
-        .map(|channel| channel.id)
-        .unwrap_or_else(|| panic!("{node} did not open: {report:?}"))
+        .map_or_else(
+            || panic!("{node} did not open: {report:?}"),
+            |channel| channel.id,
+        )
 }
 
 async fn draw(app: &Router, id: &str, body: sdrmm_wire::NodeBody, wires: &[[&str; 4]]) {
@@ -373,8 +396,7 @@ async fn radio_at(app: &Router, ds: u32) -> String {
         .radios()
         .into_iter()
         .find(|(_, set)| *set == ds)
-        .map(|(node, _)| node)
-        .unwrap_or_else(|| panic!("no node runs device set {ds}"))
+        .map_or_else(|| panic!("no node runs device set {ds}"), |(node, _)| node)
 }
 
 async fn channel_at(app: &Router, ds: u32, ch: u32) -> String {
@@ -448,11 +470,16 @@ fn nfm_with_inversion_at(frequency_hz: f64, inversion_hz: f64) -> ChannelSetting
     ChannelSettings {
         frequency_hz,
         squelch: sdrmm_wire::Squelch::Off,
-        params: ChannelParams::Nfm(NfmParams {
-            inversion_hz: Some(inversion_hz),
-            ..NfmParams::default()
-        }),
+        params: ChannelParams::new(
+            "nfm",
+            &NfmParams {
+                inversion_hz: Some(inversion_hz),
+                ..NfmParams::default()
+            },
+        )
+        .expect("nfm settings"),
         blanker: Default::default(),
+        if_filter: Default::default(),
     }
 }
 
@@ -460,8 +487,9 @@ fn nfm_at(offset_hz: f64) -> ChannelSettings {
     ChannelSettings {
         frequency_hz: 100_000_000.0 + offset_hz,
         squelch: sdrmm_wire::Squelch::Off,
-        params: ChannelParams::Nfm(NfmParams::default()),
+        params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
         blanker: Default::default(),
+        if_filter: Default::default(),
     }
 }
 
@@ -513,7 +541,10 @@ async fn record(app: &Router, ds: u32, on: bool) -> Option<sdrmm_wire::Recording
     }
     snapshot.graph.nodes.push(at(
         &recorder,
-        sdrmm_wire::NodeBody::Recorder(sdrmm_wire::RecorderNode { recording: on }),
+        sdrmm_wire::NodeBody::Recorder(sdrmm_wire::RecorderNode {
+            recording: on,
+            pre_roll_s: 0,
+        }),
     ));
     snapshot.graph.edges.push(sdrmm_wire::PatchEdge {
         from: sdrmm_wire::PortRef {
@@ -617,8 +648,7 @@ async fn recorded(app: &Router) -> sdrmm_wire::RecordingInfo {
 fn header_value(headers: &axum::http::HeaderMap, name: &str) -> String {
     headers
         .get(name)
-        .map(|value| value.to_str().expect("ascii header").to_string())
-        .unwrap_or_default()
+        .map_or_default(|value| value.to_str().expect("ascii header").to_string())
 }
 
 async fn list_audio_recordings(app: &Router) -> Vec<sdrmm_wire::AudioRecordingInfo> {
@@ -693,6 +723,7 @@ async fn draw_channel_node(app: &Router, ds: u32, id: &str, channel_type: &str) 
         body: sdrmm_wire::NodeBody::Channel(sdrmm_wire::ChannelNode {
             channel_type: channel_type.to_string(),
             tuning_locked: false,
+            audio: Default::default(),
         }),
         position: sdrmm_wire::Position { x: 400.0, y: 600.0 },
         size: None,
@@ -747,13 +778,55 @@ async fn wait_for_baseband_samples(app: &Router, ds: u32, ch: u32, min: u64) {
     }
 }
 
-async fn time_machine(app: &Router, node: &str, action: &str) -> (StatusCode, Bytes) {
-    act_on(
-        app,
-        node,
-        serde_json::json!({"action": "time_machine", "with": action}),
-    )
-    .await
+fn pre_roll_node(pre_roll_s: u32, recording: bool) -> sdrmm_wire::NodeBody {
+    sdrmm_wire::NodeBody::Recorder(sdrmm_wire::RecorderNode {
+        recording,
+        pre_roll_s,
+    })
+}
+
+async fn edit_node(app: &Router, id: &str, body: sdrmm_wire::NodeBody) {
+    let workspace = workspaces(app).await.active.expect("seeded workspace");
+    let mut snapshot = workspace_detail(app, workspace).await.snapshot;
+    let node = snapshot
+        .graph
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == id)
+        .expect("the node is drawn");
+    node.body = body;
+    put_workspace(app, &snapshot).await;
+}
+
+async fn history_of(app: &Router, ds: u32) -> Option<PreRollStatus> {
+    get_state(app)
+        .await
+        .device_sets
+        .iter()
+        .find(|set| set.id == ds)
+        .and_then(|set| set.pre_roll.clone())
+}
+
+async fn wait_for_history(app: &Router, ds: u32) -> PreRollStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(history) = history_of(app, ds).await {
+            return history;
+        }
+        assert!(Instant::now() < deadline, "the patch never held a pre-roll");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_no_history(app: &Router, ds: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while history_of(app, ds).await.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the recorder never let go of the radio"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn adsb_record(at: &str, device_set: u32, icao: &str, callsign: &str) -> DecodedRecord {
@@ -765,9 +838,9 @@ fn adsb_record(at: &str, device_set: u32, icao: &str, callsign: &str) -> Decoded
         channel: 0,
         at: at.to_string(),
         freq_hz: 1_090_000_000.0,
-        event: DecoderEvent::Adsb(AdsbMessage {
+        event: DecoderEvent::of(&AdsbMessage {
             icao: icao.to_string(),
-            df: 17,
+            df: Some(17),
             callsign: Some(callsign.to_string()),
             raw: "8D3C6444".to_string(),
             ..AdsbMessage::default()
@@ -785,13 +858,25 @@ fn awkward_record(at: &str) -> DecodedRecord {
         channel: 2,
         at: at.to_string(),
         freq_hz: 144_800_000.0,
-        event: DecoderEvent::Aprs(AprsPacket {
+        event: DecoderEvent::of(&AprsPacket {
             source: "DL1ABC-9".to_string(),
             destination: "APRS".to_string(),
             tnc2: "DL1ABC-9>APRS:hello, \"world\"".to_string(),
             ..AprsPacket::default()
         }),
         view: None,
+    }
+}
+
+fn formula_record(at: &str) -> DecodedRecord {
+    DecodedRecord {
+        event: DecoderEvent::of(&AprsPacket {
+            source: "=1+1".to_string(),
+            destination: "APRS".to_string(),
+            tnc2: "=1+1>APRS:hi".to_string(),
+            ..AprsPacket::default()
+        }),
+        ..awkward_record(at)
     }
 }
 
@@ -827,7 +912,7 @@ async fn mcp_call(app: &Router, name: &str, arguments: serde_json::Value) -> ser
                 .uri("/mcp")
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream")
-                .header("host", "sdrmm.local:8080")
+                .header("host", "192.168.1.20:8080")
                 .body(Body::from(call.to_string()))
                 .expect("request"),
         )
@@ -889,7 +974,7 @@ fn virtual_snapshot(key: &str, taps: &[(&str, &str, &str)]) -> sdrmm_wire::Works
         panic!("the default workspace opens with a receiver")
     };
     node.device = Some(sdrmm_wire::DeviceRef {
-        backend: "virtual".to_string(),
+        backend: DeviceBackend::VIRTUAL,
         serial: None,
         key: Some(key.to_string()),
     });
@@ -899,6 +984,7 @@ fn virtual_snapshot(key: &str, taps: &[(&str, &str, &str)]) -> sdrmm_wire::Works
             body: sdrmm_wire::NodeBody::Channel(sdrmm_wire::ChannelNode {
                 channel_type: (*channel_type).to_string(),
                 tuning_locked: false,
+                audio: Default::default(),
             }),
             position: sdrmm_wire::Position { x: 400.0, y: 300.0 },
             size: None,
@@ -939,7 +1025,7 @@ async fn put_workspace(app: &Router, snapshot: &sdrmm_wire::WorkspaceSnapshot) -
     workspace
 }
 
-async fn store_siggen_workspace(app: &Router) -> i64 {
+async fn store_band_workspace(app: &Router) -> i64 {
     put_active_workspace(app, &virtual_snapshot("band", &[("voice", "nfm", "iq")])).await
 }
 
@@ -957,13 +1043,21 @@ async fn apply(app: &Router, workspace: i64) -> sdrmm_wire::PatchApplyReport {
 
 async fn store_second_workspace(app: &Router, name: &str, channel_type: &str) -> i64 {
     let snapshot = virtual_snapshot("band", &[("other", channel_type, "iq")]);
+    store_workspace(app, name, &snapshot).await
+}
+
+async fn store_workspace(
+    app: &Router,
+    name: &str,
+    snapshot: &sdrmm_wire::WorkspaceSnapshot,
+) -> i64 {
     let (status, body) = request(
         app.clone(),
         "POST",
         "/api/workspaces",
         Some(&format!(
             r#"{{"name":"{name}","snapshot":{}}}"#,
-            serde_json::to_string(&snapshot).unwrap()
+            serde_json::to_string(snapshot).unwrap()
         )),
     )
     .await;
@@ -981,4 +1075,17 @@ async fn activate(app: &Router, workspace: i64) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+/// A node running the processor `S` describes, on `settings`.
+pub(crate) fn processor_node<S: sdrmm_array::Settings>(settings: &S) -> sdrmm_wire::NodeBody {
+    sdrmm_wire::NodeBody::Processor(sdrmm_wire::ProcessorNode {
+        processor_type: S::TYPE_ID.to_owned(),
+        settings: serde_json::to_value(settings).expect("settings serialize"),
+    })
+}
+
+/// A radar reading as the engine hands it on.
+pub(crate) fn radar_reading(update: sdrmm_wire::RadarUpdate) -> sdrmm_array::Reading {
+    sdrmm_array::Reading::new("passive_radar", update)
 }

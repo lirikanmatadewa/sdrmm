@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     array::{ArrayElement, ArrayGeometry, ArrayNode, MAX_ARRAY_LANES},
     device::Coherence,
-    processor::df::DfParams,
+    processor::{ProcessorNode, ProcessorParams},
 };
 
 fn array(id: &str) -> PatchNode {
@@ -18,10 +18,36 @@ fn radio(id: &str) -> PatchNode {
     node(id, NodeBody::Device(DeviceNode::default()))
 }
 
+fn generator(id: &str) -> PatchNode {
+    pinned(id, crate::DeviceBackend::VIRTUAL, "gen-")
+}
+
+fn recording(id: &str, stem: &str) -> PatchNode {
+    pinned(id, crate::DeviceBackend::RECORDING, stem)
+}
+
+fn pinned(id: &str, backend: crate::DeviceBackend, key: &str) -> PatchNode {
+    node(
+        id,
+        NodeBody::Device(DeviceNode {
+            device: Some(DeviceRef {
+                backend,
+                serial: None,
+                key: Some(key.to_owned()),
+            }),
+            ..DeviceNode::default()
+        }),
+    )
+}
+
 fn body(kind: &str) -> NodeBody {
-    NodeKind::parse(kind)
-        .map(NodeBody::default_for)
-        .unwrap_or_else(|| panic!("no default body for {kind}"))
+    if super::processors::NAMES.contains(&kind) {
+        return super::processors::body(kind);
+    }
+    NodeKind::parse(kind).map_or_else(
+        || panic!("no default body for {kind}"),
+        NodeBody::default_for,
+    )
 }
 
 fn refusal(graph: &PatchGraph) -> Option<String> {
@@ -38,7 +64,11 @@ fn refusal_against(graph: &PatchGraph, descriptors: &[ChannelDescriptor]) -> Opt
 
 fn decoders() -> Vec<ChannelDescriptor> {
     let mut all = descriptors();
-    for (type_id, kind) in [("ais", EventKind::Ais), ("rtty", EventKind::Rtty)] {
+    crate::decode::test_kinds::install();
+    for (type_id, kind) in [
+        ("probe_track", crate::decode::test_kinds::TRACK),
+        ("probe_text", crate::decode::test_kinds::TEXT),
+    ] {
         all.push(ChannelDescriptor {
             type_id: type_id.to_owned(),
             emits: vec![kind],
@@ -155,10 +185,7 @@ fn one_device_lane_feeds_one_array_lane() {
 #[test]
 fn an_array_lane_takes_only_a_radio_lane() {
     for (source, port) in [
-        (
-            node("gen", NodeBody::SignalGen(SignalGenNode::default())),
-            "iq",
-        ),
+        (generator("gen"), "iq"),
         (node("gen", body("beamformer")), "beam"),
     ] {
         let wrong = graph(
@@ -168,7 +195,7 @@ fn an_array_lane_takes_only_a_radio_lane() {
         assert_eq!(refusal(&wrong).as_deref(), Some("Array takes a radio lane"));
     }
     let played = graph(
-        vec![node("gen", body("recording")), array("arr")],
+        vec![recording("gen", "take"), array("arr")],
         vec![edge(("gen", "iq"), ("arr", "lane"))],
     );
     assert!(played.validate().is_ok());
@@ -177,7 +204,7 @@ fn an_array_lane_takes_only_a_radio_lane() {
 #[test]
 fn a_recorded_collection_offers_one_iq_output_per_lane() {
     let played = graph(
-        vec![node("rec", body("recording")), array("arr")],
+        vec![recording("rec", "take"), array("arr")],
         (0..5)
             .map(|lane| {
                 edge(
@@ -203,26 +230,21 @@ fn array_lanes_report_an_unwired_middle_port() {
         ],
     );
     let patch = compiled(&wired);
-    let lanes: Vec<(String, Vec<(String, String)>)> = patch
-        .node("arr")
-        .map(|arr| {
-            arr.inputs()
-                .filter(|port| port.spec.port_type == PortType::Iq)
-                .map(|port| {
-                    (
-                        port.spec.name.clone(),
-                        sources(&patch, "arr", &port.spec.name),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let lanes: Vec<(String, Vec<(String, String)>)> = patch.node("arr").map_or_default(|arr| {
+        arr.inputs()
+            .filter(|port| port.spec.port_type == PortType::Iq)
+            .map(|port| {
+                (
+                    port.spec.name.clone(),
+                    sources(&patch, "arr", &port.spec.name),
+                )
+            })
+            .collect()
+    });
     let fed = |name: &str, source: Option<&str>| {
         (
             name.to_owned(),
-            source
-                .map(|port| vec![("dev".to_owned(), port.to_owned())])
-                .unwrap_or_default(),
+            source.map_or_default(|port| vec![("dev".to_owned(), port.to_owned())]),
         )
     };
     assert_eq!(
@@ -250,15 +272,12 @@ fn per_lane_ports_grow_with_the_wired_lanes() {
                 })
                 .collect(),
         ));
-        patch
-            .node("arr")
-            .map(|arr| {
-                arr.inputs()
-                    .filter(|port| port.spec.port_type == PortType::Iq)
-                    .map(|port| port.spec.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        patch.node("arr").map_or_default(|arr| {
+            arr.inputs()
+                .filter(|port| port.spec.port_type == PortType::Iq)
+                .map(|port| port.spec.name.clone())
+                .collect()
+        })
     };
     assert_eq!(lanes(0), ["lane"]);
     assert_eq!(lanes(2), ["lane", "lane2", "lane3"]);
@@ -293,7 +312,7 @@ fn steer_takes_only_a_live_bearing() {
     );
 
     for source in [
-        channel("src", "adsb"),
+        channel("src", "probe_station"),
         node("src", body("hunt")),
         node("src", body("df")),
     ] {
@@ -312,25 +331,25 @@ fn steer_takes_only_a_live_bearing() {
 }
 
 #[test]
-fn adsb_accepts_only_what_carries_adsb() {
+fn radar_truth_accepts_only_tracks() {
     for source in [
-        channel("src", "adsb"),
+        channel("src", "probe_track"),
         node("src", NodeBody::EventFilter(EventFilterNode::default())),
     ] {
         let truth = graph(
             vec![source, node("radar", body("passive_radar"))],
-            vec![edge(("src", "events"), ("radar", "adsb"))],
+            vec![edge(("src", "events"), ("radar", "truth"))],
         );
         assert_eq!(refusal(&truth), None);
     }
-    for source in [channel("src", "ais"), node("src", body("df"))] {
+    for source in [channel("src", "probe_station"), node("src", body("df"))] {
         let wrong = graph(
             vec![source, node("radar", body("passive_radar"))],
-            vec![edge(("src", "events"), ("radar", "adsb"))],
+            vec![edge(("src", "events"), ("radar", "truth"))],
         );
         assert_eq!(
             refusal(&wrong).as_deref(),
-            Some("Passive radar takes ADS-B")
+            Some("Passive radar takes tracks")
         );
     }
     let filtered = |decoder: &str| {
@@ -342,24 +361,24 @@ fn adsb_accepts_only_what_carries_adsb() {
             ],
             vec![
                 edge(("src", "events"), ("only", "events")),
-                edge(("only", "events"), ("radar", "adsb")),
+                edge(("only", "events"), ("radar", "truth")),
             ],
         )
     };
-    assert_eq!(refusal(&filtered("adsb")), None);
+    assert_eq!(refusal(&filtered("probe_track")), None);
     assert_eq!(
-        refusal(&filtered("rtty")).as_deref(),
-        Some("Passive radar takes ADS-B")
+        refusal(&filtered("probe_text")).as_deref(),
+        Some("Passive radar takes tracks")
     );
     let two_decoders = graph(
         vec![
-            channel("a", "adsb"),
-            channel("b", "adsb"),
+            channel("a", "probe_track"),
+            channel("b", "probe_track"),
             node("radar", body("passive_radar")),
         ],
         vec![
-            edge(("a", "events"), ("radar", "adsb")),
-            edge(("b", "events"), ("radar", "adsb")),
+            edge(("a", "events"), ("radar", "truth")),
+            edge(("b", "events"), ("radar", "truth")),
         ],
     );
     assert!(two_decoders.validate().is_ok());
@@ -378,7 +397,10 @@ fn triangulation_accepts_only_bearing_sources() {
         );
         assert!(bearings.validate().is_ok());
     }
-    for source in [channel("src", "adsb"), node("src", body("passive_radar"))] {
+    for source in [
+        channel("src", "probe_station"),
+        node("src", body("passive_radar")),
+    ] {
         let wrong = graph(
             vec![source, node("tri", body("triangulation"))],
             vec![edge(("src", "events"), ("tri", "events"))],
@@ -388,6 +410,22 @@ fn triangulation_accepts_only_bearing_sources() {
             Some("Triangulation takes bearings")
         );
     }
+}
+
+#[test]
+fn a_triangulation_hands_its_fix_to_a_map() {
+    let wired = graph(
+        vec![
+            node("src", body("df")),
+            node("fix", body("triangulation")),
+            node("map", body("map")),
+        ],
+        vec![
+            edge(("src", "events"), ("fix", "events")),
+            edge(("fix", "events"), ("map", "events")),
+        ],
+    );
+    assert!(wired.validate().is_ok());
 }
 
 #[test]
@@ -428,17 +466,7 @@ fn every_catalog_kind_has_a_default_body() {
     assert_eq!(NodeKind::parse("combiner"), None);
     let json = serde_json::to_value(&catalog).expect("catalog json");
     assert_eq!(json["nodes"][0]["default_body"]["kind"], "device");
-    for kind in [
-        "array",
-        "df",
-        "beamformer",
-        "passive_radar",
-        "stitch",
-        "spatial_spectrum",
-        "correlator",
-        "polarimeter",
-        "triangulation",
-    ] {
+    for kind in ["array", "processor", "triangulation"] {
         let entry = catalog
             .nodes
             .iter()
@@ -455,24 +483,22 @@ fn processor_params_follow_the_body() {
         match body.processor_params() {
             Some(params) => {
                 assert!(body.is_array_processor(), "{}", entry.kind);
-                assert_eq!(params.type_id(), entry.kind.as_str());
-                assert!(params.valid(), "{}", entry.kind);
+                assert_eq!(entry.picks, Some(Picks::Processor), "{}", entry.kind);
+                assert!(params.problem().is_some(), "a fresh node picks its type");
             }
             None => assert!(!body.is_array_processor(), "{}", entry.kind),
         }
     }
-    let tuned = NodeBody::Df(DfNode {
-        settings: DfParams {
-            report_ms: 250,
-            ..DfParams::default()
-        },
+    let tuned = NodeBody::Processor(ProcessorNode {
+        processor_type: "df".into(),
+        settings: serde_json::json!({"report_ms": 250}),
     });
     assert_eq!(
         tuned.processor_params(),
-        Some(crate::processor::ProcessorParams::Df(DfParams {
-            report_ms: 250,
-            ..DfParams::default()
-        }))
+        Some(ProcessorParams {
+            type_id: "df".into(),
+            settings: serde_json::json!({"report_ms": 250}),
+        })
     );
 }
 
@@ -508,6 +534,8 @@ fn lane_outputs_follow_the_port_table() {
 
 #[test]
 fn processor_ports_follow_the_contract() {
+    use Multi::{Many, One};
+    use PortDirection::{In, Out};
     let ports = |kind: &str| -> Vec<(String, PortType, PortDirection, Multi)> {
         body(kind)
             .ports(None)
@@ -516,8 +544,6 @@ fn processor_ports_follow_the_contract() {
             .collect()
     };
     let row = |name: &str, ty, dir, multi| (name.to_owned(), ty, dir, multi);
-    use Multi::{Many, One};
-    use PortDirection::{In, Out};
     assert_eq!(
         ports("df"),
         [
@@ -539,7 +565,7 @@ fn processor_ports_follow_the_contract() {
         [
             row("array", PortType::Array, In, One),
             row("tx", PortType::Position, In, One),
-            row("adsb", PortType::Events, In, Many),
+            row("truth", PortType::Events, In, Many),
             row("events", PortType::Events, Out, Many),
         ]
     );
@@ -584,20 +610,6 @@ fn bad_array_and_processor_settings_are_refused() {
     );
     assert!(matches!(tier_none.validate(), Err(PatchError::NodeSettings(id)) if id == "arr"));
 
-    let bad_df = graph(
-        vec![node(
-            "df",
-            NodeBody::Df(DfNode {
-                settings: DfParams {
-                    max_peaks: 0,
-                    ..DfParams::default()
-                },
-            }),
-        )],
-        Vec::new(),
-    );
-    assert!(matches!(bad_df.validate(), Err(PatchError::NodeSettings(id)) if id == "df"));
-
     let mut hunt = HuntNode::default();
     hunt.sweep.beamwidth_deg = 1.0;
     let bad_hunt = graph(vec![node("hunt", NodeBody::Hunt(hunt))], Vec::new());
@@ -617,7 +629,7 @@ fn a_hunt_saved_before_the_sweep_loads_with_the_default_sweep() {
         body,
         NodeBody::Hunt(HuntNode {
             clicks: false,
-            sweep: crate::hunt::HuntSweepParams::default(),
+            ..HuntNode::default()
         })
     );
 }
@@ -625,11 +637,13 @@ fn a_hunt_saved_before_the_sweep_loads_with_the_default_sweep() {
 #[test]
 fn a_processor_body_is_tagged_by_its_type_id() {
     let json = serde_json::to_value(body("spatial_spectrum")).expect("body json");
-    assert_eq!(json["kind"], "spatial_spectrum");
-    assert!(json["data"]["settings"].is_object());
-    let bare: NodeBody =
-        serde_json::from_value(serde_json::json!({ "kind": "passive_radar", "data": {} }))
-            .expect("bare radar");
+    assert_eq!(json["kind"], "processor");
+    assert_eq!(json["data"]["processor_type"], "spatial_spectrum");
+    let bare: NodeBody = serde_json::from_value(serde_json::json!({
+        "kind": "processor",
+        "data": { "processor_type": "passive_radar", "settings": null }
+    }))
+    .expect("bare radar");
     assert_eq!(bare, body("passive_radar"));
 }
 
@@ -637,13 +651,13 @@ fn a_processor_body_is_tagged_by_its_type_id() {
 fn a_wiring_refusal_reads_as_its_reason() {
     let error = refused(
         ("a", "events"),
-        ("b", "adsb"),
+        ("b", "truth"),
         Refusal::Takes {
             node: "Passive radar".to_owned(),
-            what: "ADS-B".to_owned(),
+            what: "tracks".to_owned(),
         },
     );
-    assert_eq!(error.to_string(), "Passive radar takes ADS-B");
+    assert_eq!(error.to_string(), "Passive radar takes tracks");
 }
 
 #[test]

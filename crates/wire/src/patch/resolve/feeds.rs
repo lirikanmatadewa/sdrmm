@@ -15,9 +15,9 @@ pub(super) fn resolve_port(net: &Net<'_>, node: &str, spec: PortSpec) -> Resolve
             let feeds = feeds_into(net, node, &spec);
             let offered = feeds
                 .iter()
-                .fold(KindSet::EMPTY, |all, feed| all.union(feed.payload.kinds()));
+                .fold(KindSet::EMPTY, |all, feed| all.union(&feed.payload.kinds()));
             ResolvedPort {
-                ignored: offered.without(spec.payload.kinds()),
+                ignored: offered.without(&spec.payload.kinds()),
                 spec,
                 feeds,
                 reaches: Vec::new(),
@@ -57,7 +57,7 @@ fn delivers_kept(reach: &Reach, keeps: Keeps) -> bool {
     match keeps {
         Keeps::Clips => !reach
             .kinds
-            .intersection(KindSet::with_cap(Capability::Clip))
+            .intersection(&KindSet::with_cap(Capability::Clip))
             .is_empty(),
         Keeps::History | Keeps::Pictures => true,
     }
@@ -86,7 +86,7 @@ pub(super) fn downstream(net: &Net<'_>, to: &PortRef, port_type: PortType) -> Ve
             net,
             (&to.node, &output),
             port_type,
-            KindSet::EMPTY,
+            &KindSet::EMPTY,
             &mut via,
             &mut reaches,
         );
@@ -123,7 +123,7 @@ fn through(net: &Net<'_>, pass: &str, payload: Payload) -> Payload {
         payload,
     ) {
         (Some(filter), Payload::Events { kinds }) => Payload::Events {
-            kinds: filter.narrow(kinds),
+            kinds: filter.narrow(&kinds),
         },
         (_, payload) => payload,
     }
@@ -137,7 +137,7 @@ fn passed_on(net: &Net<'_>, node: &str, spec: PortSpec) -> PortSpec {
         .iter()
         .filter_map(|name| net.spec(&reference(node, name), PortDirection::In))
         .flat_map(|input| feeds_into(net, node, input))
-        .fold(KindSet::EMPTY, |all, feed| all.union(feed.payload.kinds()));
+        .fold(KindSet::EMPTY, |all, feed| all.union(&feed.payload.kinds()));
     let payload = through(net, node, Payload::Events { kinds: offered });
     PortSpec { payload, ..spec }
 }
@@ -157,9 +157,9 @@ fn back(
     feeds: &mut Vec<Feed>,
 ) {
     for edge in net
-        .edges
+        .wires_into(node)
         .iter()
-        .filter(|edge| edge.to.node == node && edge.to.port == port)
+        .filter(|edge| edge.to.port == port)
     {
         let source = edge.from.node.as_str();
         if !passes(net, source, port_type) {
@@ -192,13 +192,27 @@ fn back(
     }
 }
 
+/// Every input the output `from` reaches, through any node that passes its type on.
+pub(super) fn reached(net: &Net<'_>, from: &PortRef, port_type: PortType) -> Vec<Reach> {
+    let mut reaches = Vec::new();
+    forward(
+        net,
+        (&from.node, &from.port),
+        port_type,
+        &KindSet::EMPTY,
+        &mut Vec::new(),
+        &mut reaches,
+    );
+    reaches
+}
+
 fn reaches_from(net: &Net<'_>, node: &str, spec: &PortSpec) -> Vec<Reach> {
     let mut reaches = Vec::new();
     forward(
         net,
         (node, &spec.name),
         spec.port_type,
-        spec.payload.kinds(),
+        &spec.payload.kinds(),
         &mut Vec::new(),
         &mut reaches,
     );
@@ -209,14 +223,14 @@ fn forward(
     net: &Net<'_>,
     (node, port): (&str, &str),
     port_type: PortType,
-    kinds: KindSet,
+    kinds: &KindSet,
     via: &mut Vec<String>,
     reaches: &mut Vec<Reach>,
 ) {
     for edge in net
-        .edges
+        .wires_from(node)
         .iter()
-        .filter(|edge| edge.from.node == node && edge.from.port == port)
+        .filter(|edge| edge.from.port == port)
     {
         let target = edge.to.node.as_str();
         if !passes(net, target, port_type) {
@@ -227,7 +241,7 @@ fn forward(
                 port: edge.to.port.clone(),
                 stream: input.and_then(|input| input.stream),
                 via: via.clone(),
-                kinds: kinds.intersection(accepted),
+                kinds: kinds.intersection(&accepted),
                 target_runs: None,
             });
             continue;
@@ -235,10 +249,17 @@ fn forward(
         if via.len() >= MAX_PASS_DEPTH || via.iter().any(|seen| seen == target) {
             continue;
         }
-        let narrowed = through(net, target, Payload::Events { kinds }).kinds();
+        let narrowed = through(
+            net,
+            target,
+            Payload::Events {
+                kinds: kinds.clone(),
+            },
+        )
+        .kinds();
         via.push(target.to_owned());
         for output in pass_ports(net, target, port_type, PortDirection::Out) {
-            forward(net, (target, &output), port_type, narrowed, via, reaches);
+            forward(net, (target, &output), port_type, &narrowed, via, reaches);
         }
         via.pop();
     }

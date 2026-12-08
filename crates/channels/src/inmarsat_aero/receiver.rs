@@ -1,18 +1,20 @@
 use num_complex::Complex;
+use sdrmm_decoder::{SymbolTap, Tally};
+use sdrmm_dsp::Decimator;
 use serde_json::{Value, json};
 
 use super::{
+    Scope,
     burst::{AeroBurstDecoder, BurstChannel, BurstEvent},
     cchannel::{CChannelDeframer, CChannelEvent, su_type_name},
     decoder::{INPUT_RATE, front_filter},
     oqpsk::{self, OqpskDemod},
-    taps::Fir,
 };
 
 const VOICE_GAP_SECONDS: f64 = 1.0;
 
 pub(super) struct BurstReceiver {
-    front: Fir,
+    front: Decimator,
     channel: Vec<Complex<f32>>,
     decoder: AeroBurstDecoder,
 }
@@ -26,10 +28,26 @@ impl BurstReceiver {
         }
     }
 
-    pub(super) fn process(&mut self, input: &[Complex<f32>]) -> Vec<BurstEvent> {
+    /// Makes room for blocks of up to `block` samples, so the first one grows nothing.
+    pub(super) fn hold(&mut self, block: usize) {
+        self.channel.reserve(block);
+    }
+
+    pub(super) fn process(
+        &mut self,
+        input: &[Complex<f32>],
+        losses: &mut Tally,
+    ) -> Vec<BurstEvent> {
         self.channel.clear();
         self.front.process(input, &mut self.channel);
-        self.decoder.process(&self.channel)
+        self.decoder.process(&self.channel, losses)
+    }
+
+    pub(super) fn tap(&self, tap: &mut SymbolTap, scope: &Scope) {
+        let (levels, rate) = self.decoder.shown();
+        if !levels.is_empty() {
+            tap.levels(levels, &[], &scope.binary, f64::from(rate), 0.0);
+        }
     }
 }
 
@@ -64,6 +82,12 @@ impl CircuitReceiver {
         }
     }
 
+    /// Makes room for blocks of up to `block` samples, so the first one grows nothing.
+    pub(super) fn hold(&mut self, block: usize) {
+        self.demod.hold(block);
+        self.soft.reserve(block);
+    }
+
     pub(super) fn process(&mut self, input: &[Complex<f32>], out: &mut Vec<CircuitEvent>) {
         self.samples += input.len() as u64;
         self.soft.clear();
@@ -71,18 +95,27 @@ impl CircuitReceiver {
         for index in 0..self.soft.len() {
             let (soft, _) = self.soft[index];
             for event in self.deframer.push(soft) {
-                if let Some(event) = self.translate(event) {
+                if let Some(event) = self.translate(&event) {
                     out.push(event);
                 }
             }
         }
     }
 
-    fn translate(&mut self, event: CChannelEvent) -> Option<CircuitEvent> {
+    pub(super) fn tap(&self, tap: &mut SymbolTap, scope: &Scope) {
+        tap.linear(
+            self.demod.points(),
+            &scope.qpsk,
+            self.demod.symbol_rate(),
+            self.demod.frequency_error_hz(),
+        );
+    }
+
+    fn translate(&mut self, event: &CChannelEvent) -> Option<CircuitEvent> {
         match event {
             CChannelEvent::SignalUnit(su) => Some(CircuitEvent::SignalUnit {
                 kind: su_type_name(su[0]),
-                details: json!({ "channel": "c-channel", "su": crate::datalink::hex(&su) }),
+                details: json!({ "channel": "c-channel", "su": sdrmm_crypto::hex_string(su) }),
             }),
             CChannelEvent::Voice(_) => {
                 let gap = (VOICE_GAP_SECONDS * INPUT_RATE) as u64;

@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { usePositionStore } from "../../lib/position";
 import type { DeviceSet, PatchGraph, PatchNode, RecordingInfo } from "../../lib/types";
 import { catalogBody } from "../../test/catalog";
 import { renderFace, stubWorkspace } from "../../test/faceHarness";
@@ -8,14 +9,14 @@ import { resolvedNodeOf, resolvedPatch, resolvedPort } from "../../test/resolved
 import { nodePorts } from "../graph";
 import { makeArray } from "../makeArray";
 import { arrayLaneRows } from "./arrayNode";
-import { RecordingFace, RecordingFacts } from "./RecordingFace";
+import { RecordedPosition, RecordingFace, RecordingFacts } from "./RecordingFace";
 
 const LANES = 5;
 
 const take: PatchNode = {
   id: "rec",
-  kind: "recording",
-  data: { recording: "take" },
+  kind: "device",
+  data: { device: { backend: "recording", key: "take" } },
   position: { x: 0, y: 0 },
 };
 
@@ -60,6 +61,20 @@ function collection(lanes: number): RecordingInfo {
 
 const alone: PatchGraph = { nodes: [take], edges: [] };
 
+function recordPosition(
+  fix: { latitude: number; longitude: number } | null,
+  error: string | null,
+): void {
+  usePositionStore.getState().observe({
+    type: "PositionChanged",
+    data: {
+      node: "rec",
+      fix: fix === null ? null : { ...fix, time: "2026-08-14T12:00:00Z" },
+      error,
+    },
+  });
+}
+
 describe("RecordingFace", () => {
   it("draws the iq outputs the server resolved for the recording", () => {
     const lanes = Array.from({ length: LANES }, (_, lane) =>
@@ -69,7 +84,7 @@ describe("RecordingFace", () => {
         direction: "out",
       }),
     );
-    const resolved = resolvedPatch([resolvedNodeOf("rec", "recording", lanes)]);
+    const resolved = resolvedPatch([resolvedNodeOf("rec", "device", lanes)]);
     const context = stubWorkspace({ graph: alone, resolved }).context;
     expect(nodePorts(context, take).map((port) => port.name)).toEqual([
       "iq",
@@ -79,7 +94,11 @@ describe("RecordingFace", () => {
       "iq5",
     ]);
     const unresolved = stubWorkspace({ graph: alone }).context;
-    expect(nodePorts(unresolved, take).map((port) => port.name)).toEqual(["iq"]);
+    expect(nodePorts(unresolved, take).map((port) => port.name)).toEqual([
+      "iq",
+      "control",
+      "position",
+    ]);
   });
 
   it("offers Make array for a playing collection and wires every lane", () => {
@@ -109,6 +128,20 @@ describe("RecordingFace", () => {
       "take iq5",
     ]);
     expect(renderFace(RecordingFace, take, { graph: made, devices })).not.toContain("Make array");
+  });
+
+  it("reads out the recorded position once one is wired", () => {
+    usePositionStore.getState().clear();
+    expect(renderToStaticMarkup(<RecordedPosition node="rec" />)).toBe("");
+    recordPosition({ latitude: 52.5, longitude: 13.4 }, null);
+    const shown = renderToStaticMarkup(<RecordedPosition node="rec" />);
+    expect(shown).toContain("52.500000, 13.400000");
+    expect(shown).toContain("JO62");
+    recordPosition(null, "no position recorded here");
+    expect(renderToStaticMarkup(<RecordedPosition node="rec" />)).toContain(
+      "no position recorded here",
+    );
+    usePositionStore.getState().clear();
   });
 
   it("reads out the lane count of a collection only", () => {

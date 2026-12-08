@@ -20,7 +20,9 @@ export function TextChip({
   name,
   shown,
   placeholder,
+  maxLength,
   secret = false,
+  quiet = value === "",
   disabled,
   onCommit,
 }: {
@@ -30,7 +32,9 @@ export function TextChip({
   name?: string;
   shown?: string;
   placeholder?: string;
+  maxLength?: number;
   secret?: boolean;
+  quiet?: boolean;
   disabled?: boolean;
   onCommit: (value: string) => boolean | void;
 }) {
@@ -39,7 +43,7 @@ export function TextChip({
       label={label}
       value={shown ?? chipText(value, secret, placeholder)}
       title={title}
-      quiet={value === ""}
+      quiet={quiet}
       disabled={disabled}
     >
       {() => (
@@ -49,9 +53,8 @@ export function TextChip({
             value={value}
             secret={secret}
             placeholder={placeholder}
-            onCommit={(next) => {
-              onCommit(next);
-            }}
+            maxLength={maxLength}
+            onCommit={onCommit}
           />
         </ChipField>
       )}

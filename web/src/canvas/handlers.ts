@@ -1,11 +1,11 @@
 import {
   type Connection,
   type Edge,
-  type EdgeChange,
+  type EdgeChangeset,
   type FinalConnectionState,
   type IsValidConnection,
   type Node,
-  type NodeChange,
+  type NodeChangeset,
   type OnConnectStart,
 } from "@xyflow/react";
 import { useCallback } from "react";
@@ -20,25 +20,29 @@ import { dropNodes } from "./remove";
 
 export function useGraphChanges(
   workspace: Workspace,
-  onNodesChange: (changes: NodeChange<Node<FlowData>>[]) => void,
-  onEdgesChange: (changes: EdgeChange<Edge>[]) => void,
-  commitGeometry: () => void,
+  onNodesChange: (changes: NodeChangeset<Node<FlowData>>) => void,
+  onEdgesChange: (changes: EdgeChangeset<Edge>) => void,
+  commitGeometry: (ids: readonly string[]) => void,
 ) {
   const handleNodesChange = useCallback(
-    (changes: NodeChange<Node<FlowData>>[]) => {
+    (changes: NodeChangeset<Node<FlowData>>) => {
       onNodesChange(changes);
-      const selects = changes.filter((change) => change.type === "select");
+      const selects = changes.getByType("select");
       if (selects.length > 0) {
         workspace.select(selects.find((change) => change.selected)?.id ?? null);
       }
       const removed: string[] = [];
+      const resized: string[] = [];
       for (const change of changes) {
         if (change.type === "dimensions" && change.resizing === false) {
-          queueMicrotask(commitGeometry);
+          resized.push(change.id);
         }
         if (change.type === "remove") {
           removed.push(change.id);
         }
+      }
+      if (resized.length > 0) {
+        queueMicrotask(() => commitGeometry(resized));
       }
       dropNodes(workspace, removed);
     },
@@ -46,7 +50,7 @@ export function useGraphChanges(
   );
 
   const handleEdgesChange = useCallback(
-    (changes: EdgeChange<Edge>[]) => {
+    (changes: EdgeChangeset<Edge>) => {
       onEdgesChange(changes);
       let cut = false;
       for (const change of changes) {

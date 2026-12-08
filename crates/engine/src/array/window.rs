@@ -1,5 +1,5 @@
 use num_complex::Complex;
-use sdrmm_channels::array_processor::{MAX_LANES, ResetCause};
+use sdrmm_array::{MAX_LANES, ResetCause};
 use sdrmm_device::{GapScope, LaneMark, UNKNOWN_ERROR};
 use sdrmm_wire::{ProcessorGate, SyncState};
 
@@ -132,6 +132,11 @@ impl Windows {
 
     pub(crate) const fn set_rate(&mut self, rate: f64) {
         self.rate = rate;
+    }
+
+    /// True while a retune or gain change blanks the stream, before its end bumps the generation.
+    pub(crate) const fn blanking(&self) -> bool {
+        self.blank.is_some()
     }
 
     pub(crate) const fn forget(&mut self) {
@@ -555,6 +560,10 @@ impl Windows {
         self.reference
     }
 
+    #[expect(
+        clippy::large_types_passed_by_value,
+        reason = "the event moves into its slot"
+    )]
     fn push_event(&mut self, event: AggregatorEvent) {
         match self.events.get_mut(self.event_count) {
             Some(slot) => {

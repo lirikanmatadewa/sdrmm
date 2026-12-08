@@ -1,43 +1,73 @@
-import { Play, Square } from "lucide-react";
+import { useEffect } from "react";
 import { Button } from "../../components/BaseControls";
-import { BTN, ICON_BTN } from "../../components/controls";
-import { meterTone } from "../../components/dbfs";
+import { FACE_BTN } from "../../components/controls";
+import { formatPeak, meterTone, meterUnit } from "../../components/dbfs";
+import { Chips } from "../../components/face/Chips";
 import { FaceFault } from "../../components/face/Fault";
-import { GainMeter, MeterRow } from "../../components/face/Meter";
+import { GainMeter, MeterBar, MeterRow } from "../../components/face/Meter";
 import { FaceStats, Stat } from "../../components/face/Stats";
-import { Icon } from "../../components/Icon";
-import { Tip } from "../../components/Tip";
+import { SettingRow } from "../../components/Settings";
+import { useDebouncedCommit } from "../../components/useDebouncedCommit";
 import { tapKey } from "../../lib/audio/engine";
 import { resumeAudioOutput } from "../../lib/audio/sink";
-import { useChannelAudio } from "../../lib/audio/useChannelAudio";
+import { audioEngine, useChannelAudio } from "../../lib/audio/useChannelAudio";
+import { BLANK } from "../../lib/blank";
+import { listOf } from "../../lib/remembered";
 import { type Input, useInputs } from "../../lib/resolved";
 import type { PatchNode } from "../../lib/types";
-import { useWorkspaceContext } from "../context";
-import { AudioSpectrogramView } from "./AudioSpectrogramView";
-import { FaceBody, FaceEmpty, FaceFooter, NodeShell } from "./NodeShell";
+import { useWorkspaceNow, useWorkspaceSelect } from "../context";
+import { nodeOf, patchNode } from "../graph";
+import { Inspect, InspectSection } from "../inspector";
+import { useNodeRemembered } from "../useNodeRemembered";
+import { AudioSpectrogramView, SpectrogramFrame } from "./AudioSpectrogramView";
+import { FaceBody, FaceFooter, NodeShell } from "./NodeShell";
+import { SpeakerOutputChip } from "./SpeakerOutputChip";
 import { inputKey } from "./sinkInputs";
+import { METER_FILL, PlayToggle } from "./soundControls";
 import {
   type SpeakerHealth,
   speakerHealthShown,
   useAudioPeakDb,
   useSpeakerHealth,
 } from "./speaker";
+import {
+  listenerOutputOf,
+  serverOutputOf,
+  speakerOutputOf,
+  speakerVolumeOf,
+  withSpeakerVolume,
+} from "./speakerOutput";
+
+const isSources = listOf((value: unknown): value is string => typeof value === "string");
+const NOTHING_HEARD: readonly string[] = [];
 
 export function SpeakerFace({ node }: { node: PatchNode }) {
   const inputs = useInputs(node.id, "audio");
   const health = useSpeakerHealth(node.id, inputs, import.meta.env.DEV);
+  const output = speakerOutputOf(node);
+  const listener = listenerOutputOf(output);
+  const onServer = serverOutputOf(output) !== undefined;
+  useEffect(() => audioEngine.setOutput(node.id, listener), [node.id, listener]);
   return (
     <NodeShell node={node} title="Speaker" category="output">
+      <Inspect node={node.id}>
+        <InspectSection label="Output">
+          <Chips inset="none">
+            <SpeakerOutputChip node={node} />
+          </Chips>
+        </InspectSection>
+      </Inspect>
       <FaceBody>
         {inputs.length === 0 ? (
-          <FaceEmpty hint="Wire a channel's audio in" />
+          <IdleInput />
         ) : (
           inputs.map((input, index) => (
             <AudioInput
               key={inputKey(input)}
-              node={node.id}
+              speaker={node}
               input={input}
               port={index === 0 ? "audio" : undefined}
+              onServer={onServer}
             />
           ))
         )}
@@ -48,7 +78,7 @@ export function SpeakerFace({ node }: { node: PatchNode }) {
           {health.suspended && (
             <Button
               type="button"
-              className={BTN}
+              className={FACE_BTN}
               onClick={resumeAudioOutput}
               title="Audio output is suspended"
             >
@@ -61,16 +91,82 @@ export function SpeakerFace({ node }: { node: PatchNode }) {
   );
 }
 
-function AudioInput({ node, input, port }: { node: string; input: Input; port?: string }) {
-  const workspace = useWorkspaceContext();
+/** A speaker with nothing wired: an empty level and spectrogram, so the face keeps its shape. */
+function IdleInput() {
+  return (
+    <div className="flex flex-col gap-1 p-2">
+      <MeterRow
+        label={BLANK}
+        port="audio"
+        meter={<MeterBar label="Level" value={0} valueText={BLANK} />}
+        readout={BLANK}
+      />
+      <SpectrogramFrame />
+    </div>
+  );
+}
+
+/** The sources this browser listens to on a speaker, kept across reloads and switches. */
+function useListening(node: string, source: string) {
+  const [heard, setHeard] = useNodeRemembered(node, "speakerListening", NOTHING_HEARD, isSources);
+  const listening = heard.includes(source);
+  const listen = (on: boolean): void =>
+    setHeard((held) =>
+      on ? [...held.filter((s) => s !== source), source] : held.filter((s) => s !== source),
+    );
+  return { listening, listen };
+}
+
+/** The wire's fader, kept in the patch so the server card and every listener share it. */
+function useVolume(speaker: PatchNode, input: Input, setLive: (volume: number) => void) {
+  const now = useWorkspaceNow();
+  const saved = speakerVolumeOf(speaker, input.node);
+  const commit = useDebouncedCommit((volume) =>
+    now().edit((snapshot) => ({
+      ...snapshot,
+      graph: patchNode(snapshot.graph, speaker.id, (current) =>
+        withSpeakerVolume(current, input.node, volume),
+      ),
+    })),
+  );
+  useEffect(() => setLive(saved), [saved, setLive]);
+  const change = (volume: number): void => {
+    setLive(volume);
+    commit.change(volume);
+  };
+  return { volume: commit.pending ?? saved, change };
+}
+
+function AudioInput({
+  speaker,
+  input,
+  port,
+  onServer,
+}: {
+  speaker: PatchNode;
+  input: Input;
+  port?: string;
+  onServer: boolean;
+}) {
+  const socket = useWorkspaceSelect((workspace) => workspace.socket);
+  const label = useWorkspaceSelect((workspace) => nodeOf(workspace.graph, input.node)?.label);
+  const node = speaker.id;
   const tap = { node, port: "audio", source: input.source };
-  const audio = useChannelAudio(workspace.socket, tap);
+  const audio = useChannelAudio(socket, tap);
   const active = audio.playing || audio.pending || audio.suspended;
+  const { listening, listen } = useListening(node, input.source);
+  const fader = useVolume(speaker, input, audio.setVolume);
+  const { start, stop } = audio;
+  useEffect(() => {
+    if (onServer) {
+      stop();
+    } else if (listening) {
+      start();
+    }
+  }, [onServer, listening, start, stop]);
   const source = tapKey(tap);
   const peakDb = useAudioPeakDb(source, audio.playing);
-  const name =
-    workspace.graph.nodes.find((n) => n.id === input.node)?.label ??
-    input.channel.settings.params.type.toUpperCase();
+  const name = label ?? input.channel?.settings.params.type.toUpperCase() ?? input.node;
   return (
     <div className="flex flex-col gap-1 border-b border-line p-2 last:border-b-0">
       <MeterRow
@@ -81,60 +177,58 @@ function AudioInput({ node, input, port }: { node: string; input: Input; port?: 
         }
         port={port}
         meter={
-          <GainMeter
-            label={`${name} volume`}
-            className="min-w-0 flex-1"
-            min={0}
-            max={1}
-            step={0.01}
-            value={audio.volume}
-            peakDb={peakDb ?? null}
-            tone={meterTone(peakDb, false)}
-            onChange={audio.setVolume}
+          <MeterBar
+            label={`${name} level`}
+            value={meterUnit(peakDb)}
+            valueText={formatPeak(peakDb)}
+            fill={METER_FILL[meterTone(peakDb, false)]}
           />
         }
-        readout={`${Math.round(audio.volume * 100)}%`}
+        readout={`${Math.round(fader.volume * 100)}%`}
         trailing={
-          <PlayToggle
-            active={active}
-            onToggle={() => {
-              audio.resumeOutput();
-              if (active) {
-                audio.stop();
-              } else {
-                audio.start();
-              }
-            }}
-          />
+          !onServer && (
+            <PlayToggle
+              active={active}
+              onToggle={() => {
+                audio.resumeOutput();
+                listen(!active);
+                if (active) {
+                  audio.stop();
+                } else {
+                  audio.start();
+                }
+              }}
+            />
+          )
         }
       />
+      <Inspect node={node}>
+        <InspectSection label={name}>
+          <Chips inset="none">
+            <SettingRow label="Volume">
+              <GainMeter
+                label={`${name} volume`}
+                className="min-w-0 flex-1"
+                min={0}
+                max={1}
+                step={0.01}
+                value={fader.volume}
+                peakDb={peakDb ?? null}
+                tone={meterTone(peakDb, false)}
+                onChange={fader.change}
+              />
+            </SettingRow>
+          </Chips>
+        </InspectSection>
+      </Inspect>
       <AudioSpectrogramView
         node={node}
         port="audio"
         source={input.source}
-        playing={audio.playing}
+        playing={onServer || audio.playing}
       />
       {audio.error !== null && <FaceFault message={audio.error} />}
     </div>
-  );
-}
-
-function PlayToggle({ active, onToggle }: { active: boolean; onToggle: () => void }) {
-  return (
-    <Tip
-      text={active ? "Stop listening" : "Listen"}
-      render={
-        <Button
-          type="button"
-          className={`${ICON_BTN} ${active ? "bg-accent/15 text-accent" : ""}`}
-          aria-label={active ? "Stop" : "Play"}
-          aria-pressed={active}
-          onClick={onToggle}
-        />
-      }
-    >
-      <Icon glyph={active ? Square : Play} size={14} filled={active} />
-    </Tip>
   );
 }
 

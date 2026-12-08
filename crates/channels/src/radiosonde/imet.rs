@@ -1,11 +1,13 @@
 use std::f64::consts::TAU;
 
+use crate::radiosonde::RadiosondeFrame;
+use crate::radiosonde::SondeType;
 use num_complex::Complex;
+use sdrmm_decoder::Tally;
 use sdrmm_dsp::crc16_msb;
-use sdrmm_wire::{DecoderEvent, RadiosondeFrame, SondeType};
 
 use super::{
-    demod::RATE,
+    demod::{RATE, Recorder},
     fields::{Geodetic, Motion, empty_frame, plausible, set_motion, set_position, today_at},
 };
 
@@ -90,7 +92,8 @@ impl Afsk {
         }
     }
 
-    fn push(&mut self, x: f32) -> bool {
+    /// The mark tone's share of both tones' energy, from -1 (space) to 1 (mark).
+    fn push(&mut self, x: f32) -> f32 {
         let mark = self.mark[self.phase] * x;
         let space = self.space[self.phase] * x;
         self.sum_mark += widen(mark) - widen(self.history_mark[self.slot]);
@@ -99,7 +102,13 @@ impl Afsk {
         self.history_space[self.slot] = space;
         self.slot = (self.slot + 1) % BIT_SAMPLES;
         self.phase = (self.phase + 1) % TONE_TABLE;
-        self.sum_mark.norm_sqr() > self.sum_space.norm_sqr()
+        let (mark, space) = (self.sum_mark.norm_sqr(), self.sum_space.norm_sqr());
+        let total = mark + space;
+        if total > 0.0 {
+            ((mark - space) / total) as f32
+        } else {
+            0.0
+        }
     }
 }
 
@@ -109,6 +118,11 @@ enum Uart {
 }
 
 impl Uart {
+    /// Whether the next sample is one the UART reads a bit from.
+    fn samples_next(&self) -> bool {
+        matches!(self, Self::Byte { wait: 1, .. })
+    }
+
     fn push(&mut self, mark: bool) -> Option<u8> {
         match self {
             Self::Idle { previous } => {
@@ -191,33 +205,25 @@ fn gps_packet(packet: &[u8]) -> Option<GpsFix> {
 
 pub(crate) struct ImetPackets {
     fresh_gps: Option<GpsFix>,
-    serial: Option<String>,
-    rejected: u32,
+    /// The second of the day the sonde powered on, which names it.
+    power_on: Option<i64>,
 }
 
 impl ImetPackets {
     pub(crate) fn new() -> Self {
         Self {
             fresh_gps: None,
-            serial: None,
-            rejected: 0,
+            power_on: None,
         }
     }
 
-    pub(crate) fn rejected(&self) -> u32 {
-        self.rejected
-    }
-
-    pub(crate) fn reject(&mut self) {
-        self.rejected += 1;
-    }
-
-    pub(crate) fn packet(&mut self, packet: &[u8]) -> Option<RadiosondeFrame> {
+    /// Reads one packet that passed its CRC, booking a GPS fix it cannot read in `losses`.
+    pub(crate) fn packet(&mut self, packet: &[u8], losses: &mut Tally) -> Option<RadiosondeFrame> {
         match packet[1] {
             PACKET_GPS | PACKET_EXTENDED_GPS => {
                 self.fresh_gps = gps_packet(packet);
                 if self.fresh_gps.is_none() {
-                    self.rejected += 1;
+                    losses.reject(1);
                 }
                 None
             }
@@ -232,11 +238,9 @@ impl ImetPackets {
         if let Some(fix) = fix {
             let [hour, minute, second] = fix.clock.map(i64::from);
             let now = hour * 3_600 + minute * 60 + second;
-            self.serial = Some(serial_for(
-                (now - i64::from(number)).rem_euclid(SECONDS_PER_DAY),
-            ));
+            self.power_on = Some((now - i64::from(number)).rem_euclid(SECONDS_PER_DAY));
         }
-        let mut out = empty_frame(SondeType::Imet4, self.serial.clone()?);
+        let mut out = empty_frame(SondeType::Imet4, serial_for(self.power_on?));
         out.frame = Some(u32::from(number));
         let pressure = u32::from_le_bytes([packet[4], packet[5], packet[6], 0]);
         out.pressure_hpa = Some(pressure as f32 / 100.0);
@@ -256,6 +260,7 @@ impl ImetPackets {
 }
 
 pub(crate) struct Imet {
+    pub(super) recorder: Recorder,
     afsk: Afsk,
     uart: Uart,
     buffer: [u8; BUFFER],
@@ -266,6 +271,7 @@ pub(crate) struct Imet {
 impl Imet {
     pub(crate) fn new() -> Self {
         Self {
+            recorder: Recorder::new(),
             afsk: Afsk::new(),
             uart: Uart::Idle { previous: true },
             buffer: [0; BUFFER],
@@ -274,31 +280,35 @@ impl Imet {
         }
     }
 
-    pub(crate) fn rejected(&self) -> u32 {
-        self.packets.rejected()
-    }
-
-    pub(crate) fn push(&mut self, audio: &[f32], out: &mut Vec<DecoderEvent>) {
+    pub(crate) fn push(
+        &mut self,
+        audio: &[f32],
+        out: &mut Vec<RadiosondeFrame>,
+        losses: &mut Tally,
+    ) {
         for &sample in audio {
-            let mark = self.afsk.push(sample);
-            if let Some(byte) = self.uart.push(mark) {
-                self.byte(byte, out);
+            let soft = self.afsk.push(sample);
+            if self.uart.samples_next() {
+                self.recorder.push(soft);
+            }
+            if let Some(byte) = self.uart.push(soft > 0.0) {
+                self.byte(byte, out, losses);
             }
         }
     }
 
-    fn byte(&mut self, byte: u8, out: &mut Vec<DecoderEvent>) {
+    fn byte(&mut self, byte: u8, out: &mut Vec<RadiosondeFrame>, losses: &mut Tally) {
         if self.len == BUFFER {
             self.consume(1);
         }
         self.buffer[self.len] = byte;
         self.len += 1;
-        while let Some(step) = self.scan(out) {
+        while let Some(step) = self.scan(out, losses) {
             self.consume(step);
         }
     }
 
-    fn scan(&mut self, out: &mut Vec<DecoderEvent>) -> Option<usize> {
+    fn scan(&mut self, out: &mut Vec<RadiosondeFrame>, losses: &mut Tally) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
@@ -320,11 +330,11 @@ impl Imet {
         let packet = &self.buffer[..need];
         let stored = u16::from_be_bytes([packet[need - 2], packet[need - 1]]);
         if crc(&packet[..need - 2]) != stored {
-            self.packets.reject();
+            losses.reject(1);
             return Some(1);
         }
-        if let Some(frame) = self.packets.packet(packet) {
-            out.push(DecoderEvent::Radiosonde(frame));
+        if let Some(frame) = self.packets.packet(packet, losses) {
+            out.push(frame);
         }
         Some(need)
     }

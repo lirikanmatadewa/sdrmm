@@ -1,16 +1,36 @@
 use super::{
     build::{
-        acars_mpdu, lpdu_acars, lpdu_hfnpdu, lpdu_logon_confirm, mpdu_downlink, mpdu_uplink, spdu,
-        with_fcs,
+        acars_block, acars_mpdu, lpdu_acars, lpdu_hfnpdu, lpdu_logon_confirm, mpdu_downlink,
+        mpdu_uplink, spdu, with_fcs,
     },
     *,
 };
 use crate::hfdl::systable::{GroundStation, GsFrequency, build_gs_record, build_systable_hfnpdus};
+use sdrmm_test_support::xng::without_fields_xng_drops;
 
 fn parse(parser: &mut PduParser, payload: &[u8], bps: u32) -> Vec<HfdlEvent> {
+    parse_counted(parser, payload, bps).0
+}
+
+fn parse_counted(parser: &mut PduParser, payload: &[u8], bps: u32) -> (Vec<HfdlEvent>, Tally) {
     let mut out = Vec::new();
-    parser.parse(payload, bps, &mut out);
-    out
+    let mut losses = Tally::default();
+    parser.parse(payload, bps, 0.0, &mut out, &mut losses);
+    (out, losses)
+}
+
+#[test]
+fn a_unit_whose_fcs_fails_is_booked_as_rejected() {
+    let confirm = mpdu_uplink(4, 0xFF, &[lpdu_logon_confirm(0x040087, 0x42)]);
+    let (heard, clean) = parse_counted(&mut PduParser::new(), &confirm, 300);
+    assert_eq!((heard.len(), clean.rejected()), (1, 0));
+    for at in [1, confirm.len() - 3] {
+        let mut broken = confirm.clone();
+        broken[at] ^= 0x10;
+        let (heard, losses) = parse_counted(&mut PduParser::new(), &broken, 300);
+        assert!(heard.is_empty(), "byte {at}: {heard:?}");
+        assert_eq!(losses.rejected(), 1, "byte {at}");
+    }
 }
 
 fn parse_fresh(payload: &[u8]) -> Vec<HfdlEvent> {
@@ -41,18 +61,18 @@ fn put_fix(h: &mut [u8], lat_deg: f64, lon_deg: f64) {
     h[12] = ((lon >> 12) & 0xFF) as u8;
 }
 
-fn perf_with_fix(flight: &[u8; 6], lat_deg: f64, lon_deg: f64, utc_raw: u16) -> Vec<u8> {
+fn perf_with_fix(flight: [u8; 6], lat_deg: f64, lon_deg: f64, utc_raw: u16) -> Vec<u8> {
     let mut h = vec![0u8; 47];
     h[0] = 0xFF;
     h[1] = 0xD1;
-    h[2..8].copy_from_slice(flight);
+    h[2..8].copy_from_slice(&flight);
     put_fix(&mut h, lat_deg, lon_deg);
     h[13..15].copy_from_slice(&utc_raw.to_le_bytes());
     h
 }
 
 fn full_performance_record() -> Vec<u8> {
-    let mut h = perf_with_fix(b"UA0042", 40.0, -73.0, 10_800);
+    let mut h = perf_with_fix(*b"UA0042", 40.0, -73.0, 10_800);
     h[15] = 3;
     h[16] = 7;
     h[17] = 0x84;
@@ -183,6 +203,46 @@ fn spdu_slot_assignment_region_is_surfaced_raw() {
 }
 
 #[test]
+fn spdu_neighbour_frequency_bitmaps_keep_their_own_alignment() {
+    let mut p = vec![0u8; 64];
+    p[1] = 4 | 0x80;
+    p[54] = 0x30;
+    p[55] = 0x12;
+    p[56] = 0x09;
+    p[57] = 0x89;
+    p[58] = 0xC7;
+    p[59] = 0xA3;
+    p[60] = 0xB5;
+    p[61] = 0x02;
+    let events = parse_fresh(&with_fcs(p));
+    let d = &events[0].details;
+    assert_eq!(d["freqs_in_use"], 0x9123);
+    assert_eq!(d["neighbor2"]["gs_id"], 9);
+    assert_eq!(d["neighbor2"]["freqs"], 0x5_A3C7);
+    assert_eq!(d["neighbor3_gs_id"], 0x2B);
+}
+
+#[test]
+fn an_uplink_lpdu_names_only_the_aircraft_it_is_addressed_to() {
+    let first = lpdu_acars(&acars_block());
+    let second = lpdu_acars(&acars_block());
+    let mut header = vec![0b0001_0001, 7, 0x11, 1 << 4];
+    header.push((first.len() - 1) as u8);
+    header.extend_from_slice(&[0x22, 1 << 4]);
+    header.push((second.len() - 1) as u8);
+    let mut p = with_fcs(header);
+    p.extend_from_slice(&first);
+    p.extend_from_slice(&second);
+    let events = parse(&mut PduParser::new(), &p, 1800);
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (event, want) in events.iter().zip([0x11, 0x22]) {
+        let aircraft = &event.details["who"]["aircraft"];
+        assert_eq!(aircraft.as_array().map(Vec::len), Some(1), "{aircraft}");
+        assert_eq!(aircraft[0]["aircraft_id"], want);
+    }
+}
+
+#[test]
 fn mpdu_with_acars_roundtrip() {
     let events = parse(&mut PduParser::new(), &acars_mpdu(), 1800);
     assert_eq!(events.len(), 1);
@@ -224,6 +284,37 @@ fn corrupted_mpdu_header_rejected() {
     let mut mpdu = mpdu_downlink(3, 0xC7, &[lpdu_acars(b"\x01dummy")]);
     mpdu[1] ^= 0x01;
     assert!(parse_fresh(&mpdu).is_empty());
+}
+
+#[test]
+fn intact_agrees_with_the_parser() {
+    let mut header_hit = acars_mpdu();
+    header_hit[1] ^= 0x01;
+    let mut lpdu_hit = acars_mpdu();
+    if let Some(last) = lpdu_hit.last_mut() {
+        *last ^= 0x01;
+    }
+    let mut spdu_hit = spdu(7, 1234, 52);
+    spdu_hit[10] ^= 0x01;
+    let broken = [header_hit, lpdu_hit, spdu_hit, Vec::new(), vec![0x01]];
+    for payload in &broken {
+        assert!(!intact(payload), "{payload:02X?}");
+    }
+    let echo = lpdu_hfnpdu(&[0xFF, 0xDE]);
+    let first_fcs = 8 + 2 + echo.len() - 1;
+    let mut one_of_two = mpdu_downlink(4, 0xC7, &[echo.clone(), echo]);
+    one_of_two[first_fcs] ^= 0x01;
+    assert!(intact(&one_of_two));
+    let mut corpus = equivalence_corpus();
+    corpus.extend(broken);
+    corpus.push(one_of_two);
+    for payload in &corpus {
+        assert_eq!(
+            intact(payload),
+            !parse_fresh(payload).is_empty(),
+            "{payload:02X?}"
+        );
+    }
 }
 
 #[test]
@@ -312,8 +403,8 @@ fn cache_resolves_downlink_icao_after_logon_confirm() {
     let confirm = mpdu_uplink(4, 0xFF, &[lpdu_logon_confirm(0x040087, 0x42)]);
     let events = parse(&mut parser, &confirm, 300);
     assert_eq!(find(&events, "logon-confirm").details["icao"], "040087");
-    assert_eq!(parser.resolve_icao(0x42), Some("040087"));
-    let perf = perf_with_fix(b"UAL042", 40.0, -73.0, 10_800);
+    assert_eq!(parser.resolve_icao(4, 0x42), Some("040087"));
+    let perf = perf_with_fix(*b"UAL042", 40.0, -73.0, 10_800);
     let events = parse(
         &mut parser,
         &mpdu_downlink(4, 0x42, &[lpdu_hfnpdu(&perf)]),
@@ -330,7 +421,7 @@ fn cache_evicts_on_logoff() {
     let mut parser = PduParser::new();
     let confirm = mpdu_uplink(4, 0xFF, &[lpdu_logon_confirm(0x04C11B, 0x55)]);
     parse(&mut parser, &confirm, 300);
-    assert_eq!(parser.resolve_icao(0x55), Some("04C11B"));
+    assert_eq!(parser.resolve_icao(4, 0x55), Some("04C11B"));
     let logoff = with_fcs(vec![
         0x3F,
         0x04u8.reverse_bits(),
@@ -343,21 +434,42 @@ fn cache_evicts_on_logoff() {
         find(&events, "logoff-request").details["reason_text"],
         "Invalid aircraft ID"
     );
-    assert_eq!(parser.resolve_icao(0x55), None);
+    assert_eq!(parser.resolve_icao(4, 0x55), None);
 }
 
 #[test]
 fn cache_ttl_expiry_drops_resolution() {
-    let mut parser = PduParser::with_ac_cache_ttl(std::time::Duration::ZERO);
+    let mut parser = PduParser::with_ac_cache_ttl(10.0);
     let confirm = mpdu_uplink(4, 0xFF, &[lpdu_logon_confirm(0x040087, 0x42)]);
     parse(&mut parser, &confirm, 300);
-    std::thread::sleep(std::time::Duration::from_millis(1));
-    assert_eq!(parser.resolve_icao(0x42), None);
+    assert_eq!(parser.resolve_icao(4, 0x42), Some("040087"));
+    parser.parse(&[], 300, 10.5, &mut Vec::new(), &mut Tally::default());
+    assert_eq!(parser.resolve_icao(4, 0x42), None);
+}
+
+#[test]
+fn an_aircraft_id_resolves_only_at_the_station_that_assigned_it() {
+    let mut parser = PduParser::new();
+    let confirm = mpdu_uplink(4, 0xFF, &[lpdu_logon_confirm(0x040087, 0x42)]);
+    parse(&mut parser, &confirm, 300);
+    let perf = perf_with_fix(*b"UAL042", 40.0, -73.0, 10_800);
+    let elsewhere = parse(
+        &mut parser,
+        &mpdu_downlink(7, 0x42, &[lpdu_hfnpdu(&perf)]),
+        300,
+    );
+    let d = &find(&elsewhere, "performance-data").details;
+    assert!(d["who"].get("icao").is_none(), "{d}");
+    assert!(d["position"].get("icao").is_none());
+    let other = mpdu_uplink(7, 0xFF, &[lpdu_logon_confirm(0x04C11B, 0x42)]);
+    parse(&mut parser, &other, 300);
+    assert_eq!(parser.resolve_icao(4, 0x42), Some("040087"));
+    assert_eq!(parser.resolve_icao(7, 0x42), Some("04C11B"));
 }
 
 #[test]
 fn position_suppressed_for_null_island_fix() {
-    let events = parse_hfnpdu_body(&perf_with_fix(b"AAL999", 0.0, 0.0, 0));
+    let events = parse_hfnpdu_body(&perf_with_fix(*b"AAL999", 0.0, 0.0, 0));
     let e = find(&events, "performance-data");
     assert!(e.details.get("position").is_none());
     assert_eq!(e.details["lat"], 0.0);
@@ -401,7 +513,7 @@ fn equivalence_corpus() -> Vec<Vec<u8>> {
         mpdu_downlink(
             4,
             0x42,
-            &[lpdu_hfnpdu(&perf_with_fix(b"UAL042", 40.0, -73.0, 10_800))],
+            &[lpdu_hfnpdu(&perf_with_fix(*b"UAL042", 40.0, -73.0, 10_800))],
         ),
         mpdu_downlink(4, 0xC7, &[lpdu_hfnpdu(&full_performance_record())]),
         mpdu_downlink(4, 0xC7, &[lpdu_hfnpdu(&frequency_record())]),
@@ -433,7 +545,9 @@ fn parser_matches_xng() {
             assert_eq!(a.details, b.details);
             assert_eq!(a.raw, b.raw);
             assert_eq!(
-                serde_json::to_value(&a.acars).ok(),
+                serde_json::to_value(&a.acars)
+                    .ok()
+                    .map(without_fields_xng_drops),
                 serde_json::to_value(&b.acars).ok()
             );
         }

@@ -6,7 +6,7 @@ async fn device_fault_surfaces_and_removal_completes() {
     registry.register(50, Box::new(DyingDriver));
     let engine = Engine::with_registry(registry, None);
     let mut events = engine.subscribe_events();
-    let ds = engine.create_device_set("mock:dying").unwrap();
+    let ds = engine.create_device_set("rtlsdr:dying").unwrap();
 
     wait_for_deviceset_event(&mut events, ds).await;
 
@@ -41,7 +41,7 @@ async fn fault_raised_before_insert_still_surfaces() {
     let mut registry = DeviceRegistry::new();
     registry.register(50, Box::new(InstantFailDriver));
     let engine = Engine::with_registry(registry, None);
-    let ds = engine.create_device_set("mock:instafail").unwrap();
+    let ds = engine.create_device_set("rtlsdr:instafail").unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -84,7 +84,7 @@ async fn probe_disappearance_faults_running_set_after_two_misses() {
     );
     let engine = Engine::with_registry(registry, None);
     let mut events = engine.subscribe_events();
-    let ds = engine.create_device_set("mock:vanish").unwrap();
+    let ds = engine.create_device_set("rtlsdr:vanish").unwrap();
 
     let mut known = None;
     let mut missing_once = HashSet::new();
@@ -115,7 +115,37 @@ async fn probe_disappearance_faults_running_set_after_two_misses() {
         "unplug reason must surface: {:?}",
         snap.device_sets[0].error
     );
+    assert!(snap.device_sets[0].fault.is_some());
     wait_for_deviceset_event(&mut events, ds).await;
+    engine.remove_device_set(ds).unwrap();
+}
+
+#[tokio::test]
+async fn a_returned_radio_runs_without_its_old_fault() {
+    let present = Arc::new(AtomicBool::new(true));
+    let mut registry = DeviceRegistry::new();
+    registry.register(
+        50,
+        Box::new(VanishingDriver {
+            present: present.clone(),
+        }),
+    );
+    let engine = Engine::with_registry(registry, None);
+    let ds = engine.create_device_set("rtlsdr:vanish").unwrap();
+
+    let mut known = None;
+    let mut missing_once = HashSet::new();
+    present.store(false, Ordering::SeqCst);
+    engine.hotplug_tick_for_test(&mut known, &mut missing_once);
+    engine.hotplug_tick_for_test(&mut known, &mut missing_once);
+    assert!(engine.snapshot().device_sets[0].fault.is_some());
+
+    present.store(true, Ordering::SeqCst);
+    engine.hotplug_tick_for_test(&mut known, &mut missing_once);
+    let set = &engine.snapshot().device_sets[0];
+    assert_eq!(set.status, DeviceSetStatus::Running);
+    assert_eq!(set.error, None);
+    assert_eq!(set.fault, None, "a running radio reports no fault");
     engine.remove_device_set(ds).unwrap();
 }
 
@@ -125,7 +155,7 @@ async fn a_radio_another_program_holds_is_refused_by_name() {
     registry.register(50, Box::new(BusyDriver));
     let engine = Engine::with_registry(registry, None);
 
-    let refused = engine.create_device_set("mock:busy").unwrap_err();
+    let refused = engine.create_device_set("rtlsdr:busy").unwrap_err();
     assert!(refused.is_conflict(), "{refused}");
     assert!(
         refused.to_string().contains("in use by another program"),
@@ -208,4 +238,36 @@ async fn hotplug_tick_emits_only_on_probe_change() {
         !engine.hotplug_tick_for_test(&mut known, &mut missing_once),
         "steady state stays quiet"
     );
+}
+
+#[tokio::test]
+async fn a_radio_its_sender_retunes_is_opened_again_where_it_is_now() {
+    let driver = MovingDriver::default();
+    let (center, moved) = (driver.center.clone(), driver.moved.clone());
+    center.store(100_000_000, Ordering::SeqCst);
+    let mut registry = DeviceRegistry::new();
+    registry.register(50, Box::new(driver));
+    let engine = Engine::with_registry(registry, None);
+    let ds = engine.create_device_set("rtlsdr:moving").unwrap();
+    let mut known = None;
+    let mut missing_once = HashSet::new();
+
+    engine.hotplug_tick_for_test(&mut known, &mut missing_once);
+    let held = engine.snapshot();
+    assert_eq!(held.device_sets[0].status, DeviceSetStatus::Running);
+    assert_eq!(held.device_sets[0].settings.center_hz, Some(100e6));
+
+    center.store(433_920_000, Ordering::SeqCst);
+    moved.store(true, Ordering::SeqCst);
+    engine.hotplug_tick_for_test(&mut known, &mut missing_once);
+    let followed = engine.snapshot();
+    assert_eq!(followed.device_sets[0].status, DeviceSetStatus::Running);
+    assert_eq!(followed.device_sets[0].error, None);
+    assert_eq!(
+        followed.device_sets[0].fault, None,
+        "a sender's move is no fault"
+    );
+    assert_eq!(followed.device_sets[0].settings.center_hz, Some(433.92e6));
+    assert!(!moved.load(Ordering::SeqCst), "opened once, not again");
+    engine.remove_device_set(ds).unwrap();
 }

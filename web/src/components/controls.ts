@@ -1,6 +1,6 @@
 const INSTANT =
   "inline-flex items-center gap-1.5 rounded-control " +
-  "disabled:opacity-45 disabled:pointer-events-none pointer-coarse:min-h-10";
+  "disabled:opacity-45 disabled:pointer-events-none touch:min-h-10";
 
 const INTERACTIVE = `${INSTANT} transition-colors duration-100`;
 
@@ -9,6 +9,35 @@ const RAISED = "bg-panel-2 text-ink";
 export const BTN =
   `${INTERACTIVE} h-7 border border-line ${RAISED} px-2.5 text-xs font-medium ` +
   "hover:border-line-strong hover:bg-panel-3";
+
+/** The one button a face's footer uses, whatever the action. */
+export const FACE_BTN =
+  `${INTERACTIVE} h-6 border border-line ${RAISED} px-2 text-xs font-medium ` +
+  "hover:border-line-strong hover:bg-panel-3";
+
+/** A face's footer button that stops, drops or forgets: the same at rest, red on hover. */
+export const FACE_BTN_DANGER =
+  `${INTERACTIVE} h-6 border border-line ${RAISED} px-2 text-xs font-medium ` +
+  "hover:border-danger hover:bg-danger/10 hover:text-danger";
+
+/** A face's footer button that starts or resumes: the same at rest, green on hover. */
+export const FACE_BTN_GO =
+  `${INTERACTIVE} h-6 border border-line ${RAISED} px-2 text-xs font-medium ` +
+  "hover:border-ok hover:bg-ok/10 hover:text-ok";
+
+/** A face's footer button that starts something risky, such as keying a transmitter: amber on hover. */
+export const FACE_BTN_WARN =
+  `${INTERACTIVE} h-6 border border-line ${RAISED} px-2 text-xs font-medium ` +
+  "hover:border-warn hover:bg-warn/10 hover:text-warn";
+
+/** A face's footer danger button armed to confirm: red until clicked again or left. */
+export const FACE_BTN_DANGER_ARMED =
+  `${INTERACTIVE} h-6 border border-danger bg-danger/10 px-2 text-xs font-medium text-danger ` +
+  "hover:bg-danger/25";
+
+export const BTN_ROW =
+  `${INTERACTIVE} min-h-7 justify-start border border-line ${RAISED} px-2.5 py-1.5 text-left text-xs ` +
+  "font-medium hover:border-line-strong hover:bg-panel-3";
 
 export const BTN_SM =
   `${INTERACTIVE} h-5 border border-line ${RAISED} px-1.5 text-2xs font-medium ` +
@@ -42,21 +71,30 @@ export const BTN_DANGER_SM =
   `${INTERACTIVE} h-5 border border-danger/60 bg-danger/10 px-1.5 text-2xs font-medium ` +
   "text-danger hover:bg-danger/25";
 
-const ICON_BASE =
-  `${INTERACTIVE} justify-center border border-transparent text-ink-dim ` +
-  "hover:bg-panel-2 hover:text-ink";
+const ICON_PRESSABLE =
+  "hover:bg-panel-2 hover:text-ink aria-pressed:bg-accent/15 aria-pressed:text-accent";
 
-export const ICON_BTN = `${ICON_BASE} size-7 pointer-coarse:size-10`;
+const ICON_BASE = `${INTERACTIVE} justify-center border border-transparent text-ink-dim ${ICON_PRESSABLE}`;
 
-export const ICON_BTN_SM = `${ICON_BASE} size-5 pointer-coarse:size-10`;
+export const ICON_BTN = `${ICON_BASE} size-7 touch:size-10`;
+
+export const ICON_BTN_SM = `${ICON_BASE} size-5 touch:size-10`;
+
+export const ICON_BTN_SM_FAINT =
+  `${INTERACTIVE} size-5 justify-center border border-transparent text-ink-faint ${ICON_PRESSABLE} ` +
+  "touch:size-10";
+
+export const ICON_BTN_DANGER =
+  `${INTERACTIVE} size-7 justify-center border border-transparent text-ink-faint ` +
+  "hover:bg-danger/10 hover:text-danger touch:size-10";
 
 export const ICON_BTN_SM_DANGER =
   `${INTERACTIVE} size-5 justify-center border border-transparent text-ink-dim ` +
-  "hover:bg-danger/10 hover:text-danger pointer-coarse:size-10";
+  "hover:bg-danger/10 hover:text-danger touch:size-10";
 
 export const ICON_BTN_SM_DANGER_ARMED =
   `${INTERACTIVE} size-5 justify-center border border-transparent bg-danger/10 text-danger ` +
-  "hover:bg-danger/25 pointer-coarse:size-10";
+  "hover:bg-danger/25 touch:size-10";
 
 const FIELD_BASE =
   `${INTERACTIVE} min-w-0 border border-line bg-well font-mono ` +
@@ -66,6 +104,8 @@ const FIELD_BASE =
 export const FIELD = `${FIELD_BASE} h-7 px-2 text-xs`;
 
 export const FIELD_SM = `${FIELD_BASE} h-5 px-1.5 text-2xs`;
+
+export const FIELD_AREA = `${FIELD_BASE} px-2 py-1.5 text-xs leading-snug`;
 
 export const CONTROL_W = "w-full max-w-52";
 
@@ -93,6 +133,15 @@ export const CHIP_SETTING_QUIET = `${CHIP_BASE} bg-ink/5 hover:bg-ink/10`;
 export const CHIP_READOUT =
   "inline-flex h-5 items-center gap-1 rounded-control bg-ink/5 px-1.5 font-mono text-2xs " +
   "whitespace-nowrap text-ink-faint";
+
+const KEY_BASE =
+  `${INTERACTIVE} border border-line bg-well font-mono text-2xs text-ink-dim ` +
+  "hover:border-line-strong hover:text-ink " +
+  "aria-pressed:border-accent-dim aria-pressed:bg-accent/10 aria-pressed:text-accent";
+
+export const KEY = `${KEY_BASE} h-7 px-2`;
+
+export const KEY_SM = `${KEY_BASE} h-5 px-1.5`;
 
 export const TOGGLE_QUIET =
   `${INTERACTIVE} h-5 justify-center border border-transparent px-1.5 text-2xs font-medium ` +

@@ -1,26 +1,33 @@
+use crate::lora::LoraBandwidth;
+use crate::lora::LoraCodingRate;
+use crate::lora::LoraFrame;
+use crate::lora::LoraIntegrity;
+use crate::lora::LoraIq;
+use crate::lora::LoraKey;
+use crate::lora::LoraParams;
+use crate::lora::LoraPayload;
+use crate::lora::LoraProtocol;
+use crate::lora::LoraSpreadingFactor;
+use crate::lora::MeshcoreContent;
+use crate::lora::MeshcoreNodeType;
+use crate::lora::MeshtasticContent;
+use crate::lora::MeshtasticEncryption;
 use num_complex::Complex;
-use sdrmm_wire::{
-    ChannelParams, ChannelSettings, DecoderEvent, LoraBandwidth, LoraCodingRate, LoraFrame,
-    LoraIntegrity, LoraIq, LoraKey, LoraParams, LoraPayload, LoraProtocol, LoraSpreadingFactor,
-    MeshcoreContent, MeshcoreNodeType, MeshtasticContent, MeshtasticEncryption,
-};
+use sdrmm_decoder::NativeChannel;
+use sdrmm_wire::{ChannelParams, ChannelSettings};
 
 use super::{LoraChannel, input_rate, lorawan, meshcore, meshtastic};
-use crate::{
-    ChannelCtx, ChannelError, ChannelOutputs, ChannelRx, channel_filter,
-    synth::lora::LoraWaveform,
-    testutil::{cf32_le, settings},
-};
+use crate::synth::lora::LoraWaveform;
+use sdrmm_decoder::{Channel, ChannelCtx, ChannelError, ChannelOutputs, channel_filter};
+use sdrmm_decoder_test_support::{cf32_le, settings};
 
 fn frames(params: &LoraParams, iq: &[Complex<f32>]) -> Vec<LoraFrame> {
     frames_at(params, 0.0, iq)
 }
 
 fn frames_at(params: &LoraParams, carrier_hz: f64, iq: &[Complex<f32>]) -> Vec<LoraFrame> {
-    let channel_params = ChannelParams::Lora(params.clone());
-    let ctx = ChannelCtx {
-        input_rate: input_rate(params),
-    };
+    let channel_params = ChannelParams::new("lora", &params.clone()).expect("lora settings");
+    let ctx = ChannelCtx::at(input_rate(params));
     let tuned = ChannelSettings {
         frequency_hz: carrier_hz,
         ..settings(channel_params.clone())
@@ -34,10 +41,11 @@ fn frames_at(params: &LoraParams, carrier_hz: f64, iq: &[Complex<f32>]) -> Vec<L
         filter.process(block, &mut filtered);
         out.reset();
         channel.process(&filtered, &mut out);
-        found.extend(out.events.drain(..).filter_map(|event| match event {
-            DecoderEvent::Lora(frame) => Some(frame),
-            _ => None,
-        }));
+        found.extend(
+            out.events
+                .drain(..)
+                .filter_map(|event| event.read::<LoraFrame>()),
+        );
     }
     found
 }
@@ -47,8 +55,8 @@ fn on_air(waveform: &LoraWaveform, payload: &[u8]) -> Vec<Complex<f32>> {
     let mut iq = vec![Complex::new(0.0, 0.0); (0.02 * rate) as usize];
     iq.extend(waveform.frame_at(payload, rate, 0.37e-6));
     iq.resize(iq.len() + (0.2 * rate) as usize, Complex::new(0.0, 0.0));
-    crate::synth::shift(&mut iq, 1_200.0, rate);
-    crate::synth::add_noise(&mut iq, 11, 0.5);
+    sdrmm_modem::synth::shift(&mut iq, 1_200.0, rate);
+    sdrmm_modem::synth::add_noise(&mut iq, 11, 0.5);
     iq
 }
 
@@ -76,7 +84,7 @@ fn the_gr_lora_sdr_transmitter_output_decodes_bit_exact() {
     ));
     iq.resize(iq.len() + 20_000, Complex::new(0.0, 0.0));
     let found = frames(&LoraParams::default(), &iq);
-    let expected = crate::datalink::hex(b"sdrflex lora fixture");
+    let expected = sdrmm_crypto::hex_string(b"sdrflex lora fixture");
     assert_eq!(found.len(), 2, "{found:?}");
     for frame in &found {
         assert_eq!(frame.payload, expected);
@@ -216,7 +224,7 @@ fn a_lorawan_uplink_decrypts_with_its_session_keys() {
     let nwk_s_key = [0x44; 16];
     let app_s_key = [0xec; 16];
     let packet = lorawan::uplink(0x2601_1bda, 7, 10, b"21.5C", &nwk_s_key, &app_s_key, false);
-    let hex = |key: &[u8; 16]| crate::datalink::hex(key);
+    let hex = |key: &[u8; 16]| sdrmm_crypto::hex_string(key);
     let params = LoraParams {
         spreading_factor: LoraSpreadingFactor::Sf9,
         keys: vec![LoraKey::LorawanSession {
@@ -258,7 +266,7 @@ fn a_raw_protocol_leaves_the_payload_undecoded() {
     let found = frames(&params, &on_air(&waveform, &packet));
     assert_eq!(found.len(), 1);
     assert!(found[0].decoded.is_none());
-    assert_eq!(found[0].payload, crate::datalink::hex(&packet));
+    assert_eq!(found[0].payload, sdrmm_crypto::hex_string(&packet));
 }
 
 #[test]
@@ -270,24 +278,30 @@ fn malformed_keys_and_layout_changes_are_refused() {
         }],
         ..LoraParams::default()
     };
-    let ctx = ChannelCtx {
-        input_rate: input_rate(&params),
-    };
+    let ctx = ChannelCtx::at(input_rate(&params));
     assert!(matches!(
-        LoraChannel::new(ctx, settings(ChannelParams::Lora(params))),
+        LoraChannel::new(ctx, settings(ChannelParams::of(&params).expect("settings"))),
         Err(ChannelError::InvalidSettings(_))
     ));
     let default = LoraParams::default();
-    let ctx = ChannelCtx {
-        input_rate: input_rate(&default),
-    };
-    let mut channel =
-        LoraChannel::new(ctx, settings(ChannelParams::Lora(default.clone()))).expect("builds");
+    let ctx = ChannelCtx::at(input_rate(&default));
+    let mut channel = LoraChannel::new(
+        ctx,
+        settings(ChannelParams::new("lora", &default).expect("lora settings")),
+    )
+    .expect("builds");
     let wider = LoraParams {
         bandwidth: LoraBandwidth::Khz250,
         ..default.clone()
     };
-    assert!(channel.apply(settings(ChannelParams::Lora(wider))).is_err());
+    assert!(
+        channel
+            .apply(
+                settings(ChannelParams::of(&wider).expect("settings")),
+                &mut ChannelOutputs::default()
+            )
+            .is_err()
+    );
     let keyed = LoraParams {
         protocol: LoraProtocol::Meshtastic,
         keys: vec![LoraKey::MeshtasticChannel {
@@ -296,5 +310,46 @@ fn malformed_keys_and_layout_changes_are_refused() {
         }],
         ..default
     };
-    assert!(channel.apply(settings(ChannelParams::Lora(keyed))).is_ok());
+    assert!(
+        channel
+            .apply(
+                settings(ChannelParams::of(&keyed).expect("settings")),
+                &mut ChannelOutputs::default()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn the_key_form_names_every_field_of_every_key_kind() {
+    let blank = String::new;
+    let keys = [
+        LoraKey::MeshtasticChannel {
+            name: blank(),
+            psk: blank(),
+        },
+        LoraKey::MeshcoreChannel {
+            name: blank(),
+            secret: blank(),
+        },
+        LoraKey::LorawanSession {
+            dev_addr: blank(),
+            nwk_s_key: blank(),
+            app_s_key: blank(),
+        },
+        LoraKey::LorawanAppKey { app_key: blank() },
+    ];
+    let form = super::lora_key_form();
+    for key in keys {
+        let json = serde_json::to_value(&key).expect("key serialises");
+        let kind = serde_json::to_value(key.kind()).expect("kind serialises");
+        assert_eq!(json["kind"], kind);
+        for field in json.as_object().into_iter().flatten().map(|(name, _)| name) {
+            assert!(
+                form.iter().any(|entry| entry.key == *field
+                    && entry.when.iter().all(|when| when.any_of.contains(&kind))),
+                "{kind} {field} has no form field"
+            );
+        }
+    }
 }

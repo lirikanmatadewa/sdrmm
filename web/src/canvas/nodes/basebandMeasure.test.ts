@@ -8,6 +8,7 @@ const burst: IqFrame = {
   timestamp: 0n,
   sampleRate: 48_000,
   centerHz: 145.8e6,
+  scale: 1,
   samples: Float32Array.from([1, 0]),
 };
 
@@ -56,6 +57,11 @@ describe("measurements", () => {
     const rows = measurements("levels", burst, block({ merDb: 99, freqErrorHz: 7.4 }), 10);
     expect(value(rows, "MER")).toBe("clean");
     expect(value(rows, "Offset")).toBe("+7 Hz");
+  });
+
+  it("keeps the fold readout empty when there is no single eye", () => {
+    const rows = measurements("eye", burst, block({ plane: "carriers" }), null);
+    expect(value(rows, "Sam/sym")).toBe("");
   });
 
   it("folds at the set rate when no decoder reports symbols", () => {

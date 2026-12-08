@@ -7,8 +7,8 @@ use std::{
 };
 
 use sdrmm_device::{
-    Block, BlockGap, BlockPool, CaptureRadio, CaptureStream, DeviceError, FatalHandle, GapScope,
-    LaneEvent, LaneMark, Next, RxSink, Sample, SinkItem, StreamFailure, UNKNOWN_ERROR, Uncertainty,
+    Block, BlockPool, CaptureRadio, CaptureStream, DeviceError, Faults, GapScope, LaneEvent,
+    LaneMark, Loss, Next, RxSink, Sample, SinkItem, StreamFailure, UNKNOWN_ERROR, Uncertainty,
     lock, net::Read,
 };
 
@@ -113,7 +113,8 @@ impl CaptureRadio for RxRadio {
     }
 
     fn disarm(&self) {
-        if let Some(stopper) = lock(&self.armed).take() {
+        let armed = lock(&self.armed).take();
+        if let Some(stopper) = armed {
             sdrmm_device::StopHandle::stop(&stopper);
         }
     }
@@ -193,14 +194,10 @@ impl CaptureStream for RxStream {
         }
     }
 
-    fn dropped(&self) -> u64 {
-        0
-    }
-
-    fn block_gap(&self, block: &Block, bytes_per_sample: u64) -> Option<BlockGap> {
+    fn loss(&self, block: &Block, _bytes_per_sample: u64) -> Loss {
         match self {
-            Self::Iiod(stream) => stream.block_gap(block, bytes_per_sample),
-            Self::Iqlink(stream) => stream.block_gap(),
+            Self::Iiod(stream) => stream.loss(block),
+            Self::Iqlink(stream) => stream.loss(),
         }
     }
 
@@ -357,12 +354,11 @@ impl IiodStream {
         pending: &mut Option<Refill>,
         timeout: Duration,
     ) -> Result<Option<Block>, DeviceError> {
-        let refill = match pending {
-            Some(refill) => refill,
-            None => {
-                link.send(&self.command)?;
-                pending.insert(Refill::new(self.pool.take(self.refill)))
-            }
+        let refill = if let Some(refill) = pending {
+            refill
+        } else {
+            link.send(&self.command)?;
+            pending.insert(Refill::new(self.pool.take(self.refill)))
         };
         let deadline = Instant::now() + timeout;
         while !refill.finished(self.refill) {
@@ -410,11 +406,11 @@ impl IiodStream {
         }
     }
 
-    fn block_gap(&self, block: &Block, _bytes_per_sample: u64) -> Option<BlockGap> {
+    fn loss(&self, block: &Block) -> Loss {
         let frames = block.len() / self.frame_bytes.max(1);
         let lost = lock(&self.pace).arrived(frames, Instant::now());
         if lost == 0 {
-            return None;
+            return Loss::None;
         }
         if self.overran.swap(true, Ordering::Relaxed) {
             tracing::debug!(device = self.device, lost, "the radio overran");
@@ -424,10 +420,7 @@ impl IiodStream {
                 "the radio samples faster than its link carries; lower the rate or the lanes"
             );
         }
-        Some(BlockGap {
-            exact: lost * self.lanes as u64,
-            estimated: 0,
-        })
+        Loss::estimated(lost * self.lanes as u64)
     }
 
     fn failure(&self) -> StreamFailure {
@@ -558,6 +551,16 @@ impl FanOut {
                     sink.stamp_hardware(ns);
                 }
             }
+            LaneEvent::Deaf { at, samples } => {
+                if at > self.expected {
+                    self.gap(at - self.expected);
+                }
+                self.expected = at.saturating_add(samples);
+                let deaf = self.per_lane(samples);
+                for sink in &mut self.sinks {
+                    sink.deaf(deaf);
+                }
+            }
         }
     }
 
@@ -585,17 +588,9 @@ pub(crate) fn fan_out(sinks: Vec<RxSink>, lane_samples: usize) -> RxSink {
             .next()
             .unwrap_or_else(|| RxSink::new(|_, _| {}));
     }
-    let mut sinks = sinks;
-    let failures: Vec<FatalHandle> = sinks.iter_mut().map(RxSink::share_failure).collect();
+    let faults = Faults::of(&sinks);
     let mut fan = FanOut::new(sinks, lane_samples);
-    RxSink::with_items(
-        move |item| fan.item(item),
-        move |error| {
-            for failure in &failures {
-                failure.fail(error.clone());
-            }
-        },
-    )
+    RxSink::with_items(move |item| fan.item(item), move |error| faults.fail(&error))
 }
 
 #[cfg(test)]
@@ -701,6 +696,27 @@ mod tests {
             stream.failure().reason.contains("input/output error"),
             "{}",
             stream.failure().reason
+        );
+    }
+
+    #[test]
+    fn loss_guessed_from_the_clock_is_booked_as_an_estimate() {
+        let transport = Scripted::with(&[]);
+        let mut stream = stream(&transport, 8);
+        stream.lanes = 2;
+        stream.pace = Mutex::new(Pace::new(LiveRate::new(Some(1e6)), 1));
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_millis(100))
+            .expect("a clock that has run for a while");
+        lock(&stream.pace).arrived(0, long_ago);
+        let block = BlockPool::default().take(4);
+        let Loss::Samples(gap) = stream.loss(&block) else {
+            panic!("a late burst is a gap");
+        };
+        assert_eq!(gap.exact, 0, "a guess never moves the timeline exactly");
+        assert!(
+            gap.estimated > 0 && gap.estimated.is_multiple_of(2),
+            "{gap:?}"
         );
     }
 

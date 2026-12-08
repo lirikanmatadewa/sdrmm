@@ -1,10 +1,14 @@
 use num_complex::Complex;
-use sdrmm_dsp::{BitSync, Decimator, Nco, RealDecimator, design_lowpass, fft::Transform, hann};
+use sdrmm_dsp::{
+    BitSync, Decimator, Nco, RealDecimator, design_lowpass, hann, math::fft::Transform,
+};
 
 pub(crate) const RATE: f64 = 24_000.0;
 pub(crate) const BIT_RATE: f64 = 400.0;
 pub(crate) const CHIP_RATE: f64 = 2.0 * BIT_RATE;
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const PHASE_DEVIATION: f64 = 1.1;
+#[cfg(any(test, feature = "synth"))]
 pub(crate) const PREAMBLE_S: f64 = 0.16;
 const DECIMATION: usize = 3;
 const WORK_RATE: f64 = RATE / DECIMATION as f64;
@@ -54,36 +58,37 @@ impl Search {
         self.half_bins = ((bandwidth_hz / 2.0 / bin_hz) as usize).min(FFT_LEN / 2 - 2);
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.recent.fill(Complex::new(0.0, 0.0));
-        self.at = 0;
-        self.since_hop = 0;
-        self.primed = false;
-    }
-
+    /// Learns the floor while a burst is tracked, so its carrier and sidebands, still in the
+    /// window when it ends, do not read as a new burst.
     pub(crate) fn feed(&mut self, iq: &[Complex<f32>]) {
         for &sample in iq {
-            self.store(sample);
+            if self.hop(sample) {
+                self.measure();
+                self.learn();
+            }
         }
-        self.since_hop = 0;
     }
 
-    fn store(&mut self, sample: Complex<f32>) {
+    fn hop(&mut self, sample: Complex<f32>) -> bool {
         self.recent[self.at] = sample;
         self.at = (self.at + 1) % FFT_LEN;
+        self.since_hop += 1;
+        if self.since_hop < HOP {
+            return false;
+        }
+        self.since_hop = 0;
+        true
     }
 
     pub(crate) fn push(&mut self, sample: Complex<f32>) -> Option<f64> {
-        self.store(sample);
-        self.since_hop += 1;
-        if self.since_hop < HOP {
+        if !self.hop(sample) {
             return None;
         }
-        self.since_hop = 0;
+        self.measure();
         self.scan()
     }
 
-    fn scan(&mut self) -> Option<f64> {
+    fn measure(&mut self) {
         for (k, slot) in self.spectrum.iter_mut().enumerate() {
             *slot = self.recent[(self.at + k) % FFT_LEN] * self.window[k];
         }
@@ -91,13 +96,15 @@ impl Search {
         for (power, bin) in self.power.iter_mut().zip(&self.spectrum) {
             *power = bin.norm_sqr();
         }
+    }
+
+    fn scan(&mut self) -> Option<f64> {
         let found = self.primed.then(|| self.strongest_new_bin()).flatten();
-        match found {
-            Some(bin) => Some(self.frequency(bin)),
-            None => {
-                self.learn();
-                None
-            }
+        if let Some(bin) = found {
+            Some(self.frequency(bin))
+        } else {
+            self.learn();
+            None
         }
     }
 
@@ -179,6 +186,21 @@ impl Demod {
             smoothed: Vec::new(),
             sync: BitSync::new(WORK_RATE, CHIP_RATE),
         }
+    }
+
+    /// The most samples a block of up to `block` is after decimation, and so the most chips.
+    pub(crate) const fn longest_output(block: usize) -> usize {
+        block / DECIMATION + 1
+    }
+
+    /// Holds room for blocks of up to `block` samples, so the first burst grows nothing.
+    pub(crate) fn holding(mut self, block: usize) -> Self {
+        let work = Self::longest_output(block);
+        self.mixed.reserve(block);
+        self.work.reserve(work);
+        self.quadrature.reserve(work);
+        self.smoothed.reserve(work);
+        self
     }
 
     pub(crate) fn start(&mut self, carrier_hz: f64) {

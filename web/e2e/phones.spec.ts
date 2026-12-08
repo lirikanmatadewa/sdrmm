@@ -1,8 +1,9 @@
 import { type APIRequestContext, expect, type Locator, type Page, test } from "@playwright/test";
 import { WS_BEARER_PROTOCOL_PREFIX, WS_SUBPROTOCOL } from "../src/generated/frame";
 import { hexUtf8 } from "../src/lib/hex";
+import { WORKSPACE_SNAPSHOT_VERSION } from "../src/lib/limits";
 import type { AboutResponse, PairingOffer, PairResponse } from "../src/lib/types";
-import { addNode, stage, unstage } from "./canvas";
+import { addFace, stage, unstage } from "./canvas";
 
 test.describe.configure({ mode: "serial" });
 test.use({ ignoreHTTPSErrors: true });
@@ -55,11 +56,7 @@ async function phonesOff(request: APIRequestContext, port: number): Promise<void
 }
 
 async function addGps(page: Page): Promise<Locator> {
-  await addNode(page, "GPS position");
-  const added = page.locator('.react-flow__node[data-id^="gps:"]').last();
-  await expect(added).toBeVisible();
-  const id = await added.getAttribute("data-id");
-  const node = page.locator(`.react-flow__node[data-id="${id}"]`);
+  const node = await addFace(page, "GPS position", "gps");
   await node.locator("header").click();
   return node;
 }
@@ -120,7 +117,8 @@ test("pairs a phone from the library", async ({ page, baseURL }) => {
   const saved = page.waitForResponse("**/api/phones/access");
   await portField.press("Enter");
   await saved;
-  await panel.getByRole("switch", { name: "Allow phones" }).click();
+  await panel.getByRole("combobox", { name: "Allow phones" }).click();
+  await page.getByRole("option", { name: "On", exact: true }).click();
   await expect(panel.getByText(`Ready on ${port}`)).toBeVisible();
 
   await panel.getByRole("button", { name: "Pair phone" }).click();
@@ -151,16 +149,21 @@ test("phone GPS source shows heading", async ({ page, context, baseURL }) => {
     .then((response) => response.json());
   const paired = await pair(page.request, port, offer.code, "Heading phone");
 
-  await stage(page, "Phone GPS", { version: 4, graph: { nodes: [], edges: [] } });
+  await stage(page, "Phone GPS", {
+    version: WORKSPACE_SNAPSHOT_VERSION,
+    graph: { nodes: [], edges: [] },
+  });
   const gps = await addGps(page);
-  await gps
+  const inspector = page.getByRole("complementary", { name: "Inspector" });
+  await inspector
     .getByRole("group", { name: "Position source" })
     .getByText("Phone", { exact: true })
     .click();
-  await gps.getByRole("button", { name: /Heading phone/ }).click();
-  await expect(gps.getByRole("button", { name: "Paired phone giving the position" })).toContainText(
-    "Heading phone",
-  );
+  await inspector.getByRole("button", { name: /Heading phone/ }).click();
+  await expect(
+    inspector.getByRole("combobox", { name: "Paired phone giving the position" }),
+  ).toContainText("Heading phone");
+  await inspector.getByRole("button", { name: "Close inspector" }).click();
   await expect(gps.getByText("Offline", { exact: true })).toBeVisible();
 
   const phone = await context.newPage();

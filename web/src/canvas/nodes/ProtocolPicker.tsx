@@ -1,26 +1,15 @@
 import { Button } from "../../components/BaseControls";
-import { Checkbox } from "../../components/Checkbox";
-import { BTN_SM } from "../../components/controls";
+import { BTN_SM, KEY_SM } from "../../components/controls";
 import { SettingChip } from "../../components/face/Chips";
 import {
   activePreset,
   choiceSummary,
   enabledKinds,
-  type Protocol,
   type ProtocolChoice,
   type ProtocolGroup,
   protocolPresets,
   setEnabled,
 } from "./protocols";
-
-const KEY =
-  "inline-flex h-5 items-center gap-1.5 rounded-control border px-1.5 font-mono text-2xs " +
-  "transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 " +
-  "focus-visible:ring-accent/25";
-
-const KEY_ON = "border-accent-dim bg-accent/10 text-ink";
-
-const KEY_OFF = "border-line bg-well text-ink-faint hover:border-line-strong hover:text-ink-dim";
 
 export function ProtocolChip({
   groups,
@@ -70,14 +59,14 @@ function Panel({
           />
         ))}
       </ul>
-      <label className="flex cursor-pointer items-center gap-2 border-t border-line bg-panel-2/40 px-3 py-2 text-xs text-ink-dim">
-        <Checkbox
+      <div className="flex border-t border-line px-3 py-2">
+        <Key
           label="Unidentified signals"
-          checked={choice.unidentified}
-          onChange={(unidentified) => onChange({ ...choice, unidentified })}
+          title="Report signals no decoder recognises"
+          on={choice.unidentified}
+          onToggle={(unidentified) => onChange({ ...choice, unidentified })}
         />
-        Unidentified signals
-      </label>
+      </div>
     </div>
   );
 }
@@ -93,7 +82,11 @@ function Presets({
 }) {
   const active = activePreset(groups, choice)?.id;
   return (
-    <div className="flex flex-wrap gap-1 border-b border-line p-2">
+    <div
+      role="group"
+      aria-label="Presets"
+      className="flex flex-wrap gap-1 border-b border-line p-2"
+    >
       {protocolPresets(groups).map((preset) => (
         <Button
           key={preset.id}
@@ -122,22 +115,24 @@ function Family({
   const on = enabledKinds([group], disabled).length;
   return (
     <li className="flex flex-col gap-1.5 px-3 py-2">
-      <label className="flex cursor-pointer items-center gap-2 text-xs text-ink">
-        <Checkbox
-          label={group.title}
-          checked={on === kinds.length}
-          onChange={(enabled) => onToggle(kinds, enabled)}
-        />
+      <div className="flex items-center gap-2 text-xs text-ink">
         <span className="flex-1">{group.title}</span>
         <span className="font-mono text-2xs tabular-nums text-ink-faint">
           {on}/{kinds.length}
         </span>
-      </label>
-      <div className="flex flex-wrap gap-1 pl-6">
+        <Key
+          label="All"
+          title={`Every ${group.title} protocol`}
+          on={on === kinds.length}
+          onToggle={(enabled) => onToggle(kinds, enabled)}
+        />
+      </div>
+      <div className="flex flex-wrap gap-1">
         {group.protocols.map((protocol) => (
           <Key
             key={protocol.kind}
-            protocol={protocol}
+            label={protocol.label}
+            title={protocol.name}
             on={!disabled.includes(protocol.kind)}
             onToggle={(enabled) => onToggle([protocol.kind], enabled)}
           />
@@ -148,11 +143,13 @@ function Family({
 }
 
 function Key({
-  protocol,
+  label,
+  title,
   on,
   onToggle,
 }: {
-  protocol: Protocol;
+  label: string;
+  title: string;
   on: boolean;
   onToggle: (enabled: boolean) => void;
 }) {
@@ -160,17 +157,17 @@ function Key({
     <Button
       type="button"
       aria-pressed={on}
-      title={protocol.name}
-      className={`${KEY} ${on ? KEY_ON : KEY_OFF}`}
+      title={title}
+      className={KEY_SM}
       onClick={() => onToggle(!on)}
     >
       <span
         aria-hidden
         className={`size-1.5 rounded-full ${
-          on ? "bg-accent shadow-[0_0_4px_var(--color-accent)]" : "bg-line-strong"
+          on ? "bg-accent shadow-glow shadow-accent" : "bg-line-strong"
         }`}
       />
-      {protocol.label}
+      {label}
     </Button>
   );
 }

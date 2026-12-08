@@ -1,11 +1,6 @@
 use std::path::{Path, PathBuf};
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the xtask crate sits in the workspace root")
-        .to_path_buf()
-}
+use super::root;
 
 fn astro_files(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|_| panic!("read {}", dir.display())) {
@@ -56,8 +51,7 @@ fn references(html: &str) -> Vec<String> {
 fn host(line_source: &str, marker: &str) -> String {
     let start = line_source
         .find(marker)
-        .map(|at| at + marker.len())
-        .unwrap_or_else(|| panic!("{marker} is missing"));
+        .map_or_else(|| panic!("{marker} is missing"), |at| at + marker.len());
     line_source[start..]
         .split(|char: char| !(char.is_ascii_alphanumeric() || char == '.' || char == '-'))
         .find(|piece| !piece.is_empty())
@@ -76,8 +70,14 @@ fn source_of(root: &Path, path: &str) -> PathBuf {
     {
         Some(doc) => {
             let doc = doc.trim_matches('/');
-            let doc = if doc.is_empty() { "index" } else { doc };
-            root.join("docs/src").join(format!("{doc}.md"))
+            if doc.is_empty() {
+                return root.join("docs/index.md");
+            }
+            let direct = root.join("docs").join(format!("{doc}.md"));
+            if direct.is_file() {
+                return direct;
+            }
+            root.join("docs").join(doc).join("index.md")
         }
         None => root.join("site/src/pages").join(format!("{path}.astro")),
     }
@@ -92,9 +92,13 @@ fn clean_links_resolve_to_pages_and_docs() {
     );
     assert_eq!(
         source_of(&root, "docs/server/tunnels"),
-        root.join("docs/src/server/tunnels.md")
+        root.join("docs/server/tunnels.md")
     );
-    assert_eq!(source_of(&root, "docs/"), root.join("docs/src/index.md"));
+    assert_eq!(source_of(&root, "docs/"), root.join("docs/index.md"));
+    assert_eq!(
+        source_of(&root, "docs/radios"),
+        root.join("docs/radios/index.md")
+    );
     assert_eq!(
         source_of(&root, "favicon.ico"),
         root.join("site/public/favicon.ico")
@@ -135,25 +139,11 @@ fn every_local_reference_resolves_to_a_file_the_build_publishes() {
 fn the_published_host_matches_the_site_astro_builds() {
     let root = root();
     let site = host(&read(&root.join("site/src/seo.ts")), "SITE = \"https://");
-    let published = [
-        (
-            "site/wrangler.jsonc",
-            host(&read(&root.join("site/wrangler.jsonc")), "\"pattern\": \""),
-        ),
-        (
-            "docs/theme/head.hbs",
-            host(
-                &read(&root.join("docs/theme/head.hbs")),
-                "content=\"https://",
-            ),
-        ),
-    ];
-    for (file, published) in published {
-        assert_eq!(
-            site, published,
-            "site/src/seo.ts and {file} name different hosts"
-        );
-    }
+    let published = host(&read(&root.join("site/wrangler.jsonc")), "\"pattern\": \"");
+    assert_eq!(
+        site, published,
+        "site/src/seo.ts and site/wrangler.jsonc name different hosts"
+    );
 }
 
 #[test]

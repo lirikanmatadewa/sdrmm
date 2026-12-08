@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { BLANK } from "../../lib/blank";
 import { CHIP_SETTING, CHIP_SETTING_QUIET } from "../controls";
 import { Chips, ChoiceChip, NumberChip, ReadoutChip, ToggleChip } from "./Chips";
 import { FaceFault } from "./Fault";
@@ -95,6 +96,18 @@ describe("readouts", () => {
     expect(html).toContain("<dt");
   });
 
+  it("keeps an empty readout's row and shows the blank in it", () => {
+    for (const empty of [null, undefined, "", false]) {
+      const html = renderToStaticMarkup(
+        <Readouts>
+          <Readout label="Estimate">{empty}</Readout>
+        </Readouts>,
+      );
+      expect(html).toContain("Estimate");
+      expect(html).toContain(`>${BLANK}</span>`);
+    }
+  });
+
   it("drops the rule and padding on request", () => {
     const html = renderToStaticMarkup(
       <Readouts ruled={false} padded={false}>
@@ -152,6 +165,6 @@ describe("meter row", () => {
     );
     expect(html).toContain("Squelch");
     expect(html).toContain("-40 dB");
-    expect(html).toContain("grid-cols-[3.5rem_minmax(0,1fr)_3.75rem_2.75rem_0]");
+    expect(html).toContain("grid-cols-[var(--meter-label,3.5rem)_minmax(0,1fr)_3.75rem_2.75rem_0]");
   });
 });

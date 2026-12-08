@@ -1,17 +1,48 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 pub fn set(root: &Path, version: &str) -> Result<()> {
     let version = version.strip_prefix('v').unwrap_or(version);
     validate(version)?;
     let manifest = root.join("Cargo.toml");
     let lock = root.join("Cargo.lock");
-    let members = members(&read(&lock)?);
-    write(&manifest, &stamp_manifest(&read(&manifest)?, version)?)?;
-    write(&lock, &stamp_lock(&read(&lock)?, &members, version))?;
+    let properties = root.join(ANDROID_PROPERTIES);
+    let manifest_text = read(&manifest)?;
+    let lock_text = read(&lock)?;
+    let members = members(&lock_text, &workspace_version(&manifest_text)?);
+    let stamped = [
+        (&manifest, stamp_manifest(&manifest_text, version)?),
+        (&lock, stamp_lock(&lock_text, &members, version)),
+        (&properties, stamp_properties(&read(&properties)?, version)?),
+    ];
+    for (path, text) in &stamped {
+        write(path, text)?;
+    }
     println!("version: {version}");
     Ok(())
+}
+
+const ANDROID_PROPERTIES: &str = "apps/android/gradle.properties";
+const ANDROID_VERSION_NAME: &str = "sdrmmVersionName=";
+
+fn stamp_properties(properties: &str, version: &str) -> Result<String> {
+    let mut hits = 0;
+    let mut out = String::with_capacity(properties.len());
+    for line in properties.lines() {
+        if line.starts_with(ANDROID_VERSION_NAME) {
+            out.push_str(&format!("{ANDROID_VERSION_NAME}{version}\n"));
+            hits += 1;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    ensure!(
+        hits == 1,
+        "expected exactly one `{ANDROID_VERSION_NAME}` in {ANDROID_PROPERTIES}, found {hits}"
+    );
+    Ok(out)
 }
 
 fn validate(version: &str) -> Result<()> {
@@ -67,10 +98,31 @@ fn stamp_manifest(manifest: &str, version: &str) -> Result<String> {
     Ok(out)
 }
 
-fn members(lock: &str) -> Vec<String> {
+fn workspace_version(manifest: &str) -> Result<String> {
+    let mut section = "";
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            section = trimmed;
+        }
+        if section == "[workspace.package]"
+            && trimmed.starts_with("version")
+            && let Some(value) = trimmed.split('"').nth(1)
+        {
+            return Ok(value.to_owned());
+        }
+    }
+    bail!("Cargo.toml has no `version` under [workspace.package]")
+}
+
+/// Local packages at the workspace version. A path crate with a version of its own, such as a
+/// `[patch]` stand-in, keeps it: stamping it would leave the lock out of date.
+fn members(lock: &str, workspace: &str) -> Vec<String> {
+    let version = format!("version = \"{workspace}\"");
     lock.split("[[package]]")
         .skip(1)
         .filter(|block| !block.contains("\nsource = "))
+        .filter(|block| block.lines().any(|line| line == version))
         .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("name = ")))
         .map(str::to_owned)
         .collect()
@@ -98,12 +150,19 @@ fn stamp_lock(lock: &str, members: &[String], version: &str) -> String {
 mod tests {
     use super::*;
 
-    const LOCK: &str = "version = 4\n\n[[package]]\nname = \"anyhow\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"sdrmm\"\nversion = \"0.9.0\"\ndependencies = [\n \"anyhow\",\n]\n";
+    const LOCK: &str = "version = 4\n\n[[package]]\nname = \"anyhow\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"libopus_sys\"\nversion = \"0.3.3\"\n\n[[package]]\nname = \"sdrmm\"\nversion = \"0.9.0\"\ndependencies = [\n \"anyhow\",\n]\n";
 
     #[test]
-    fn stamps_only_local_packages_in_the_lock() {
-        let stamped = stamp_lock(LOCK, &members(LOCK), "2.0.0");
+    fn stamps_only_workspace_versioned_local_packages_in_the_lock() {
+        let stamped = stamp_lock(LOCK, &members(LOCK, "0.9.0"), "2.0.0");
         assert_eq!(stamped, LOCK.replace("0.9.0", "2.0.0"));
+    }
+
+    #[test]
+    fn reads_the_workspace_version() {
+        let manifest =
+            "[package]\nversion = \"1.0.0\"\n\n[workspace.package]\nversion = \"0.9.0\"\n";
+        assert_eq!(workspace_version(manifest).unwrap(), "0.9.0");
     }
 
     #[test]
@@ -112,6 +171,41 @@ mod tests {
             "[package]\nversion = \"1.0.0\"\n\n[workspace.package]\nversion = \"0.9.0\"\n";
         let stamped = stamp_manifest(manifest, "2.0.0").unwrap();
         assert_eq!(stamped, manifest.replace("0.9.0", "2.0.0"));
+    }
+
+    #[test]
+    fn stamps_the_android_version_name() {
+        let properties = "sdrmm.abis=arm64-v8a\nsdrmmVersionName=0.0.0\nsdrmmVersionCode=1\n";
+        let stamped = stamp_properties(properties, "2.0.0").unwrap();
+        assert_eq!(stamped, properties.replace("0.0.0", "2.0.0"));
+    }
+
+    #[test]
+    fn rejects_android_properties_without_a_version_name() {
+        let error = stamp_properties("sdrmm.abis=arm64-v8a\n", "2.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("found 0"), "{error}");
+    }
+
+    #[test]
+    fn a_bad_properties_file_leaves_every_file_untouched() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let manifest = "[workspace.package]\nversion = \"0.9.0\"\n";
+        let files = [
+            ("Cargo.toml", manifest),
+            ("Cargo.lock", LOCK),
+            (ANDROID_PROPERTIES, "sdrmm.abis=arm64-v8a\n"),
+        ];
+        for (rel, text) in files {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create");
+            std::fs::write(path, text).expect("write");
+        }
+        assert!(set(root.path(), "2.0.0").is_err());
+        for (rel, text) in files {
+            assert_eq!(read(&root.path().join(rel)).expect("read"), text, "{rel}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
-import type { ChannelDescriptor, DecoderFamily } from "../../lib/types";
-import { FAMILIES } from "../palette";
+import type { ChannelDescriptor, DecoderFamily, FamilyEntry } from "../../lib/types";
+import { familiesOf, familyOf } from "../palette";
 
 export interface Protocol {
   kind: string;
@@ -24,13 +24,16 @@ export interface ProtocolPreset {
   choice: ProtocolChoice;
 }
 
-export function protocolGroups(types: readonly ChannelDescriptor[]): ProtocolGroup[] {
-  return (Object.keys(FAMILIES) as DecoderFamily[])
+export function protocolGroups(
+  families: readonly FamilyEntry[],
+  types: readonly ChannelDescriptor[],
+): ProtocolGroup[] {
+  return familiesOf(families, types)
     .map((family) => ({
-      family,
-      title: FAMILIES[family],
+      family: family.id,
+      title: family.title,
       protocols: types
-        .filter((type) => type.identifiable === true && (type.family ?? "utility") === family)
+        .filter((type) => type.identifiable === true && familyOf(type) === family.id)
         .map((type) => ({
           kind: type.type_id,
           label: type.name.replace(/\s*\(.*\)$/, ""),

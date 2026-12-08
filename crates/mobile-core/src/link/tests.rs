@@ -7,10 +7,12 @@ use std::{
 use futures::{SinkExt, StreamExt, future::BoxFuture};
 use sdrmm_wire::{
     about::{API_PROTOCOL, AboutResponse},
+    clock::ClockReply,
     frame::{RangeDopplerOwned, SpectrumFrame},
     fusion::DfFusionState,
     mission::{MissionAction, MissionActionResponse, MissionsResponse},
     phone::PhoneSelf,
+    position::{Attitude, PositionFix},
     radar::RadarUpdate,
     state::StateSnapshot,
     survey::SurveyGrid,
@@ -33,7 +35,10 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    socket::{Connection, DEAD_AFTER, PING_EVERY, POSE_GAP, TlsDialer, upgrade_request},
+    socket::{
+        CLOCK_EVERY, CLOCK_TRIES, CLOCK_WAIT, Connection, DEAD_AFTER, PING_EVERY, POSE_GAP,
+        TlsDialer, upgrade_request,
+    },
     *,
 };
 use crate::{
@@ -116,7 +121,8 @@ impl FakeDialer {
     }
 
     fn end(&self, error: DialError) {
-        if let Some(end) = lock(&self.ends).pop() {
+        let end = lock(&self.ends).pop();
+        if let Some(end) = end {
             let _ = end.send(error);
         }
     }
@@ -185,6 +191,7 @@ impl Rig {
         let (pose, pose_rx) = watch::channel(None);
         let (activity, activity_rx) = watch::channel(Activity::default());
         let wires = Wires {
+            clock: crate::clock::PhoneClock::system(),
             events: events.clone(),
             inbound: inbound_tx,
             sessions: sessions_tx,
@@ -568,6 +575,33 @@ async fn connect(
     (server, stop, run)
 }
 
+/// Everything the phone sent, with the time it took to come.
+async fn sent_by_phone(
+    server: &mut WebSocketStream<DuplexStream>,
+    wait: Duration,
+) -> Vec<(ClientCommand, Duration)> {
+    let mut out = Vec::new();
+    let started = Instant::now();
+    while let Ok(Some(Ok(message))) = tokio::time::timeout_at(started + wait, server.next()).await {
+        if let Message::Text(text) = message
+            && let Ok(command) = serde_json::from_str::<ClientCommand>(&text)
+        {
+            out.push((command, started.elapsed()));
+        }
+    }
+    out
+}
+
+/// The answer of a server whose clock runs `ahead_us` ahead of the phone's.
+fn clock_answer(sent_us: i64, ahead_us: i64) -> ServerEvent {
+    ServerEvent::ClockSync(ClockReply {
+        sent_us,
+        received_us: sent_us + ahead_us,
+        replied_us: sent_us + ahead_us,
+    })
+}
+
+/// What the phone sent besides asking the time, which a server on the phone's clock answers.
 async fn commands(
     server: &mut WebSocketStream<DuplexStream>,
     wait: Duration,
@@ -575,27 +609,32 @@ async fn commands(
     let mut out = Vec::new();
     let deadline = Instant::now() + wait;
     while let Ok(Some(Ok(message))) = tokio::time::timeout_at(deadline, server.next()).await {
-        if let Message::Text(text) = message
-            && let Ok(command) = serde_json::from_str::<ClientCommand>(&text)
-        {
-            out.push(command);
+        let Message::Text(text) = message else {
+            continue;
+        };
+        match serde_json::from_str::<ClientCommand>(&text) {
+            Ok(ClientCommand::SyncClock { sent_us }) => {
+                tell(server, &clock_answer(sent_us, 0)).await;
+            }
+            Ok(command) => out.push(command),
+            Err(_) => {}
         }
     }
     out
 }
 
-fn pose(seq: u32) -> Option<PoseOut> {
-    Some(PoseOut {
+fn pose(seq: u32) -> PoseOut {
+    PoseOut {
         fix: None,
         error: Some(format!("no GPS fix {seq}")),
-    })
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn offline_poses_are_not_queued_and_the_latest_is_sent_on_live() {
     let rig = Rig::new();
     for seq in 0..3 {
-        rig.pose.send_replace(pose(seq));
+        rig.pose.send_replace(Some(pose(seq)));
     }
     let (mut server, _stop, _run) = connect(&rig).await;
     let sent = commands(&mut server, Duration::from_millis(500)).await;
@@ -608,6 +647,87 @@ async fn offline_poses_are_not_queued_and_the_latest_is_sent_on_live() {
     );
 }
 
+const HOUR_US: i64 = 3_600_000_000;
+const FIX_US: i64 = 1_790_000_000_000_000;
+
+fn fixed() -> PoseOut {
+    let time = jiff::Timestamp::from_microsecond(FIX_US).expect("a valid instant");
+    PoseOut {
+        fix: Some(PositionFix {
+            latitude: 52.52,
+            longitude: 13.405,
+            altitude_m: None,
+            accuracy_m: Some(4.0),
+            speed_mps: None,
+            track_deg: None,
+            time: time.to_string(),
+            time_synced: false,
+            attitude: Attitude::default(),
+        }),
+        error: None,
+    }
+}
+
+fn fix_time_us(command: &ClientCommand) -> Option<i64> {
+    let ClientCommand::PublishPose { fix: Some(fix), .. } = command else {
+        return None;
+    };
+    let taken: jiff::Timestamp = fix.time.parse().ok()?;
+    Some(taken.as_microsecond())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pose_waits_for_the_servers_clock_and_goes_out_on_it() {
+    let rig = Rig::new();
+    rig.pose.send_replace(Some(fixed()));
+    let (mut server, _stop, _run) = connect(&rig).await;
+    let held = sent_by_phone(&mut server, CLOCK_WAIT / 2).await;
+    let [(ClientCommand::SyncClock { sent_us }, _)] = held.as_slice() else {
+        panic!("the phone asks the time and holds its pose: {held:?}");
+    };
+    tell(&mut server, &clock_answer(*sent_us, HOUR_US)).await;
+    let sent = sent_by_phone(&mut server, Duration::from_millis(100)).await;
+    let moved = sent.iter().find_map(|(command, _)| fix_time_us(command));
+    let late_us = moved.map(|us| FIX_US + HOUR_US - us);
+    assert!(
+        late_us.is_some_and(|late_us| (0..1_000_000).contains(&late_us)),
+        "the fix is stamped an hour on, less half the trip: {sent:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_without_a_clock_gets_the_phones_own_time_after_a_wait() {
+    let rig = Rig::new();
+    rig.pose.send_replace(Some(fixed()));
+    let (mut server, _stop, _run) = connect(&rig).await;
+    let sent = sent_by_phone(&mut server, CLOCK_EVERY * (CLOCK_TRIES + 2)).await;
+    let asked = sent
+        .iter()
+        .filter(|(command, _)| matches!(command, ClientCommand::SyncClock { .. }))
+        .count();
+    assert_eq!(asked, CLOCK_TRIES as usize, "{sent:?}");
+    let poses: Vec<(Option<i64>, Duration)> = sent
+        .iter()
+        .filter(|(command, _)| matches!(command, ClientCommand::PublishPose { .. }))
+        .map(|(command, at)| (fix_time_us(command), *at))
+        .collect();
+    assert_eq!(poses, [(Some(FIX_US), CLOCK_WAIT)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_another_question_is_not_taken() {
+    let rig = Rig::new();
+    rig.pose.send_replace(Some(fixed()));
+    let (mut server, _stop, _run) = connect(&rig).await;
+    tell(&mut server, &clock_answer(7, HOUR_US)).await;
+    let sent = sent_by_phone(&mut server, CLOCK_WAIT * 2).await;
+    let times: Vec<i64> = sent
+        .iter()
+        .filter_map(|(command, _)| fix_time_us(command))
+        .collect();
+    assert_eq!(times, [FIX_US]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn pose_publish_rate_is_bounded() {
     let rig = Rig::new();
@@ -615,7 +735,7 @@ async fn pose_publish_rate_is_bounded() {
     let pose_tx = rig.pose.clone();
     tokio::spawn(async move {
         for seq in 0..1_000 {
-            pose_tx.send_replace(pose(seq));
+            pose_tx.send_replace(Some(pose(seq)));
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     });
@@ -846,6 +966,7 @@ fn radar_frame() -> Vec<u8> {
     }
     .frame()
     .encode()
+    .expect("radar frame")
 }
 
 #[tokio::test(start_paused = true)]
@@ -863,7 +984,8 @@ async fn an_unknown_frame_kind_is_noticed_once() {
         floor_db: -90.0,
         bins: &[1, 2, 3],
     }
-    .encode();
+    .encode()
+    .expect("spectrum frame");
     let radar = radar_frame();
     for bytes in [spectrum.clone(), spectrum, radar.clone(), vec![9, 9]] {
         server.send(Message::binary(bytes)).await.expect("sent");
@@ -881,7 +1003,7 @@ struct WsStub {
 
 fn about() -> AboutResponse {
     AboutResponse {
-        name: "SDR--".to_owned(),
+        name: "SDRmm".to_owned(),
         version: "0.9.0".to_owned(),
         protocol: API_PROTOCOL,
         server_id: testing::SERVER_ID.to_owned(),

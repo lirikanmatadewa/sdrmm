@@ -6,7 +6,7 @@ use std::{
 use sdrmm_engine::{Engine, monitor::MonitorHandle};
 use sdrmm_wire::{
     DecodedRecord, DecoderEvent, DeviceSetStatus, EVENTS_PORT, EventOrigin, IQ_PORT, Keeps,
-    NodeBody, ProblemSource, ServerEvent, SpectrumMonitorNode, StateScope,
+    NodeBody, ProblemSource, ServerEvent, SpectrumMonitorNode, StateScope, Transmission,
 };
 use tokio::sync::{broadcast::error::RecvError, watch};
 
@@ -22,7 +22,7 @@ struct Binding {
 
 struct Active {
     binding: Binding,
-    _handle: MonitorHandle,
+    handle: MonitorHandle,
 }
 
 pub(crate) struct Watch {
@@ -123,40 +123,18 @@ fn reconcile(
     active: &mut HashMap<String, Active>,
 ) {
     let desired = desired(engine, resolved);
-    active.retain(|_, running| running._handle.is_active() && desired.contains(&running.binding));
-    for node in resolved.graph.nodes.iter().filter(|node| {
-        matches!(node.body, NodeBody::SpectrumMonitor(_))
-            && !desired.iter().any(|binding| binding.node == node.id)
-    }) {
-        problems.set(engine, ProblemSource::Monitor, &node.id, Vec::new());
-    }
-    for binding in desired {
-        if active.contains_key(&binding.node) {
-            continue;
-        }
-        let node = binding.node.clone();
-        match start(engine, calls, &binding) {
-            Ok(handle) => {
-                problems.set(engine, ProblemSource::Monitor, &node, Vec::new());
-                active.insert(
-                    node,
-                    Active {
-                        binding,
-                        _handle: handle,
-                    },
-                );
+    active.retain(|_, running| running.handle.is_active() && desired.contains(&running.binding));
+    problems.pass(engine, ProblemSource::Monitor, |refusals| {
+        for binding in desired {
+            if active.contains_key(&binding.node) {
+                continue;
             }
-            Err(error) => {
-                tracing::warn!(%error, node, "spectrum monitor could not start");
-                problems.set(
-                    engine,
-                    ProblemSource::Monitor,
-                    &node,
-                    vec![error.to_string()],
-                );
+            let node = binding.node.clone();
+            if let Some(handle) = refusals.outcome([&node], start(engine, calls, &binding)) {
+                active.insert(node, Active { binding, handle });
             }
         }
-    }
+    });
 }
 
 fn start(
@@ -176,8 +154,9 @@ fn start(
             let Some(engine) = weak.upgrade() else {
                 return;
             };
+            let transmission = output.event.read::<Transmission>();
             if !output.audio.is_empty()
-                && let DecoderEvent::Transmission(transmission) = &mut output.event
+                && let Some(mut transmission) = transmission.clone()
             {
                 let (audio, evicted) = calls.store_clip(&output.audio);
                 transmission.audio = Some(audio);
@@ -186,12 +165,11 @@ fn start(
                         "older audio evicted by the temporary buffer limit".to_owned()
                     });
                 }
+                output.event = DecoderEvent::of(&transmission);
             }
-            let at = match &output.event {
-                DecoderEvent::Transmission(t) => t.ended_at.clone(),
-                _ => None,
-            }
-            .unwrap_or_else(|| format!("{:.9}", jiff::Timestamp::now()));
+            let at = transmission
+                .and_then(|t| t.ended_at)
+                .unwrap_or_else(|| format!("{:.9}", jiff::Timestamp::now()));
             engine.publish_decoded(DecodedRecord {
                 origin: Some(EventOrigin {
                     node: origin.clone(),
@@ -212,6 +190,8 @@ fn start(
 
 #[cfg(test)]
 mod tests {
+    use sdrmm_wire::DeviceBackend;
+
     use sdrmm_device::DeviceRegistry;
     use sdrmm_wire::{DeviceRef, PatchEdge, PatchNode, PortRef, Position, WorkspaceSnapshot};
 
@@ -279,7 +259,7 @@ mod tests {
             .map(|node| &mut node.body)
         {
             device.device = Some(DeviceRef {
-                backend: "virtual".to_owned(),
+                backend: DeviceBackend::VIRTUAL,
                 serial: None,
                 key: Some("band".to_owned()),
             });

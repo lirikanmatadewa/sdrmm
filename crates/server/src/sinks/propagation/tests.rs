@@ -1,4 +1,5 @@
-use sdrmm_wire::{DecoderEvent, EventOrigin, WsjtMessage};
+use sdrmm_channels::WsjtMessage;
+use sdrmm_wire::{DecoderEvent, EventOrigin};
 
 use super::*;
 
@@ -46,13 +47,17 @@ fn ft8(text: &str) -> DecodedRecord {
         channel: 0,
         at: "2026-08-16T12:00:00Z".to_owned(),
         freq_hz: 14_074_000.0,
-        event: DecoderEvent::Ft8(WsjtMessage {
-            text: text.to_owned(),
-            snr_db: -12.0,
-            audio_hz: 1_500.0,
-            time_offset_s: 0.0,
-            hard_errors: 0,
-        }),
+        event: DecoderEvent::tagged(
+            sdrmm_wire::EventKind::named("ft8"),
+            &WsjtMessage {
+                text: text.to_owned(),
+                snr_db: -12.0,
+                audio_hz: 1_500.0,
+                time_offset_s: 0.0,
+                hard_errors: 0,
+                slot: None,
+            },
+        ),
         sinks: Vec::new(),
         view: None,
         callsign: None,
@@ -157,6 +162,23 @@ fn reflection_points_gather_into_their_square() {
     assert!((busiest.best_freq_hz - 21_074_000.0).abs() < 1e-6);
     assert_eq!(busiest.measured_muf3000_mhz, Some(24.0));
     assert!((busiest.weight - 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_station_sits_in_its_own_square_not_at_the_reflection_point() {
+    let amsterdam = at(52.4, 4.9);
+    let mut rome = heard("rome");
+    rome.grid = "JN61".to_owned();
+    rome.from = grid_lat_lon("JN61").unwrap();
+    let seen = observe(&rome, amsterdam, 300.0);
+
+    let heard_at = stations(std::slice::from_ref(&seen), 30, NOW);
+    let reflected = cells(&[seen], 30, NOW);
+
+    assert_eq!(heard_at.len(), 1);
+    assert_eq!(heard_at[0].key, "JN61");
+    assert_eq!(heard_at[0].decodes, 1);
+    assert_ne!(reflected[0].key, "JN61");
 }
 
 #[test]

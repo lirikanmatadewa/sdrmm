@@ -1,3 +1,10 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{HzRange, KindSpec, Modulation, SettingField, SignalSignature, SignalTrial};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 mod bits;
 pub(crate) mod burst;
 mod cell;
@@ -7,6 +14,54 @@ pub(crate) mod demod;
 mod llc;
 mod mac;
 mod sds;
+const TETRA_BANDS: &[HzRange] = &[
+    HzRange::mhz(380.0, 400.0),
+    HzRange::mhz(410.0, 430.0),
+    HzRange::mhz(450.0, 470.0),
+    HzRange::mhz(870.0, 876.0),
+    HzRange::mhz(915.0, 921.0),
+];
+
+fn tetra_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "TETRA",
+            &[Modulation::Psk4],
+            HzRange::new(18_000.0, 30_000.0),
+            "18 ksym/s pi/4-DQPSK in a 25 kHz channel on a TETRA band",
+        )
+        .symbol_rate(HzRange::about(SYMBOL_RATE, 0.03))
+        .on(TETRA_BANDS),
+    ]
+}
+
+fn tetra_trial() -> SignalTrial {
+    SignalTrial::proven_by(EventKind::DV)
+}
+
+pub(crate) fn tetra_decoder() -> Native<TetraParams> {
+    let decoder = Native::new::<TetraChannel>(|_| occupied_band())
+        .filter(|_| Ok(channel_filter()))
+        .signatures(tetra_signatures)
+        .trial(tetra_trial)
+        .form(tetra_form)
+        .kinds(tetra_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn tetra_form() -> Vec<SettingField> {
+    Vec::new()
+}
+
+fn tetra_kinds() -> Vec<KindSpec> {
+    vec![]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 mod upper;
@@ -14,18 +69,18 @@ mod upper;
 use std::{f64::consts::FRAC_PI_4, sync::LazyLock};
 
 use num_complex::Complex;
-use sdrmm_dsp::{Decimator, design_lowpass};
 use sdrmm_modem::constellation::{Constellation, tables};
 use sdrmm_wire::{
-    CallGate, ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily,
-    DvFrame, EventKind, TetraParams,
+    CallGate, ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, DvFrame, EventKind,
 };
 
 use self::{
     cell::Receiver,
     demod::{Demod, Dibit, INPUT_RATE_HZ, SYMBOL_RATE},
 };
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
+};
 
 pub(crate) const BANDWIDTH_HZ: f64 = 25_000.0;
 const OCCUPIED_HZ: f64 = 24_300.0;
@@ -35,14 +90,18 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "tetra".to_owned(),
     name: "TETRA".to_owned(),
     summary: "TETRA downlink control and calls".to_owned(),
-    family: DecoderFamily::DigitalVoice,
+    family: DecoderFamily::DIGITAL_VOICE,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: BANDWIDTH_HZ,
     input_rate_hz: INPUT_RATE_HZ,
     has_audio: false,
-    emits: vec![EventKind::Dv],
+    emits: vec![EventKind::DV],
     calls: Some(CallGate::Frames),
     ..ChannelDescriptor::default()
 });
+
+/// Room for the frames one block reports, held from the start.
+const FRAMES_ROOM: usize = 64;
 
 pub struct TetraChannel {
     demod: Demod,
@@ -53,53 +112,47 @@ pub struct TetraChannel {
     constellation: Option<Constellation>,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&TetraParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Tetra(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "tetra channel got {} params",
-            other.type_id()
-        ))),
-    }
+fn params(settings: &ChannelSettings) -> Result<TetraParams, ChannelError> {
+    settings
+        .params
+        .parse()
+        .map_err(ChannelError::InvalidSettings)
 }
 
 pub(crate) fn occupied_band() -> (f64, f64) {
     (-OCCUPIED_HZ / 2.0, OCCUPIED_HZ / 2.0)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(FILTER_TAPS, BANDWIDTH_HZ / 2.0 / INPUT_RATE_HZ),
-        1,
-    ))
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::lowpass(FILTER_TAPS, BANDWIDTH_HZ / 2.0)
 }
 
-impl ChannelRx for TetraChannel {
+impl NativeChannel for TetraChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         params(&settings)?;
         Ok(Self {
-            demod: Demod::new(),
+            demod: Demod::new().holding(ctx.largest_block),
             receiver: Receiver::new(),
-            dibits: Vec::new(),
-            symbols: Vec::new(),
-            frames: Vec::new(),
+            dibits: ctx.block(),
+            symbols: ctx.block(),
+            frames: Vec::with_capacity(FRAMES_ROOM),
             constellation: tables::psk_rotated(4, FRAC_PI_4).ok(),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for TetraChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         params(&settings)?;
         Ok(())
-    }
-
-    fn retuned(&mut self) {
-        self.demod.reset();
-        self.receiver.reset();
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
@@ -110,17 +163,17 @@ impl ChannelRx for TetraChannel {
             self.receiver
                 .push(dibit.first, dibit.second, &mut self.frames);
         }
+        out.book(&mut self.receiver.lost);
         out.events
-            .extend(self.frames.drain(..).map(DecoderEvent::Dv));
-    }
-
-    fn rejected(&self) -> u32 {
-        self.receiver.rejected()
+            .extend(self.frames.drain(..).map(|frame| DecoderEvent::of(&frame)));
     }
 }
 
 impl TetraChannel {
     fn tap(&mut self, out: &mut ChannelOutputs) {
+        if !out.symbols.wanted() {
+            return;
+        }
         let Some(table) = &self.constellation else {
             return;
         };

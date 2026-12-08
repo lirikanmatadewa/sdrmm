@@ -3,7 +3,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use num_complex::Complex;
 use sdrmm_dsp::fast_arg;
 
-use super::taps::{Fir, lowpass_taps};
+use sdrmm_dsp::{Decimator, design_lowpass_blackman_harris};
 
 const FREQ_ALPHA: f32 = 0.0004;
 const TIMING_GAIN: f64 = 0.1;
@@ -13,7 +13,7 @@ const LOWPASS_TAPS: usize = 101;
 
 pub(super) struct CoherentMskDemod {
     samples_per_bit: f64,
-    lowpass: Fir,
+    lowpass: Decimator,
     filtered: Vec<Complex<f32>>,
     bit_samples: Vec<Complex<f32>>,
     theta: f32,
@@ -23,6 +23,7 @@ pub(super) struct CoherentMskDemod {
     timing: f64,
     magnitude: f32,
     have_previous: bool,
+    raw: Vec<f32>,
 }
 
 impl CoherentMskDemod {
@@ -30,7 +31,10 @@ impl CoherentMskDemod {
         let samples_per_bit = channel_rate / bit_rate;
         Self {
             samples_per_bit,
-            lowpass: Fir::new(lowpass_taps(0.6 * bit_rate / channel_rate, LOWPASS_TAPS), 1),
+            lowpass: Decimator::new(
+                &design_lowpass_blackman_harris(LOWPASS_TAPS, 0.6 * bit_rate / channel_rate),
+                1,
+            ),
             filtered: Vec::new(),
             bit_samples: Vec::with_capacity(samples_per_bit.ceil() as usize + 2),
             theta: 0.0,
@@ -40,7 +44,13 @@ impl CoherentMskDemod {
             timing: 0.0,
             magnitude: 1e-3,
             have_previous: false,
+            raw: Vec::new(),
         }
+    }
+
+    /// The last block's matched-filter margin per bit, before any level control.
+    pub(super) fn raw(&self) -> &[f32] {
+        &self.raw
     }
 
     fn decide_bit(&mut self) -> (f32, u8) {
@@ -65,6 +75,7 @@ impl CoherentMskDemod {
             self.theta += TAU;
         }
         let margin = plus.re - minus.re;
+        self.raw.push(margin);
         self.magnitude += MAG_ALPHA * (margin.abs() - self.magnitude);
         self.bit_samples.clear();
         ((margin / self.magnitude.max(1e-9)).clamp(-1.0, 1.0), bit)
@@ -89,7 +100,21 @@ impl CoherentMskDemod {
         self.have_previous = true;
     }
 
+    pub(super) fn reset(&mut self) {
+        self.lowpass.reset();
+        self.filtered.clear();
+        self.bit_samples.clear();
+        self.theta = 0.0;
+        self.freq_offset = 0.0;
+        self.previous_sample = Complex::new(0.0, 0.0);
+        self.previous_discriminator = 0.0;
+        self.timing = 0.0;
+        self.magnitude = 1e-3;
+        self.have_previous = false;
+    }
+
     pub(super) fn process(&mut self, input: &[Complex<f32>], out: &mut Vec<(f32, u8)>) {
+        self.raw.clear();
         self.filtered.clear();
         self.lowpass.process(input, &mut self.filtered);
         for index in 0..self.filtered.len() {
@@ -108,26 +133,12 @@ impl CoherentMskDemod {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inmarsat_aero::{decoder::CHANNEL_RATE, demod::MskDemod, modulate::modulate};
+    use crate::inmarsat_aero::{
+        decoder::CHANNEL_RATE, demod::MskDemod, modulate::modulate, tests::add_es_n0_noise,
+    };
+    use sdrmm_modem_test_support::ber::rng::Rng;
 
     const BIT_RATE: f64 = 1200.0;
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn next_u64(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn gauss(&mut self) -> f32 {
-            let u1 = ((self.next_u64() >> 11) as f32 / (1u64 << 53) as f32).max(1e-12);
-            let u2 = (self.next_u64() >> 11) as f32 / (1u64 << 53) as f32;
-            (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
-        }
-    }
 
     fn align_ber(sent: &[u8], received: &[(f32, u8)]) -> f64 {
         let hard: Vec<u8> = received.iter().map(|&(_, bit)| bit).collect();
@@ -148,14 +159,10 @@ mod tests {
     }
 
     fn measure_ber(ebn0_db: f64, coherent: bool, seed: u64) -> f64 {
-        let mut rng = Rng(seed);
-        let bits: Vec<u8> = (0..20_000).map(|_| (rng.next_u64() & 1) as u8).collect();
-        let signal = modulate(&bits, BIT_RATE, CHANNEL_RATE, 0.0, 1.0);
-        let sigma = ((CHANNEL_RATE / BIT_RATE / 10f64.powf(ebn0_db / 10.0)) / 2.0).sqrt() as f32;
-        let noisy: Vec<Complex<f32>> = signal
-            .iter()
-            .map(|&sample| sample + Complex::new(rng.gauss() * sigma, rng.gauss() * sigma))
-            .collect();
+        let mut rng = Rng::new(seed);
+        let bits: Vec<u8> = (0..20_000).map(|_| (rng.next_u64() >> 63) as u8).collect();
+        let mut noisy = modulate(&bits, BIT_RATE, CHANNEL_RATE, 0.0, 1.0);
+        add_es_n0_noise(&mut noisy, 1.0, CHANNEL_RATE / BIT_RATE, ebn0_db, seed);
         let mut out = Vec::new();
         if coherent {
             CoherentMskDemod::new(CHANNEL_RATE, BIT_RATE).process(&noisy, &mut out);

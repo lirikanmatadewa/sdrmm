@@ -5,7 +5,9 @@ use std::{
 };
 
 use sdrmm_device::{DeviceDriver, DeviceError, RxSink, SdrDevice, check_stream_settings};
-use sdrmm_wire::{Capabilities, DeviceInfo, DeviceSettings};
+use sdrmm_wire::{
+    Capabilities, CheckStatus, DeviceBackend, DeviceInfo, DeviceSettings, DoctorCheck,
+};
 
 mod api;
 mod caps;
@@ -15,9 +17,30 @@ mod settings;
 pub use api::{Cr8Api, DevHandle, library_candidates, load_error, shared};
 pub use caps::{CLOCK_EXTERNAL, CLOCK_INTERNAL, CLOCK_SETTING, capabilities, profile};
 
-pub const DRIVER_ID: &str = "cr8";
+pub const DRIVER_ID: DeviceBackend = DeviceBackend::CR8;
 
 const BUFFER_SAMPLES: usize = 65_536;
+
+#[must_use]
+pub fn health(error: Option<String>) -> DoctorCheck {
+    DoctorCheck {
+        id: "cr8.library".to_string(),
+        name: "Dragon Labs CR-8 SDK".to_string(),
+        status: if error.is_none() {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        hint: error.is_some().then(|| {
+            "The CR-8 needs its vendor library, which ships with the receiver and is not part of \
+             this package. Put libdlcr where the loader can find it, or point \
+             SDRMM_DLCR_LIBRARY at it. Nothing else is affected, only CR-8 receivers stay \
+             invisible."
+                .to_string()
+        }),
+        detail: error.unwrap_or_else(|| "loaded".to_string()),
+    }
+}
 
 pub struct Cr8Driver {
     api: Option<Arc<dyn Cr8Api>>,
@@ -50,7 +73,7 @@ impl Cr8Driver {
 
 fn info(serial: &str) -> DeviceInfo {
     DeviceInfo {
-        driver: DRIVER_ID.to_owned(),
+        driver: DRIVER_ID,
         key: serial.to_owned(),
         label: format!("Dragon Labs CR-8 {serial}"),
         serial: Some(serial.to_owned()),
@@ -59,8 +82,16 @@ fn info(serial: &str) -> DeviceInfo {
 }
 
 impl DeviceDriver for Cr8Driver {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         DRIVER_ID
+    }
+
+    fn spec(&self) -> sdrmm_wire::BackendSpec {
+        sdrmm_wire::BackendSpec::new(DRIVER_ID, "CR-8", sdrmm_wire::BackendReach::Local)
+    }
+
+    fn health(&self) -> Option<DoctorCheck> {
+        Some(health(load_error()))
     }
 
     fn probe(&self) -> Vec<DeviceInfo> {
@@ -184,8 +215,7 @@ impl SdrDevice for Cr8Device {
         for step in &plan {
             step.run(self.api.as_ref(), self.handle)?;
         }
-        self.settings.merge_from(settings);
-        self.settings.sample_rate = Some(ffi::SAMPLE_RATE_HZ);
+        self.settings = settings::next(&self.settings, settings, &self.capabilities);
         Ok(())
     }
 
@@ -207,6 +237,9 @@ impl SdrDevice for Cr8Device {
         let started = self.api.start(self.handle, BUFFER_SAMPLES, deliver, ctx);
         if started.is_err() {
             self.lanes = None;
+            if let Err(error) = self.api.disable(self.handle, ffi::CHAN_ALL) {
+                tracing::warn!(%error, "the CR-8 kept its channels enabled");
+            }
         }
         started
     }
@@ -268,6 +301,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         path: PathBuf,
         refuse_stop: AtomicBool,
+        refuse_start: AtomicBool,
         ctx: AtomicUsize,
     }
 
@@ -322,6 +356,9 @@ mod tests {
         ) -> Result<(), DeviceError> {
             self.ctx.store(ctx as usize, Ordering::SeqCst);
             self.note(format!("start {buffer}"));
+            if self.refuse_start.load(Ordering::SeqCst) {
+                return Err(DeviceError::Io("the receiver would not start".to_owned()));
+            }
             Ok(())
         }
 
@@ -428,7 +465,7 @@ mod tests {
     fn a_radio_that_is_not_plugged_in_is_refused_by_name() {
         let driver = Cr8Driver::with_api(recorder(&["DL0001"]));
         let missing = DeviceInfo {
-            driver: DRIVER_ID.to_owned(),
+            driver: DRIVER_ID,
             key: "DL9999".to_owned(),
             label: String::new(),
             serial: None,
@@ -459,6 +496,46 @@ mod tests {
                 freq_hz: 433.92e6
             }]
         );
+    }
+
+    #[test]
+    fn a_tuning_the_radio_cannot_reach_never_becomes_a_call() {
+        let capabilities = capabilities();
+        for hz in [
+            10e9,
+            1.0,
+            f64::NAN,
+            f64::INFINITY,
+            caps::MIN_FREQ_HZ - 1.0,
+            caps::MAX_FREQ_HZ + 1.0,
+        ] {
+            let refused = plan(
+                &DeviceSettings {
+                    center_hz: Some(hz),
+                    ..DeviceSettings::default()
+                },
+                &DeviceSettings::default(),
+                &capabilities,
+            );
+            assert!(
+                matches!(refused, Err(DeviceError::Unsupported(_))),
+                "{hz} must not reach the radio, got {refused:?}"
+            );
+        }
+        for hz in [caps::MIN_FREQ_HZ, 433.92e6, caps::MAX_FREQ_HZ] {
+            assert!(
+                plan(
+                    &DeviceSettings {
+                        center_hz: Some(hz),
+                        ..DeviceSettings::default()
+                    },
+                    &DeviceSettings::default(),
+                    &capabilities,
+                )
+                .is_ok(),
+                "{hz}"
+            );
+        }
     }
 
     #[test]
@@ -614,6 +691,48 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_fails_gives_the_channels_back() {
+        let api = recorder(&["DL0001"]);
+        api.refuse_start.store(true, Ordering::SeqCst);
+        let mut device = Cr8Device::new(api.clone(), DevHandle(std::ptr::dangling_mut()));
+        let sinks = (0..8).map(|_| RxSink::new(|_, _| {})).collect();
+        assert!(device.rx_start(sinks).is_err());
+        assert!(device.lanes.is_none());
+        assert_eq!(
+            api.calls(),
+            vec![
+                "enable 0xff".to_owned(),
+                format!("start {BUFFER_SAMPLES}"),
+                "disable 0xff".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_settings_report_each_gain_as_the_stage_took_it() {
+        let mut device = Cr8Device::new(recorder(&["DL0001"]), DevHandle(std::ptr::dangling_mut()));
+        device
+            .apply(&DeviceSettings {
+                gains: vec![GainValue::new(GainKind::Lna, 7.4)],
+                streams: vec![StreamSettings {
+                    stream: 2,
+                    gains: vec![GainValue::new(GainKind::Vga, 40.0)],
+                    ..StreamSettings::default()
+                }],
+                ..DeviceSettings::default()
+            })
+            .expect("gains");
+        let settings = device.settings();
+        assert_eq!(settings.gains, vec![GainValue::new(GainKind::Lna, 7.0)]);
+        assert_eq!(
+            settings.streams[0].gains,
+            vec![GainValue::new(GainKind::Vga, 15.0)],
+            "VGA tops out at 15"
+        );
+        assert_eq!(settings.sample_rate, Some(ffi::SAMPLE_RATE_HZ));
+    }
+
+    #[test]
     fn the_wrong_number_of_sinks_is_refused_by_count() {
         let mut device = Cr8Device::new(recorder(&["DL0001"]), DevHandle(std::ptr::dangling_mut()));
         let Err(DeviceError::Unsupported(message)) = device.rx_start(vec![RxSink::new(|_, _| {})])
@@ -643,10 +762,8 @@ mod tests {
 
         let mut buffers: Vec<Vec<ffi::Complex>> =
             (0..8).map(|_| vec![ffi::Complex::default(); 4]).collect();
-        let mut pointers: Vec<*mut ffi::Complex> = buffers
-            .iter_mut()
-            .map(|buffer| buffer.as_mut_ptr())
-            .collect();
+        let mut pointers: Vec<*mut ffi::Complex> =
+            buffers.iter_mut().map(std::vec::Vec::as_mut_ptr).collect();
         unsafe { deliver(pointers.as_mut_ptr(), 4, 0, ctx) };
         unsafe { deliver(pointers.as_mut_ptr(), 4, 100, ctx) };
 
@@ -673,7 +790,7 @@ mod tests {
         let mut data: Vec<Vec<ffi::Complex>> = (0..8)
             .map(|_| vec![ffi::Complex::default(); count])
             .collect();
-        let pointers = data.iter_mut().map(|buffer| buffer.as_mut_ptr()).collect();
+        let pointers = data.iter_mut().map(std::vec::Vec::as_mut_ptr).collect();
         Buffers {
             _data: data,
             pointers,
@@ -910,6 +1027,41 @@ mod tests {
                 },
                 "bias tee",
             ),
+            (
+                DeviceSettings {
+                    ppm: Some(1.0),
+                    ..DeviceSettings::default()
+                },
+                "ppm",
+            ),
+            (
+                DeviceSettings {
+                    antenna: Some("RX2".to_owned()),
+                    ..DeviceSettings::default()
+                },
+                "antenna",
+            ),
+            (
+                DeviceSettings {
+                    streams: vec![StreamSettings {
+                        stream: 1,
+                        tuning: Some(sdrmm_wire::Tuning::Manual),
+                        ..StreamSettings::default()
+                    }],
+                    ..DeviceSettings::default()
+                },
+                "tuning per channel",
+            ),
+            (
+                DeviceSettings {
+                    extra: vec![ExtraValue {
+                        name: "dither".to_owned(),
+                        value: serde_json::Value::Bool(true),
+                    }],
+                    ..DeviceSettings::default()
+                },
+                "dither",
+            ),
         ] {
             let Err(DeviceError::Unsupported(message)) =
                 plan(&delta, &DeviceSettings::default(), &capabilities)
@@ -925,5 +1077,19 @@ mod tests {
         assert_eq!(channel_mask(0), 0b1);
         assert_eq!(channel_mask(7), 0b1000_0000);
         assert_eq!(channel_mask(8), 0, "there is no ninth channel");
+    }
+
+    #[test]
+    fn a_missing_library_warns_and_says_where_it_comes_from() {
+        let check = health(Some("libdlcr.so could not be loaded".to_string()));
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("libdlcr"));
+        assert!(
+            check
+                .hint
+                .unwrap_or_default()
+                .contains("SDRMM_DLCR_LIBRARY")
+        );
+        assert_eq!(health(None).status, CheckStatus::Ok);
     }
 }

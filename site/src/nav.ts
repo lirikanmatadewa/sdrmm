@@ -10,20 +10,18 @@ export interface LinkGroup {
   links: Link[];
 }
 
-export const APP = "https://app.sdrmm.com";
 export const DISCORD = "https://discord.gg/dYaRyGwBNw";
 export const DOWNLOAD: Link = { label: "Download", href: "/download" };
-export const REMOTE: Link = { label: "Remote access", href: "/remote" };
 export const BENCHMARKS: Link = { label: "Benchmarks", href: "/benchmarks" };
+export const MODES: Link = { label: "Modes", href: "/modes" };
 export const BUSINESS: Link = { label: "Business", href: "/business" };
 export const CONTACT = `${BUSINESS.href}#contact`;
-export const SIGN_IN: Link = { label: "Sign in", href: APP };
 
 export const PRIMARY: Link[] = [
   { label: "Docs", href: "/docs/" },
-  { label: "Hardware", href: "/docs/hardware" },
+  MODES,
+  { label: "Hardware", href: "/docs/radios" },
   BENCHMARKS,
-  REMOTE,
   BUSINESS,
 ];
 
@@ -38,16 +36,17 @@ export const FOOTER: LinkGroup[] = [
     links: [
       DOWNLOAD,
       { label: "Docs", href: "/docs/" },
-      { label: "First receiver", href: "/docs/getting-started/first-receiver" },
-      { label: "Troubleshooting", href: "/docs/troubleshooting" },
-      { label: "Build from source", href: "/docs/development/building" },
+      MODES,
+      { label: "First receiver", href: "/docs/start/first-receiver" },
+      { label: "Troubleshooting", href: "/docs/reference/troubleshooting" },
+      { label: "Build from source", href: "/docs/develop/building" },
       BENCHMARKS,
       { label: "Changelog", href: "/changelog" },
     ],
   },
   {
     title: "Services",
-    links: [REMOTE, { label: "Sign in to app.sdrmm.com", href: APP }, BUSINESS],
+    links: [BUSINESS],
   },
   { title: "Community", links: COMMUNITY },
 ];
@@ -62,5 +61,23 @@ function page(path: string): string {
 }
 
 export function isCurrent(href: string, pathname: string): boolean {
-  return href.startsWith("/") && page(href) === page(pathname);
+  if (!href.startsWith("/")) {
+    return false;
+  }
+  const target = page(href);
+  const current = page(pathname);
+  if (target === current) {
+    return true;
+  }
+  if (target === "/docs/radios") {
+    return current.startsWith("/docs/radios/");
+  }
+  if (target === "/docs") {
+    return (
+      current.startsWith("/docs/") &&
+      current !== "/docs/radios" &&
+      !current.startsWith("/docs/radios/")
+    );
+  }
+  return false;
 }

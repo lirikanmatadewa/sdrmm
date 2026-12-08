@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    ApiError, AppError, AppState, Body, CapturedImagesQuery, CapturedImagesResponse, IntoResponse,
+    Json, Path, Query, Response, State, header,
+};
 
 #[utoipa::path(
     get, path = "/api/calls/{id}/audio",
@@ -42,7 +45,9 @@ pub(super) async fn list_images(
     Query(query): Query<CapturedImagesQuery>,
 ) -> Json<CapturedImagesResponse> {
     Json(CapturedImagesResponse {
-        images: state.images.list(&query.sink),
+        images: state
+            .images
+            .list(&query.sink, state.resolved.current().patch.workspace),
     })
 }
 

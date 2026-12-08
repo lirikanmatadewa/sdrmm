@@ -1,6 +1,9 @@
 use num_complex::Complex;
 
-use super::ldpc::{NORMAL, Rate, SHORT};
+use sdrmm_modem::constellation::tables::{
+    APSK16_LABELS, APSK16_STEP_RAD, APSK32_LABELS, APSK32_STEP_RAD,
+};
+use sdrmm_modem::dvb::ldpc::{NORMAL, Rate, SHORT};
 
 pub const MAX_POINTS: usize = 256;
 
@@ -118,7 +121,11 @@ impl ModCod {
     #[cfg(any(test, feature = "synth"))]
     pub fn find_for_frame(modulation: Modulation, rate: Rate, short: bool) -> Option<Self> {
         Self::find(modulation, rate)
-            .filter(|mode| mode.rate.information(super::ldpc::Frame::of(short)) > 0)
+            .filter(|mode| {
+                mode.rate
+                    .information(sdrmm_modem::dvb::ldpc::Frame::of(short))
+                    > 0
+            })
             .or_else(|| {
                 (132..=248)
                     .filter_map(super::s2x::mode)
@@ -130,14 +137,14 @@ impl ModCod {
     }
 
     #[must_use]
-    pub const fn length(self, short: bool) -> usize {
+    pub const fn length(short: bool) -> usize {
         if short { SHORT } else { NORMAL }
     }
 
     #[must_use]
     pub fn symbols(self, short: bool) -> usize {
         let width = self.modulation.bits();
-        self.length(short).div_ceil(width).div_ceil(90) * 90
+        Self::length(short).div_ceil(width).div_ceil(90) * 90
     }
 
     #[must_use]
@@ -191,38 +198,25 @@ pub fn interleave(coded: &[bool], modulation: Modulation, rate: Rate) -> Vec<boo
     out
 }
 
-#[must_use]
-pub fn deinterleave(llrs: &[f32], modulation: Modulation, rate: Rate) -> Vec<f32> {
+/// Undoes the column interleaver into `out`, reusing its storage frame after frame.
+pub fn deinterleave(llrs: &[f32], modulation: Modulation, rate: Rate, out: &mut Vec<f32>) {
+    out.clear();
     let order = column_order(modulation, rate);
     if order.is_empty() {
-        return llrs.to_vec();
+        out.extend_from_slice(llrs);
+        return;
     }
     let rows = llrs.len() / order.len();
-    let mut out = vec![0.0; llrs.len()];
+    out.resize(llrs.len(), 0.0);
     for row in 0..rows {
         for (position, &column) in order.iter().enumerate() {
             out[column * rows + row] = llrs[row * order.len() + position];
         }
     }
-    out
 }
 
 const QPSK_PHASES: [f32; 4] = [1.0, 7.0, 3.0, 5.0];
 const PSK8_PHASES: [f32; 8] = [1.0, 0.0, 4.0, 5.0, 2.0, 7.0, 3.0, 6.0];
-
-const APSK16_ANGLES: [f32; 16] = [
-    3.0, -3.0, 9.0, -9.0, 1.0, -1.0, 11.0, -11.0, 5.0, -5.0, 7.0, -7.0, 3.0, -3.0, 9.0, -9.0,
-];
-const APSK16_RINGS: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0];
-
-const APSK32_ANGLES: [f32; 32] = [
-    6.0, 10.0, -6.0, -10.0, 18.0, 14.0, -18.0, -14.0, 3.0, 9.0, -6.0, -12.0, 18.0, 12.0, -21.0,
-    -15.0, 2.0, 6.0, -2.0, -6.0, 22.0, 18.0, -22.0, -18.0, 0.0, 6.0, -3.0, -9.0, 21.0, 15.0, 24.0,
-    -18.0,
-];
-const APSK32_RINGS: [u8; 32] = [
-    1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 1, 0, 1, 0, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2,
-];
 
 fn apsk16_radii(rate: Rate) -> [f32; 2] {
     let gamma = match rate {
@@ -252,6 +246,13 @@ fn apsk32_radii(rate: Rate) -> [f32; 3] {
     let mid = inner * middle;
     let scale = (8.0 / (inner * inner + 3.0 * mid * mid + 4.0 * far * far)).sqrt();
     [inner * scale, mid * scale, far * scale]
+}
+
+/// Puts each label of an EN 302 307-1 APSK at its ring and angle.
+fn place_apsk(points: &mut [Complex<f32>], radii: &[f32], labels: &[(usize, f64)], step_rad: f64) {
+    for (slot, &(ring, steps)) in points.iter_mut().zip(labels) {
+        *slot = Complex::from_polar(radii[ring], (steps * step_rad) as f32);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -298,22 +299,20 @@ impl Constellation {
                 }
             }
             Modulation::Apsk16 => {
-                let radii = apsk16_radii(rate);
-                for (label, slot) in points.iter_mut().take(16).enumerate() {
-                    *slot = Complex::from_polar(
-                        radii[usize::from(APSK16_RINGS[label])],
-                        APSK16_ANGLES[label] * std::f32::consts::PI / 12.0,
-                    );
-                }
+                place_apsk(
+                    &mut points,
+                    &apsk16_radii(rate),
+                    &APSK16_LABELS,
+                    APSK16_STEP_RAD,
+                );
             }
             Modulation::Apsk32 => {
-                let radii = apsk32_radii(rate);
-                for (label, slot) in points.iter_mut().take(32).enumerate() {
-                    *slot = Complex::from_polar(
-                        radii[usize::from(APSK32_RINGS[label])],
-                        APSK32_ANGLES[label] * std::f32::consts::PI / 24.0,
-                    );
-                }
+                place_apsk(
+                    &mut points,
+                    &apsk32_radii(rate),
+                    &APSK32_LABELS,
+                    APSK32_STEP_RAD,
+                );
             }
         }
         Self { points, bits }
@@ -333,6 +332,19 @@ impl Constellation {
     pub fn point(&self, label: usize) -> Complex<f32> {
         self.points[label & (self.count() - 1)]
     }
+
+    /// The fourth moment of the points over their squared second: 1 for any PSK.
+    #[must_use]
+    pub fn kurtosis(&self) -> f32 {
+        let points = &self.points[..self.count()];
+        let second: f32 = points.iter().map(Complex::norm_sqr).sum();
+        let fourth: f32 = points.iter().map(|point| point.norm_sqr().powi(2)).sum();
+        if second > 0.0 {
+            fourth * points.len() as f32 / (second * second)
+        } else {
+            1.0
+        }
+    }
 }
 
 #[cfg(any(test, feature = "synth"))]
@@ -346,20 +358,27 @@ pub fn modulate(bits: &[bool], constellation: &Constellation, out: &mut Vec<Comp
     }
 }
 
+/// Appends one max-log soft bit per coded bit of `symbols` scaled by `gain`, positive for a 0
+/// and a true log-likelihood ratio once divided by the noise power. Returns the mean squared
+/// distance of the scaled symbols to their nearest points.
 pub fn demodulate(
     symbols: &[Complex<f32>],
     constellation: &Constellation,
-    noise: f32,
+    gain: f32,
     out: &mut Vec<f32>,
-) {
+) -> f32 {
     let width = constellation.bits();
     let count = constellation.count();
-    let scale = 1.0 / noise.max(1e-6);
     let mut metrics = [f32::NEG_INFINITY; MAX_POINTS];
+    let mut error = 0.0f64;
     for &symbol in symbols {
+        let symbol = symbol * gain;
+        let mut nearest = f32::NEG_INFINITY;
         for (label, metric) in metrics.iter_mut().take(count).enumerate() {
-            *metric = -(symbol - constellation.point(label)).norm_sqr() * scale;
+            *metric = -(symbol - constellation.point(label)).norm_sqr();
+            nearest = nearest.max(*metric);
         }
+        error -= f64::from(nearest);
         for bit in 0..width {
             let mut zero = f32::NEG_INFINITY;
             let mut one = f32::NEG_INFINITY;
@@ -371,6 +390,7 @@ pub fn demodulate(
             out.push(zero - one);
         }
     }
+    (error / symbols.len().max(1) as f64) as f32
 }
 
 #[cfg(test)]
@@ -419,7 +439,8 @@ mod tests {
                 .iter()
                 .map(|&bit| if bit { -1.0 } else { 1.0 })
                 .collect();
-            let restored = deinterleave(&llrs, modulation, rate);
+            let mut restored = Vec::new();
+            deinterleave(&llrs, modulation, rate, &mut restored);
             let bits: Vec<bool> = restored.iter().map(|&value| value < 0.0).collect();
             assert_eq!(bits, coded, "{modulation:?} {}", rate.label());
         }
@@ -603,6 +624,43 @@ mod tests {
         }
     }
 
+    fn lands_on(ours: &Constellation, table: &sdrmm_modem::constellation::Constellation) {
+        for label in 0..ours.count() {
+            let index = table.index_of(label as u32).expect("label in table");
+            assert!(
+                (ours.point(label) - table.points()[index]).norm() < 1e-5,
+                "label {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_apsk_points_agree_with_the_modem_dvbs2_tables() {
+        use sdrmm_modem::constellation::tables::{apsk16_dvbs2, apsk32_dvbs2};
+
+        for (rate, gamma) in [
+            (Rate::R2_3, 3.15),
+            (Rate::R3_4, 2.85),
+            (Rate::R4_5, 2.75),
+            (Rate::R5_6, 2.70),
+            (Rate::R8_9, 2.60),
+            (Rate::R9_10, 2.57),
+        ] {
+            let table = apsk16_dvbs2(gamma).expect("16APSK");
+            lands_on(&Constellation::new(Modulation::Apsk16, rate), &table);
+        }
+        for (rate, gamma1, gamma2) in [
+            (Rate::R3_4, 2.84, 5.27),
+            (Rate::R4_5, 2.72, 4.87),
+            (Rate::R5_6, 2.64, 4.64),
+            (Rate::R8_9, 2.54, 4.33),
+            (Rate::R9_10, 2.53, 4.30),
+        ] {
+            let table = apsk32_dvbs2(gamma1, gamma2).expect("32APSK");
+            lands_on(&Constellation::new(Modulation::Apsk32, rate), &table);
+        }
+    }
+
     #[test]
     fn clean_symbols_demodulate_back_to_their_bits() {
         for modulation in MODULATIONS {
@@ -614,9 +672,22 @@ mod tests {
             let mut symbols = Vec::new();
             modulate(&bits, &constellation, &mut symbols);
             let mut llrs = Vec::new();
-            demodulate(&symbols, &constellation, 0.05, &mut llrs);
+            let error = demodulate(&symbols, &constellation, 1.0, &mut llrs);
             let decoded: Vec<bool> = llrs.iter().map(|&value| value < 0.0).collect();
             assert_eq!(decoded, bits, "{modulation:?}");
+            assert!(error < 1e-9, "{modulation:?}: {error}");
+            let halved: Vec<_> = symbols.iter().map(|&symbol| symbol * 0.5).collect();
+            let mut scaled = Vec::new();
+            demodulate(&halved, &constellation, 2.0, &mut scaled);
+            assert_eq!(scaled, llrs, "{modulation:?}");
+            let kurtosis = constellation.kurtosis();
+            let psk = matches!(modulation, Modulation::Qpsk | Modulation::Psk8);
+            assert_eq!(
+                (kurtosis - 1.0).abs() < 1e-5,
+                psk,
+                "{modulation:?}: {kurtosis}"
+            );
+            assert!((1.0..1.6).contains(&(kurtosis + 1e-5)), "{modulation:?}");
         }
     }
 }

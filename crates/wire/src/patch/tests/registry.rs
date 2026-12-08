@@ -1,16 +1,13 @@
 use super::*;
+use crate::DecoderFamily;
 
 const OLD_FACES: &[(&str, Face)] = &[
-    ("device", Face::fit(420).dial()),
-    ("recording", Face::fit(420).dial()),
-    ("signal_gen", Face::fit(420).dial()),
+    ("device", Face::fit(320).dial()),
     ("gps", Face::fit(360)),
-    ("channel", Face::fit(440).dial()),
+    ("channel", Face::fit(320).dial()),
     ("event_output", Face::fit(420)),
     ("event_filter", Face::fit(380)),
-    ("audio_fx", Face::fit(400)),
     ("scope", Face::sized(520, 360).min(320, 200)),
-    ("baseband_scope", Face::sized(420, 340).min(320, 200)),
     ("speaker", Face::fit(320)),
     ("map", Face::sized(520, 380).min(300, 220)),
     ("signal_map", Face::sized(600, 440).min(400, 300)),
@@ -22,23 +19,25 @@ const OLD_FACES: &[(&str, Face)] = &[
     ("video", Face::sized(380, 320).min(240, 200)),
     ("recorder", Face::fit(340)),
     ("audio_recorder", Face::fit(340)),
-    ("baseband_recorder", Face::fit(340)),
-    ("time_machine", Face::fit(360)),
     ("network_export", Face::fit(380)),
+    ("stream_out", Face::fit(340)),
     ("export", Face::fit(320)),
     ("scanner", Face::fit(400)),
     ("hunt", Face::fit(360)),
-    ("satellite", Face::fit(420).dial()),
+    ("schedule", Face::fit(360)),
+    ("satellite", Face::fit(320).dial()),
     ("rotator", Face::fit(340)),
+    ("aim", Face::fit(340)),
+    ("sky_scan", Face::fit(400)),
     ("triangulation", Face::fit(400)),
     ("array", Face::fit(460)),
-    ("df", Face::fit(400)),
-    ("beamformer", Face::fit(400)),
-    ("passive_radar", Face::sized(560, 540).min(420, 380)),
-    ("spatial_spectrum", Face::sized(560, 420).min(400, 300)),
-    ("correlator", Face::sized(520, 460).min(380, 340)),
-    ("polarimeter", Face::fit(360)),
-    ("stitch", Face::fit(360)),
+    ("processor", Face::fit(400)),
+    ("transcriber", Face::fit(320)),
+    ("note", Face::sized(320, 200).min(200, 120)),
+    ("microphone", Face::fit(300)),
+    ("encoder", Face::fit(320).dial()),
+    ("transmit", Face::fit(320).dial()),
+    ("voice_chat", Face::fit(340)),
 ];
 
 fn as_sent(body: &NodeBody) -> serde_json::Value {
@@ -113,12 +112,8 @@ fn every_kind_has_a_role_and_a_face() {
         .copied()
         .filter(|kind| kind.role() == Role::OpensRadio)
         .collect();
-    assert_eq!(
-        radios,
-        [NodeKind::Device, NodeKind::Recording, NodeKind::SignalGen]
-    );
+    assert_eq!(radios, [NodeKind::Device], "one node picks a radio");
     assert_eq!(NodeKind::EventFilter.role(), Role::Pass(PortType::Events));
-    assert_eq!(NodeKind::AudioFx.role(), Role::Pass(PortType::Audio));
 }
 
 #[test]
@@ -155,18 +150,25 @@ fn the_catalog_serves_roles_faces_and_every_port_type() {
 
 #[test]
 fn the_catalog_serves_every_event_kind() {
+    crate::decode::test_kinds::install();
     let catalog = PatchCatalog::build();
-    let served: Vec<crate::EventKind> =
-        catalog.event_kinds.iter().map(|entry| entry.kind).collect();
-    assert_eq!(served, crate::EventKind::ALL);
+    let served: crate::KindSet = catalog
+        .event_kinds
+        .iter()
+        .map(|entry| entry.kind.clone())
+        .collect();
+    assert_eq!(served, crate::KindSet::all());
     let json = serde_json::to_value(&catalog).expect("json");
-    let adsb = json["event_kinds"]
+    let station = json["event_kinds"]
         .as_array()
-        .and_then(|kinds| kinds.iter().find(|entry| entry["kind"] == "adsb"))
-        .expect("adsb");
-    assert_eq!(adsb["noun"], "Aircraft");
-    assert_eq!(adsb["symbol"], "plane");
-    assert_eq!(adsb["caps"], serde_json::json!(["log", "station", "geo"]));
+        .and_then(|kinds| kinds.iter().find(|entry| entry["kind"] == "probe_station"))
+        .expect("probe station");
+    assert_eq!(station["noun"], "Stations");
+    assert_eq!(station["symbol"], "plane");
+    assert_eq!(
+        station["caps"],
+        serde_json::json!(["log", "station", "geo"])
+    );
 }
 
 #[test]
@@ -184,4 +186,68 @@ fn a_node_takes_events_on_one_input_at_most() {
             "{kind} has {events} events inputs, so a sink id would not name one input"
         );
     }
+}
+
+#[test]
+fn channels_encoders_and_processors_each_pick_from_their_own_registry() {
+    let picked: Vec<(&str, Picks)> = PatchCatalog::build()
+        .nodes
+        .iter()
+        .filter_map(|entry| Some((entry.kind.as_str(), entry.picks?)))
+        .collect();
+    assert!(picked.contains(&("channel", Picks::Decoder)));
+    assert!(picked.contains(&("encoder", Picks::Encoder)));
+    assert!(picked.contains(&("processor", Picks::Processor)));
+    assert!(
+        picked
+            .iter()
+            .all(|(kind, _)| ["channel", "encoder", "processor"].contains(kind)),
+        "{picked:?}"
+    );
+}
+
+#[test]
+fn the_catalog_lists_built_in_groups_then_a_plugins_own() {
+    let plugin = ChannelDescriptor {
+        family: DecoderFamily::new("space_weather"),
+        ..ChannelDescriptor::default()
+    };
+    let aviation = ChannelDescriptor {
+        family: DecoderFamily::AVIATION,
+        ..ChannelDescriptor::default()
+    };
+    let catalog = PatchCatalog::build().with_families_of(&[plugin.clone(), aviation, plugin]);
+    let titles: Vec<&str> = catalog
+        .families
+        .iter()
+        .map(|family| family.title.as_str())
+        .collect();
+    assert_eq!(titles.len(), DecoderFamily::BUILT_IN.len() + 1);
+    assert_eq!(titles[0], "Analog voice");
+    assert_eq!(titles.last(), Some(&"Space weather"));
+}
+
+#[test]
+fn a_rotator_takes_every_controller_on_its_one_control_input() {
+    let mut nodes = vec![node(
+        "dish",
+        NodeBody::Rotator(crate::RotatorNode::default()),
+    )];
+    let mut edges = Vec::new();
+    for sat in ["noaa", "meteor", "iss"] {
+        nodes.push(node(
+            sat,
+            NodeBody::Satellite(crate::SatelliteNode::default()),
+        ));
+        edges.push(edge((sat, CONTROL_PORT), ("dish", CONTROL_PORT)));
+    }
+    let patch =
+        resolve::compile(&PatchGraph { nodes, edges }, &ResolveCtx::default()).expect("compiles");
+    let mut sources = patch
+        .feeds("dish", CONTROL_PORT)
+        .iter()
+        .map(|feed| feed.source.clone())
+        .collect::<Vec<_>>();
+    sources.sort();
+    assert_eq!(sources, ["iss", "meteor", "noaa"]);
 }

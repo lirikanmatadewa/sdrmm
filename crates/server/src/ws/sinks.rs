@@ -2,38 +2,41 @@ use std::{collections::HashMap, sync::Arc};
 
 use axum::extract::ws::{Message, Utf8Bytes};
 use sdrmm_wire::ServerEvent;
-use tokio::{
-    sync::broadcast::{self, error::RecvError},
-    task::JoinHandle,
-};
+use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::{Outbox, Session, text_event};
-use crate::sinks::SinkHub;
+use crate::{
+    sinks::SinkHub,
+    supervise::{self, Owned},
+};
 
 const NOT_A_SINK: &str = "Not a sink";
+const TOO_MANY: &str = "Too many sinks watched";
+pub(super) const MAX_WATCHED: usize = 32;
 
 #[derive(Default)]
 pub(super) struct Sinks {
-    watching: HashMap<String, JoinHandle<()>>,
+    watching: HashMap<String, Owned<()>>,
 }
 
 impl Sinks {
     fn stop(&mut self, node: &str) {
-        if let Some(task) = self.watching.remove(node) {
-            task.abort();
-        }
+        self.watching.remove(node);
     }
 
-    pub(super) fn abort(self) {
-        for task in self.watching.into_values() {
-            task.abort();
-        }
+    fn reap(&mut self) {
+        self.watching.retain(|_, task| !task.is_finished());
     }
 }
 
 impl Session {
     pub(super) fn subscribe_sink(&mut self, node: String) {
         self.sinks.stop(&node);
+        self.sinks.reap();
+        if self.sinks.watching.len() >= MAX_WATCHED {
+            self.send_error(TOO_MANY);
+            return;
+        }
         let task = spawn(node.clone(), self.out.clone(), self.state.sinks.clone());
         self.sinks.watching.insert(node, task);
     }
@@ -43,13 +46,13 @@ impl Session {
     }
 }
 
-fn spawn(node: String, out: Outbox, hub: Arc<SinkHub>) -> JoinHandle<()> {
-    tokio::spawn(async move {
+fn spawn(node: String, out: Outbox, hub: Arc<SinkHub>) -> Owned<()> {
+    supervise::spawn("sink watch", async move {
         let Some((snapshot, updates)) = hub.watch(&node).await else {
             let refused = ServerEvent::Error {
                 message: NOT_A_SINK.to_owned(),
             };
-            let _ = out.send(text_event(&refused)).await;
+            let _ = out.send(text_event(&refused));
             return;
         };
         forward(&node, snapshot, updates, &out, &hub).await;
@@ -63,7 +66,7 @@ async fn forward(
     out: &Outbox,
     hub: &SinkHub,
 ) {
-    if out.send(Message::Text(snapshot)).await.is_err() {
+    if out.send(Message::Text(snapshot)).is_err() {
         return;
     }
     loop {
@@ -75,7 +78,7 @@ async fn forward(
             },
             Err(RecvError::Closed) => return,
         };
-        if out.send(Message::Text(text)).await.is_err() {
+        if out.send(Message::Text(text)).is_err() {
             return;
         }
     }

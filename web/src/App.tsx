@@ -7,27 +7,45 @@ import { Canvas } from "./canvas/Canvas";
 import { WorkspaceProvider } from "./canvas/context";
 import { FullFace } from "./canvas/FullFace";
 import { pruneRack } from "./canvas/graph";
+import { InspectorPanel } from "./canvas/InspectorPanel";
+import { InspectorProvider } from "./canvas/inspector";
+import { usePushToTalk } from "./canvas/pushToTalk";
 import { Rack } from "./canvas/Rack";
 import { useSwitchStore } from "./canvas/switches";
 import { useScopedState } from "./canvas/useScopedState";
 import { useWorkspace } from "./canvas/useWorkspace";
-import { type View, WorkspaceBar } from "./canvas/WorkspaceBar";
+import { VIEWS, type View, WorkspaceBar } from "./canvas/WorkspaceBar";
 import { WorkspaceNotices } from "./canvas/WorkspaceNotices";
 import { WorkspaceStart } from "./canvas/WorkspaceStart";
 import { AboutPanel } from "./components/AboutPanel";
+import { AccessGate } from "./components/AccessGate";
 import { AutoOffDialog } from "./components/AutoOffDialog";
+import { TUNE_STEPS_HZ } from "./components/dial";
 import { HelpPanel } from "./components/HelpPanel";
 import { ReportProblem } from "./components/ReportProblem";
 import { SerialDialog } from "./components/SerialDialog";
 import { ServerDown } from "./components/ServerDown";
 import { Toasts } from "./components/Toasts";
-import { TokenGate } from "./components/TokenGate";
-import { channelTypesQuery, patchCatalogQuery, resolvedQuery, stateQuery } from "./lib/api";
+import { ViewOnly } from "./components/ViewOnly";
+import { channelTypesQuery, encoderTypesQuery, patchCatalogQuery, stateQuery } from "./lib/api";
 import { loadCatalog, useCatalogStore } from "./lib/catalog";
 import { useRefusalStore } from "./lib/refusals";
-import { activePatch, boundChannels, boundRadios, channelOwners } from "./lib/resolved";
+import { oneOf, rememberedKey, useRemembered } from "./lib/remembered";
+import {
+  activePatch,
+  boundChannels,
+  boundRadios,
+  channelOwners,
+  resolvedQuery,
+} from "./lib/resolved";
 import { closeToast, pushToast } from "./lib/toasts";
-import type { NodeProblem, PatchApplyReport, PatchGraph, WorkspaceSettings } from "./lib/types";
+import type {
+  NodeProblem,
+  PatchApplyReport,
+  PatchCatalog,
+  PatchGraph,
+  WorkspaceSettings,
+} from "./lib/types";
 import { useChannelPatch } from "./lib/useChannelPatch";
 import { useNodeStateSync } from "./lib/useNodeStateSync";
 import { useNodeTune } from "./lib/useNodeTune";
@@ -35,11 +53,54 @@ import { useSdrSocket } from "./lib/useSdrSocket";
 import { ToolsDialog } from "./tools/ToolsDialog";
 
 const NO_PROBLEMS: readonly NodeProblem[] = [];
+const VIEW_KEY = rememberedKey("view");
+const STEP_KEY = rememberedKey("tuneStep");
+const IS_VIEW = oneOf(VIEWS.map((option) => option.value));
+const IS_STEP = oneOf<number>(TUNE_STEPS_HZ);
+
+/** The first startup query that failed before it ever loaded; without it the app cannot draw. */
+export function loadFault(
+  ...queries: readonly { error: Error | null; data: unknown }[]
+): string | null {
+  const failed = queries.find((query) => query.error !== null && query.data === undefined);
+  return failed?.error?.message ?? null;
+}
+
+function useCatalogLoader(catalog: PatchCatalog | undefined) {
+  useEffect(() => {
+    if (catalog !== undefined) {
+      loadCatalog(catalog);
+    }
+  }, [catalog]);
+}
+
+function useApplyToasts(applied: PatchApplyReport | null, nodes: PatchGraph["nodes"]) {
+  const announced = useRef<PatchApplyReport | null>(null);
+  useEffect(() => {
+    if (applied === null || applied === announced.current) {
+      return;
+    }
+    announced.current = applied;
+    for (const message of applyToasts(applied, nodes)) {
+      pushToast(message);
+    }
+    useRefusalStore.getState().fromReport(applied);
+  }, [applied, nodes]);
+}
+
+function useConnectedRadios(devices: ReadonlyMap<string, unknown>, nodes: PatchGraph["nodes"]) {
+  useEffect(() => {
+    useRefusalStore.getState().connected(devices.keys());
+    for (const node of devices.keys()) {
+      closeToast(notConnectedToast(nodes, node));
+    }
+  }, [devices, nodes]);
+}
 
 export function App() {
   const queryClient = useQueryClient();
-  const [view, setView] = useState<View>("patch");
-  const [stepHz, setStepHz] = useState(100_000);
+  const [view, setView] = useRemembered<View>(VIEW_KEY, "patch", IS_VIEW);
+  const [stepHz, setStepHz] = useRemembered(STEP_KEY, 100_000, IS_STEP);
   const [showHelp, setShowHelp] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [showReport, setShowReport] = useState(false);
@@ -47,23 +108,22 @@ export function App() {
 
   const state = useQuery(stateQuery());
   const channelTypes = useQuery(channelTypesQuery());
+  const encoderTypes = useQuery(encoderTypesQuery());
   const catalog = useQuery(patchCatalogQuery());
   const resolvedState = useQuery(resolvedQuery());
   const workspace = useWorkspace();
   const activeId = workspace.active?.id ?? null;
-  useEffect(() => {
-    if (catalog.data !== undefined) {
-      loadCatalog(catalog.data);
-    }
-  }, [catalog.data]);
+  useCatalogLoader(catalog.data);
   const catalogReady = useCatalogStore((held) => held.catalog !== null);
   const [selected, setSelected] = useScopedState<string | null>(activeId, null);
   const [expanded, setExpanded] = useScopedState<string | null>(activeId, null);
+  const [inspected, setInspected] = useScopedState<string | null>(activeId, null);
   const applied = useSwitchStore((held) => held.report);
   const { applyEdit } = useChannelPatch();
   const tuneNode = useNodeTune();
   const deviceSets = useMemo(() => state.data?.device_sets ?? [], [state.data?.device_sets]);
   const trunks = useMemo(() => state.data?.trunk_systems ?? [], [state.data?.trunk_systems]);
+  const nodeStreams = useMemo(() => state.data?.node_streams ?? [], [state.data?.node_streams]);
   const resolved = useMemo(
     () => activePatch(resolvedState.data, activeId),
     [resolvedState.data, activeId],
@@ -71,23 +131,14 @@ export function App() {
   const problems = resolvedState.data?.problems ?? NO_PROBLEMS;
 
   const { socket, retrySocket } = useSdrSocket(queryClient, workspace.error);
+  const unreachable = workspace.unreachable ?? loadFault(catalog, channelTypes, encoderTypes);
 
   const snapshot = workspace.active?.snapshot ?? null;
   const graph: PatchGraph = useMemo(
     () => snapshot?.graph ?? { nodes: [], edges: [] },
     [snapshot?.graph],
   );
-  const announced = useRef<PatchApplyReport | null>(null);
-  useEffect(() => {
-    if (applied === null || applied === announced.current) {
-      return;
-    }
-    announced.current = applied;
-    for (const message of applyToasts(applied, graph.nodes)) {
-      pushToast(message);
-    }
-    useRefusalStore.getState().fromReport(applied);
-  }, [applied, graph.nodes]);
+  useApplyToasts(applied, graph.nodes);
 
   useNodeStateSync(activeId, graph.nodes, state.data?.arrays);
 
@@ -104,12 +155,7 @@ export function App() {
   );
 
   const devices = useMemo(() => boundRadios(resolved, deviceSets), [resolved, deviceSets]);
-  useEffect(() => {
-    useRefusalStore.getState().connected(devices.keys());
-    for (const node of devices.keys()) {
-      closeToast(notConnectedToast(graph.nodes, node));
-    }
-  }, [devices, graph.nodes]);
+  useConnectedRadios(devices, graph.nodes);
   const channels = useMemo(() => boundChannels(resolved, deviceSets), [resolved, deviceSets]);
   const owners = useMemo(() => channelOwners(resolved), [resolved]);
 
@@ -117,10 +163,11 @@ export function App() {
     () => ({
       catalog: catalog.data ?? { nodes: [], port_types: [], event_kinds: [] },
       channelTypes: channelTypes.data?.types ?? [],
+      encoderTypes: encoderTypes.data?.types ?? [],
       resolved,
       bound: devices,
     }),
-    [catalog.data, channelTypes.data, resolved, devices],
+    [catalog.data, channelTypes.data, encoderTypes.data, resolved, devices],
   );
 
   const selectedNode = graph.nodes.find((node) => node.id === selected) ?? null;
@@ -128,6 +175,7 @@ export function App() {
 
   const channelNodes = graph.nodes.filter((node) => node.kind === "channel");
 
+  const talking = usePushToTalk();
   useAppHotkeys({
     selected,
     setSelected,
@@ -136,6 +184,7 @@ export function App() {
     channelNodes,
     graph,
     stepHz,
+    channelTypes: channelTypes.data?.types ?? [],
     setStepHz,
     workspace,
     tuneNode,
@@ -146,11 +195,12 @@ export function App() {
   });
 
   return (
-    <TokenGate onToken={() => socket?.retryNow()}>
+    <AccessGate onToken={() => socket?.retryNow()}>
       <div className="flex h-full flex-col bg-bg text-ink">
-        {socket !== null && snapshot !== null && catalogReady && (
+        {socket !== null && workspace.active !== null && snapshot !== null && catalogReady && (
           <WorkspaceProvider
             value={{
+              id: workspace.active.id,
               socket,
               graph,
               rack,
@@ -160,6 +210,7 @@ export function App() {
               problems,
               deviceSets,
               trunks,
+              nodeStreams,
               devices,
               channels,
               owners,
@@ -168,6 +219,9 @@ export function App() {
               select: setSelected,
               expanded,
               expand: setExpanded,
+              inspected,
+              inspect: setInspected,
+              talking,
               edit: workspace.save,
               editSettings,
               apply: workspace.apply,
@@ -199,23 +253,28 @@ export function App() {
                   catalog={context.catalog}
                 />
               )}
-              <div className="relative flex min-h-0 flex-1 flex-col">
-                {view === "patch" ? <Canvas key={activeId} /> : <Rack />}
-                <FullFace />
-              </div>
+              <InspectorProvider>
+                <ViewOnly>
+                  <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+                    {view === "patch" ? <Canvas key={activeId} /> : <Rack />}
+                    <FullFace />
+                  </div>
+                  <InspectorPanel />
+                </ViewOnly>
+              </InspectorProvider>
             </ReactFlowProvider>
           </WorkspaceProvider>
         )}
 
-        {workspace.unreachable !== null && (
+        {unreachable !== null && (
           <ServerDown
-            reason={workspace.unreachable}
+            reason={unreachable}
             onReachable={retrySocket}
             onReport={() => setShowReport(true)}
           />
         )}
 
-        {workspace.unreachable === null && workspace.active === null && !workspace.pending && (
+        {unreachable === null && workspace.active === null && !workspace.pending && (
           <WorkspaceStart onCreate={workspace.create} />
         )}
 
@@ -232,6 +291,6 @@ export function App() {
         <SerialDialog />
         <Toasts onReport={() => setShowReport(true)} />
       </div>
-    </TokenGate>
+    </AccessGate>
   );
 }

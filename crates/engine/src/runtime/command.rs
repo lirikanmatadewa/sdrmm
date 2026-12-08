@@ -27,6 +27,8 @@ pub(crate) enum DspCommand {
     RetuneChannel {
         id: u32,
         frequency_hz: f64,
+        /// The decoder that takes over at the new frequency, built off the DSP thread.
+        fresh: Option<Box<dyn sdrmm_decoder::Channel>>,
     },
     PositionChanged {
         id: u32,
@@ -63,6 +65,17 @@ pub(crate) enum DspCommand {
         tap: NetworkExportTap,
     },
     StopNetworkExport,
+    StartTransmitFeed {
+        tap: crate::transmit::TxFeedTap,
+    },
+    StopTransmitFeed,
+    StartChannelTransmitFeed {
+        id: u32,
+        tap: crate::transmit::TxFeedTap,
+    },
+    StopChannelTransmitFeed {
+        id: u32,
+    },
     StartTimeMachine {
         tap: Box<TimeMachineTap>,
     },

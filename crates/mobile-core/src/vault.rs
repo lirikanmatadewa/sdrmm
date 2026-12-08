@@ -99,10 +99,7 @@ impl ServerRecord {
             hosts: self.hosts.clone(),
             fingerprint_short: phone::key_check(&self.pin),
             phone_id: self.phone_id.clone(),
-            paired_at: self
-                .paired_at()
-                .map(|at| at.to_string())
-                .unwrap_or_default(),
+            paired_at: self.paired_at().map_or_default(|at| at.to_string()),
         }
     }
 
@@ -259,7 +256,7 @@ pub(crate) mod testing {
         ServerRecord {
             version: RECORD_VERSION,
             server_id: SERVER_ID.to_owned(),
-            server_name: "SDR-- shack".to_owned(),
+            server_name: "SDRmm shack".to_owned(),
             phone_id: PHONE_ID.to_owned(),
             token: token(),
             hosts: vec!["192.168.1.20:8443".to_owned(), "[fe80::1]:8443".to_owned()],
@@ -271,11 +268,17 @@ pub(crate) mod testing {
     #[derive(Default)]
     pub(crate) struct MemoryVault {
         items: Mutex<BTreeMap<String, Result<Vec<u8>, VaultError>>>,
+        refuse_stores: std::sync::atomic::AtomicBool,
     }
 
     impl MemoryVault {
         pub(crate) fn put(&self, key: &str, item: Result<Vec<u8>, VaultError>) {
             self.lock().insert(key.to_owned(), item);
+        }
+
+        pub(crate) fn refuse_stores(&self) {
+            self.refuse_stores
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
         pub(crate) fn raw(&self, key: &str) -> Option<Vec<u8>> {
@@ -293,6 +296,9 @@ pub(crate) mod testing {
         }
 
         fn store(&self, key: String, value: Vec<u8>) -> Result<(), VaultError> {
+            if self.refuse_stores.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(VaultError::Os { status: 1 });
+            }
             self.lock().insert(key, Ok(value));
             Ok(())
         }

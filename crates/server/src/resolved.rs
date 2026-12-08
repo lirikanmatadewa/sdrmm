@@ -1,4 +1,8 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use sdrmm_engine::Engine;
 use sdrmm_wire::{
@@ -10,7 +14,10 @@ use tokio::sync::{
     watch,
 };
 
-use crate::{AppState, Store, events::EventRoutes, gps::PositionRoutes, problems::ProblemBoard};
+use crate::{
+    AppState, Store, events::EventRoutes, gps::PositionRoutes, problems::ProblemBoard,
+    run_gate::RunGate,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct Resolved {
@@ -39,10 +46,16 @@ struct Loaded {
     graph: Arc<PatchGraph>,
 }
 
+/// How long a switch waits for the parts that follow the patch before it greets anyway.
+const CATCH_UP: Duration = Duration::from_secs(2);
+
 pub(crate) struct ResolvedHub {
     tx: watch::Sender<Arc<Resolved>>,
+    /// The patch each part that follows it last ran on.
+    followed: watch::Sender<HashMap<&'static str, Arc<Resolved>>>,
     descriptors: Vec<ChannelDescriptor>,
     loaded: Mutex<Option<Loaded>>,
+    runs: Arc<RunGate>,
 }
 
 impl Default for ResolvedHub {
@@ -55,9 +68,15 @@ impl ResolvedHub {
     pub(crate) fn new(descriptors: Vec<ChannelDescriptor>) -> Self {
         Self {
             tx: watch::channel(Arc::new(Resolved::default())).0,
+            followed: watch::channel(HashMap::new()).0,
             descriptors,
             loaded: Mutex::new(None),
+            runs: Arc::default(),
         }
+    }
+
+    pub(crate) fn gated_by(self, runs: Arc<RunGate>) -> Self {
+        Self { runs, ..self }
     }
 
     pub(crate) fn current(&self) -> Arc<Resolved> {
@@ -66,6 +85,39 @@ impl ResolvedHub {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Resolved>> {
         self.tx.subscribe()
+    }
+
+    /// Whether the part `part` has finished a run and said what it ran on.
+    #[cfg(test)]
+    pub(crate) fn ran(&self, part: &str) -> bool {
+        self.followed.borrow().contains_key(part)
+    }
+
+    fn followed(&self, part: &'static str, ran_on: Arc<Resolved>) {
+        self.followed.send_modify(|followed| {
+            followed.insert(part, ran_on);
+        });
+    }
+
+    /// Waits until every part that follows the patch has run on the one resolved now, so what
+    /// they hold matches it.
+    pub(crate) async fn caught_up(&self) {
+        let mut followed = self.followed.subscribe();
+        let all_ran = followed.wait_for(|followed| {
+            let current = self.current();
+            followed
+                .values()
+                .all(|ran_on| Arc::ptr_eq(ran_on, &current))
+        });
+        if tokio::time::timeout(CATCH_UP, all_ran).await.is_err() {
+            tracing::warn!("a part that follows the patch is still behind it");
+        }
+    }
+
+    /// Shows the parts `resolved` as the patch, without a workspace behind it.
+    #[cfg(test)]
+    pub(crate) fn show(&self, resolved: Resolved) {
+        self.tx.send_replace(Arc::new(resolved));
     }
 
     pub(crate) fn reload(&self, store: &Store, engine: &Engine, problems: &ProblemBoard) -> bool {
@@ -97,14 +149,14 @@ impl ResolvedHub {
 
     fn resolve(
         &self,
-        loaded: &Loaded,
+        (loaded, graph): (&Loaded, &PatchGraph),
         (live, attached): (&StateSnapshot, &[DeviceInfo]),
     ) -> (ResolvedPatch, Vec<NodeProblem>) {
         let ctx = ResolveCtx {
             descriptors: Some(&self.descriptors),
             live: Some(live),
         };
-        let (mut patch, refused) = resolve::compile_draft(&loaded.graph, &ctx);
+        let (mut patch, refused) = resolve::compile_draft(graph, &ctx);
         for wire in &refused {
             tracing::warn!(
                 from = %wire.edge.from.node,
@@ -114,7 +166,7 @@ impl ResolvedHub {
                 "the active workspace holds a refused wire"
             );
         }
-        let problems = resolve::bind(&mut patch, &loaded.graph, live, attached);
+        let problems = resolve::bind(&mut patch, graph, live, attached);
         patch.workspace = Some(loaded.workspace);
         patch.revision = loaded.revision;
         (patch, problems)
@@ -124,13 +176,15 @@ impl ResolvedHub {
         let live = engine.snapshot();
         let (mut patch, found, graph) = match loaded {
             Some(loaded) => {
-                let (patch, found) = self.resolve(loaded, (&live, &engine.attached_devices()));
-                (patch, found, loaded.graph.clone())
+                let graph = Arc::new(self.runs.gated(&loaded.graph));
+                let (patch, found) =
+                    self.resolve((loaded, &graph), (&live, &engine.attached_devices()));
+                (patch, found, graph)
             }
             None => (ResolvedPatch::default(), Vec::new(), Arc::default()),
         };
         lock_lanes(engine, &live, &patch, &graph);
-        problems.replace(engine, ProblemSource::Bind, &found);
+        problems.settle(engine, ProblemSource::Bind, &found.into_iter().collect());
         problems.retain(engine, |node, _| patch.node(node).is_some());
         let events = EventRoutes::resolve(&patch, &graph);
         let current = self.current();
@@ -175,7 +229,7 @@ struct Wake {
 }
 
 impl Wake {
-    fn note(&mut self, event: Result<ServerEvent, TryRecvError>) -> bool {
+    fn note(&mut self, event: &Result<ServerEvent, TryRecvError>) -> bool {
         match event {
             Ok(ServerEvent::StateChanged {
                 scope: StateScope::All | StateScope::Workspaces | StateScope::Workspace(_),
@@ -210,7 +264,7 @@ pub(crate) async fn run(state: AppState) {
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
         let mut wake = Wake::default();
-        wake.note(first);
+        wake.note(&first);
         drain(&mut events, &mut wake);
         if wake.reload || wake.rebind {
             refresh(&state, wake).await;
@@ -219,53 +273,19 @@ pub(crate) async fn run(state: AppState) {
 }
 
 fn drain(events: &mut Receiver<ServerEvent>, wake: &mut Wake) {
-    while wake.note(events.try_recv()) {}
+    while wake.note(&events.try_recv()) {}
 }
 
 async fn refresh(state: &AppState, wake: Wake) {
-    let state = state.clone();
-    let done = tokio::task::spawn_blocking(move || {
+    let app = state.clone();
+    let resolve = move || {
         if wake.reload {
-            state
-                .resolved
-                .reload(&state.store, &state.engine, &state.problems)
+            app.resolved.reload(&app.store, &app.engine, &app.problems)
         } else {
-            state.resolved.rebind(&state.engine, &state.problems)
+            app.resolved.rebind(&app.engine, &app.problems)
         }
-    })
-    .await;
-    if let Err(error) = done {
-        tracing::error!(%error, "resolving the patch stopped");
-    }
-}
-
-pub(crate) fn follow<F>(state: &AppState, name: &'static str, apply: F)
-where
-    F: Fn(&AppState) + Send + Sync + 'static,
-{
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!(
-            name,
-            "no runtime in context: this part will not follow the patch"
-        );
-        return;
     };
-    let mut changes = state.resolved.subscribe();
-    let state = state.clone();
-    let apply = Arc::new(apply);
-    handle.spawn(async move {
-        loop {
-            changes.borrow_and_update();
-            let (app, step) = (state.clone(), apply.clone());
-            if let Err(error) = tokio::task::spawn_blocking(move || step(&app)).await {
-                tracing::error!(%error, name, "following the patch stopped");
-                return;
-            }
-            if changes.changed().await.is_err() {
-                return;
-            }
-        }
-    });
+    state.supervisor.step("patch resolver", resolve).await;
 }
 
 impl AppState {
@@ -274,6 +294,11 @@ impl AppState {
             .reload(&self.store, &self.engine, &self.problems)
     }
 }
+
+mod follow;
+pub(crate) use follow::{Follower, Part, Step, follow, track, track_every};
+#[cfg(test)]
+pub(crate) use follow::{beat, once};
 
 #[cfg(test)]
 mod tests;

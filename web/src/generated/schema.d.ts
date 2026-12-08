@@ -36,6 +36,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_accounts"];
+        put?: never;
+        post: operations["create_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/accounts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["update_account"];
+        post?: never;
+        delete: operations["delete_account"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/accounts/{id}/sign-in": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sign_in_state"];
+        put?: never;
+        post: operations["start_sign_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/arrays": {
         parameters: {
             query?: never;
@@ -98,6 +146,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["tune_array"];
+        trace?: never;
+    };
+    "/api/audio/outputs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_server_outputs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/audiorecordings": {
@@ -174,6 +238,54 @@ export interface paths {
         get: operations["get_auth"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sign_in_callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sign_in"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sign_out"];
         delete?: never;
         options?: never;
         head?: never;
@@ -286,6 +398,22 @@ export interface paths {
         get: operations["get_channel_types"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channeltypes/band": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post_channel_band"];
         delete?: never;
         options?: never;
         head?: never;
@@ -670,7 +798,7 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["add_network_radio"];
-        delete?: never;
+        delete: operations["forget_network_radio"];
         options?: never;
         head?: never;
         patch?: never;
@@ -718,6 +846,54 @@ export interface paths {
         get: operations["get_doctor"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/encodertypes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_encoder_types"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/examples": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_examples"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/examples/{id}/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["import_example"];
         delete?: never;
         options?: never;
         head?: never;
@@ -780,6 +956,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["get_ionosonde"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_me"];
         put?: never;
         post?: never;
         delete?: never;
@@ -914,22 +1106,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_nanovna_measurement"];
-        trace?: never;
-    };
-    "/api/occupancy": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_occupancy"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/patch/catalog": {
@@ -1124,33 +1300,17 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/radar/{node}": {
+    "/api/processors/{node}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get: operations["get_radar"];
+        get: operations["get_processor"];
         put?: never;
         post?: never;
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/radar/{node}/tracks": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete: operations["clear_radar_tracks"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1252,38 +1412,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/remote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_remote"];
-        put?: never;
-        post?: never;
-        delete: operations["unpair_remote"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/remote/pair": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["pair_remote"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/satellites": {
         parameters: {
             query?: never;
@@ -1348,6 +1476,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/serial/ports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_serial_ports"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sinks/{node}": {
         parameters: {
             query?: never;
@@ -1359,6 +1503,54 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["clear_sink"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sky-scan/{node}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_sky_scan"];
+        put?: never;
+        post: operations["control_sky_scan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/speech-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_speech_models"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/speech-models/{model}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["download_speech_model"];
+        delete: operations["delete_speech_model"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1388,6 +1580,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["get_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/streams/{node}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["serve"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1470,6 +1678,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["run_tool"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/transport": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_transport"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1684,6 +1908,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workspaces/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["create_test_workspaces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1702,87 +1942,73 @@ export interface components {
             server_name: string;
             version: string;
         };
-        AcarsMessage: {
-            ack?: string | null;
-            block_id: string;
-            downlink: boolean;
-            flight?: string | null;
+        /** @description A login on a service this server talks to. Voice chats and event outputs name it by id. */
+        Account: components["schemas"]["AccountService"] & {
+            id: string;
+            name: string;
+        };
+        /**
+         * @description Where an account signs in and with what. Credentials are [`Secret`]s; everything else is a
+         *     plain setting the account list shows.
+         */
+        AccountService: {
+            nickname?: string;
+            /** @enum {string} */
+            service: "discord";
+            token?: components["schemas"]["Secret"];
+        } | {
+            address: string;
+            identity?: components["schemas"]["Secret"];
+            nickname?: string;
+            password?: components["schemas"]["Secret"];
+            /** @enum {string} */
+            service: "teamspeak";
+        } | {
+            /** @enum {string} */
+            service: "webhook";
+            url?: components["schemas"]["Secret"];
+        } | {
+            access_token?: components["schemas"]["Secret"];
+            homeserver_url: string;
+            login?: components["schemas"]["MatrixLogin"];
+            nickname?: string;
+            password?: components["schemas"]["Secret"];
+            recovery_key?: components["schemas"]["Secret"];
+            /** @enum {string} */
+            service: "matrix";
+            session?: components["schemas"]["Secret"];
+            store_key?: components["schemas"]["Secret"];
+            user?: string;
+        } | {
+            broker_url: string;
+            password?: components["schemas"]["Secret"];
+            /** @enum {string} */
+            service: "mqtt";
+            username?: string;
+        } | {
+            password?: components["schemas"]["Secret"];
+            /** @enum {string} */
+            service: "postgres";
+            url: string;
+            username?: string;
+        } | {
+            org?: string;
+            /** @enum {string} */
+            service: "influx";
+            token?: components["schemas"]["Secret"];
+            url: string;
+        };
+        AccountsResponse: {
+            accounts: components["schemas"]["Account"][];
+        };
+        /** @description A button a processor face shows for one of its actions. */
+        ActionSpec: {
+            action: components["schemas"]["ProcessorAction"];
             label: string;
-            mode: string;
-            more: boolean;
-            registration: string;
-            seq_no?: string | null;
-            text: string;
+            title: string;
         };
-        AcarsParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-        };
-        /** @enum {string} */
-        Adaptation: "nlms" | "rls";
         /** @enum {string} */
         Admit: "always" | "channel_free" | "color_code_free" | "different_color_code" | "tone_free";
-        AdsbMatch: {
-            callsign?: string | null;
-            icao: string;
-        };
-        AdsbMessage: {
-            /** Format: int32 */
-            altitude_ft?: number | null;
-            callsign?: string | null;
-            /** Format: int32 */
-            df: number;
-            /** Format: double */
-            ground_speed_kt?: number | null;
-            icao: string;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            on_ground?: boolean | null;
-            raw: string;
-            /** Format: int32 */
-            signal_level?: number | null;
-            squawk?: string | null;
-            /** Format: int64 */
-            timestamp_12mhz?: number | null;
-            /** Format: double */
-            track_deg?: number | null;
-            /** Format: int32 */
-            type_code?: number | null;
-            /** Format: int32 */
-            vertical_rate_fpm?: number | null;
-        };
-        AdsbParams: {
-            crc_fix?: boolean;
-            /** Format: double */
-            ref_lat?: number | null;
-            /** Format: double */
-            ref_lon?: number | null;
-        };
-        AdsbTruth: {
-            /** Format: float */
-            age_s: number;
-            /** Format: float */
-            altitude_m: number;
-            /** Format: float */
-            bearing_deg: number;
-            callsign?: string | null;
-            /** Format: float */
-            doppler_hz: number;
-            icao: string;
-            in_view: boolean;
-            /** Format: double */
-            lat: number;
-            /** Format: double */
-            lon: number;
-            /** Format: float */
-            range_km: number;
-            /** Format: int32 */
-            track_id?: number | null;
-        };
-        /** @enum {string} */
-        AeroChannel: "p" | "burst" | "c";
         Agc: {
             /** @enum {string} */
             kind: "none";
@@ -1815,40 +2041,32 @@ export interface components {
             mode?: string | null;
             on: boolean;
         };
-        /** @enum {string} */
-        AirtimeSpan: "mhz20" | "mhz40" | "mhz80";
-        /** @enum {string} */
-        AisChannel: "a" | "b";
-        AisMessage: {
-            ais_channel: string;
-            call_sign?: string | null;
-            /** Format: double */
-            cog_deg?: number | null;
-            destination?: string | null;
-            /** Format: int32 */
-            heading_deg?: number | null;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            /** Format: int32 */
-            mmsi: number;
-            /** Format: int32 */
-            msg_type: number;
-            name?: string | null;
-            /** Format: int32 */
-            nav_status?: number | null;
-            nmea: string;
-            /** Format: double */
-            sog_kt?: number | null;
+        AimNode: {
+            settings?: components["schemas"]["AimParams"];
         };
-        AisParams: {
-            ais_channel?: components["schemas"]["AisChannel"];
+        AimParams: {
+            /**
+             * @description The entity to follow, such as a sonde serial or a callsign. Empty follows the newest.
+             * @default
+             */
+            entity: string;
         };
-        AmParams: {
+        AimStatus: {
+            /**
+             * Format: double
+             * @description Seconds since the followed position was decoded.
+             */
+            age_s?: number | null;
             /** Format: double */
-            bandwidth_hz?: number;
-            sync?: boolean;
+            altitude_m?: number | null;
+            driving?: string[];
+            entity?: string | null;
+            error?: string | null;
+            look?: components["schemas"]["SatelliteLook"] | null;
+            node: string;
+            readouts?: components["schemas"]["Field"][];
+            /** @description What the node waits for, never a fault: a wire, a setting or data still to come. */
+            waiting?: string | null;
         };
         AntennaDesign: {
             /** @enum {string} */
@@ -2018,8 +2236,6 @@ export interface components {
             segments: number;
             to: components["schemas"]["AntennaPoint"];
         };
-        /** @enum {string} */
-        AoaState: "off" | "ready" | "phase_unknown" | "one_lane";
         ApiError: {
             code?: components["schemas"]["ErrorCode"] | null;
             detail?: string | null;
@@ -2027,72 +2243,6 @@ export interface components {
         };
         ApplyTemplateRequest: {
             node: string;
-        };
-        /** @enum {string} */
-        AprsMode: "afsk1200" | "g3ruh9600";
-        AprsPacket: {
-            /** Format: int32 */
-            altitude_ft?: number | null;
-            comment?: string | null;
-            /** Format: double */
-            course_deg?: number | null;
-            destination: string;
-            info: string;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            mic_e_message?: string | null;
-            path?: string[];
-            source: string;
-            /** Format: double */
-            speed_kt?: number | null;
-            symbol?: string | null;
-            tnc2: string;
-            weather?: components["schemas"]["AprsWeather"] | null;
-        };
-        AprsParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            mode?: components["schemas"]["AprsMode"];
-        };
-        AprsWeather: {
-            /** Format: int32 */
-            humidity_pct?: number | null;
-            /** Format: int32 */
-            luminosity_wm2?: number | null;
-            /** Format: float */
-            pressure_hpa?: number | null;
-            /** Format: float */
-            rain_1h_mm?: number | null;
-            /** Format: float */
-            rain_24h_mm?: number | null;
-            /** Format: float */
-            rain_midnight_mm?: number | null;
-            /** Format: float */
-            snow_24h_mm?: number | null;
-            /** Format: float */
-            temperature_c?: number | null;
-            /** Format: int32 */
-            wind_dir_deg?: number | null;
-            /** Format: float */
-            wind_gust_ms?: number | null;
-            /** Format: float */
-            wind_speed_ms?: number | null;
-        };
-        AptImage: {
-            channel_a?: components["schemas"]["AvhrrChannel"] | null;
-            channel_b?: components["schemas"]["AvhrrChannel"] | null;
-            complete: boolean;
-            /** Format: int32 */
-            duration_ms: number;
-            /** Format: int32 */
-            lines: number;
-            /** Format: int32 */
-            seq: number;
-        };
-        AptParams: {
-            keep_partial?: boolean;
         };
         ArgumentInfo: {
             default: string;
@@ -2303,6 +2453,17 @@ export interface components {
             /** Format: int64 */
             uncertain: number;
         };
+        /** @description What a processor needs of the array before its results mean anything. */
+        ArrayNeeds: {
+            /** @default false */
+            gain: boolean;
+            /** @default false */
+            geometry: boolean;
+            /** @default false */
+            phase: boolean;
+            /** @default false */
+            time: boolean;
+        };
         ArrayNode: {
             /**
              * @default {
@@ -2448,23 +2609,6 @@ export interface components {
             version?: string | null;
         };
         /** @enum {string} */
-        AtvColor: "monochrome" | "pal" | "ntsc";
-        /** @enum {string} */
-        AtvModulation: "am" | "fm";
-        AtvParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            color?: components["schemas"]["AtvColor"];
-            interlace?: boolean;
-            invert?: boolean;
-            modulation?: components["schemas"]["AtvModulation"];
-            /** Format: double */
-            sound_subcarrier_hz?: number | null;
-            standard?: components["schemas"]["AtvStandard"];
-        };
-        /** @enum {string} */
-        AtvStandard: "ccir625" | "eia525" | "system_a405";
-        /** @enum {string} */
         AudioAgcMode: "off" | "slow" | "medium" | "fast";
         AudioFilterSettings: {
             enabled?: boolean;
@@ -2473,9 +2617,12 @@ export interface components {
             /** Format: double */
             low_hz?: number;
         };
-        AudioFxNode: {
-            settings?: components["schemas"]["AudioProcessing"];
-        };
+        /**
+         * @description Where audio comes from: a channel the engine runs, or a voice the server carries into the
+         *     patch (a microphone, a voice chat). Every audio input takes both.
+         * @enum {string}
+         */
+        AudioOrigin: "channel" | "voice";
         AudioProcessing: {
             agc?: components["schemas"]["AudioAgcMode"];
             auto_notch?: boolean;
@@ -2483,6 +2630,7 @@ export interface components {
             denoise?: components["schemas"]["DenoiseSettings"];
             filter?: components["schemas"]["AudioFilterSettings"];
             notches?: components["schemas"]["NotchSettings"][];
+            peak?: components["schemas"]["PeakSettings"];
         };
         AudioRecorderNode: {
             /** @default false */
@@ -2516,18 +2664,34 @@ export interface components {
             file: string;
             /** Format: int64 */
             frames: number;
-            fx?: string[];
+            fx?: string | null;
             node: string;
             started_at: string;
         };
         AuthInfo: {
-            login_url?: string | null;
+            /** @description The server offers sign-in with an identity provider. */
+            sign_in?: boolean;
             token_required: boolean;
         };
-        /** @enum {string} */
-        AuthType: "none" | "uas_id_signature" | "operator_id_signature" | "message_set_signature" | "network_remote_id" | "specific_method" | "reserved" | "private";
-        /** @enum {string} */
-        AvhrrChannel: "ch1" | "ch2" | "ch3a" | "ch3b" | "ch4" | "ch5";
+        /**
+         * @description How a backend gets at its samples, and so whether the browser offers it as a radio, keeps it
+         *     for a node that owns one, or hides it behind the synthetic tab. The one policy every surface
+         *     reads.
+         * @enum {string}
+         */
+        BackendReach: "local" | "network" | "synthetic" | "playback";
+        /**
+         * @description What a driver tells every surface about its backend: the browser's label and reach, the
+         *     address field's hint, the Soapy module it drives itself and the USB devices it speaks to.
+         */
+        BackendSpec: {
+            address_hint?: string | null;
+            backend: components["schemas"]["DeviceBackend"];
+            label: string;
+            reach: components["schemas"]["BackendReach"];
+            soapy_module?: string | null;
+            usb?: components["schemas"]["UsbIdentity"][];
+        };
         BandAllocation: {
             aliases?: string[];
             /** Format: double */
@@ -2561,6 +2725,14 @@ export interface components {
             /** Format: double */
             hz: number;
             name: string;
+        };
+        /**
+         * @description The settings keys a processor keeps its band in: an offset from the array centre and a
+         *     width, both in hertz.
+         */
+        BandKeys: {
+            offset: string;
+            width: string;
         };
         BandLane: {
             blocks: components["schemas"]["BandBlock"][];
@@ -2639,137 +2811,12 @@ export interface components {
             /** @enum {string} */
             kind: "manual";
         };
-        Baseline: {
-            /** Format: int32 */
-            a: number;
-            /** Format: float */
-            azimuth_deg?: number;
-            /** Format: int32 */
-            b: number;
-            /** Format: float */
-            coherence: number;
-            /** Format: float */
-            delay_ns: number;
-            /** Format: float */
-            length_m?: number;
-            /** Format: float */
-            phase_deg?: number;
-            /** Format: float */
-            snr_db?: number;
-        };
-        BeamformerNode: {
-            settings?: components["schemas"]["BeamformerParams"];
-        };
-        BeamformerParams: {
-            /** @default nlms */
-            adaptation: components["schemas"]["Adaptation"];
-            /** @default false */
-            auto_nulls: boolean;
-            /**
-             * Format: double
-             * @default 200000
-             */
-            bandwidth_hz: number | null;
-            /**
-             * Format: float
-             * @default 0.699999988079071
-             */
-            carry_over: number;
-            /**
-             * Format: int32
-             * @default 20
-             */
-            crossfade_ms: number;
-            /**
-             * Format: float
-             * @default 0.9990000128746033
-             */
-            forget: number;
-            /**
-             * Format: float
-             * @default 0.10000000149011612
-             */
-            loading: number;
-            /**
-             * Format: int32
-             * @default 0
-             */
-            main_lane: number;
-            /** @default mrc */
-            mode: components["schemas"]["BeamMode"];
-            /** @default measured */
-            noise: components["schemas"]["NoiseModel"];
-            /** @default [] */
-            nulls_deg: number[];
-            /**
-             * Format: double
-             * @default 0
-             */
-            offset_hz: number;
-            /** @default [] */
-            reference_lanes: number[];
-            /**
-             * @default {
-             *       "kind": "wired"
-             *     }
-             */
-            steer: components["schemas"]["SteerSource"];
-            /**
-             * Format: int32
-             * @default 5000
-             */
-            steer_timeout_ms: number;
-            /**
-             * Format: float
-             * @default 0.05000000074505806
-             */
-            step: number;
-            /**
-             * Format: int32
-             * @default 1
-             */
-            taps: number;
-            /**
-             * Format: int32
-             * @default 200
-             */
-            update_ms: number;
-        };
-        BeamformerReading: {
-            at: string;
-            band_full?: boolean;
-            /** Format: float */
-            cancelled_db?: number | null;
-            diverged?: boolean;
-            /** Format: float */
-            loading_used?: number;
-            mode?: components["schemas"]["BeamMode"];
-            no_steer?: boolean;
-            null_depths_db?: number[];
-            nulls_deg: number[];
-            /** Format: double */
-            out_center_hz?: number;
-            /** Format: double */
-            out_rate?: number;
-            /** Format: float */
-            output_db: number;
-            pattern?: number[];
-            /** Format: int32 */
-            resets?: number;
-            singular?: boolean;
-            /** Format: float */
-            sinr_gain_db?: number | null;
-            /** Format: float */
-            snr_db?: number | null;
-            /** Format: int32 */
-            steer_age_ms?: number | null;
-            /** Format: float */
-            steer_deg?: number | null;
-            steer_stale?: boolean;
-            weights: components["schemas"]["LaneWeight"][];
-        };
-        /** @enum {string} */
-        BeamMode: "mrc" | "das" | "mvdr" | "lcmv" | "gsc" | "canceller" | "cma";
+        /**
+         * @description Where baseband comes from: a channel a radio runs, or an encoder running on its own clock.
+         *     Every baseband input takes both.
+         * @enum {string}
+         */
+        BasebandOrigin: "channel" | "encoder";
         BearingRay: {
             /** Format: float */
             confidence: number;
@@ -2781,143 +2828,18 @@ export interface components {
         };
         /** @enum {string} */
         BearingSource: "array" | "sweep" | "mark";
-        BeastExportStatus: {
-            address: string;
-            /** Format: int32 */
-            clients: number;
-            error?: string | null;
-            /** Format: int64 */
-            frames: number;
-            listening: boolean;
-            node: string;
-        };
-        BleAddress: {
-            address: string;
-            kind: components["schemas"]["BleAddressKind"];
-        };
-        /** @enum {string} */
-        BleAddressKind: "public" | "random_static" | "resolvable_private" | "non_resolvable_private" | "reserved";
-        BleAdi: {
-            /** Format: int32 */
-            data_id: number;
-            /** Format: int32 */
-            set: number;
-        };
-        BleAdvert: {
-            address?: components["schemas"]["BleAddress"] | null;
-            adi?: components["schemas"]["BleAdi"] | null;
-            /** Format: int32 */
-            appearance?: number | null;
-            aux?: components["schemas"]["BleAuxPointer"] | null;
-            beacon?: components["schemas"]["BleBeacon"] | null;
-            /** Format: int32 */
-            channel?: number | null;
-            data: string;
-            flags?: components["schemas"]["BleFlags"] | null;
-            /** Format: float */
-            level_dbfs: number;
-            manufacturer?: components["schemas"]["BleManufacturer"][];
-            name?: string | null;
-            pdu: components["schemas"]["BlePdu"];
-            phy: components["schemas"]["BlePhy"];
-            /** Format: int32 */
-            repeats?: number;
-            services?: components["schemas"]["BleService"][];
-            target?: components["schemas"]["BleAddress"] | null;
-            /** Format: int32 */
-            tx_power_dbm?: number | null;
-            uri?: string | null;
-        };
-        BleAuxPointer: {
-            /** Format: int32 */
-            channel: number;
-            /** Format: int32 */
-            offset_us: number;
-            phy: components["schemas"]["BlePhy"];
-        };
-        BleBeacon: {
-            /** Format: int32 */
-            major: number;
-            /** Format: int32 */
-            measured_dbm: number;
-            /** Format: int32 */
-            minor: number;
-            /** @enum {string} */
-            type: "ibeacon";
-            uuid: string;
-        } | {
-            id: string;
-            /** Format: int32 */
-            measured_dbm: number;
-            /** @enum {string} */
-            type: "alt_beacon";
-        } | {
-            instance: string;
-            namespace: string;
-            /** Format: int32 */
-            tx_power_dbm: number;
-            /** @enum {string} */
-            type: "eddystone_uid";
-        } | {
-            /** Format: int32 */
-            tx_power_dbm: number;
-            /** @enum {string} */
-            type: "eddystone_url";
-            url: string;
-        } | {
-            /** Format: int32 */
-            adverts: number;
-            /** Format: int32 */
-            battery_mv?: number | null;
-            /** Format: float */
-            temperature_c?: number | null;
-            /** @enum {string} */
-            type: "eddystone_tlm";
+        /** @description Bearings relative to the array; `heading_deg` turns them to true north. */
+        BearingView: {
             /** Format: double */
-            uptime_s: number;
-        } | {
-            eid: string;
-            /** Format: int32 */
-            tx_power_dbm: number;
-            /** @enum {string} */
-            type: "eddystone_eid";
-        } | {
-            maintained: boolean;
-            /** @enum {string} */
-            type: "find_my";
-        } | {
-            identifier: string;
-            /** @enum {string} */
-            type: "exposure_notification";
-        } | {
-            model: string;
-            /** @enum {string} */
-            type: "fast_pair";
-        };
-        BleFlags: {
-            general: boolean;
-            le_only: boolean;
-            limited: boolean;
-        };
-        /** @enum {string} */
-        BleLink: "channel" | "band";
-        BleManufacturer: {
-            company?: string | null;
-            /** Format: int32 */
-            company_id: number;
-            data: string;
-        };
-        BleParams: {
-            link?: components["schemas"]["BleLink"];
-        };
-        /** @enum {string} */
-        BlePdu: "adv_ind" | "adv_direct_ind" | "adv_nonconn_ind" | "scan_req" | "scan_rsp" | "connect_ind" | "adv_scan_ind" | "adv_ext_ind" | "aux_adv_ind" | "aux_connect_rsp";
-        /** @enum {string} */
-        BlePhy: "le1m" | "le2m" | "le_coded_s8" | "le_coded_s2" | "le_coded";
-        BleService: {
-            data?: string | null;
-            name?: string | null;
-            uuid: string;
+            heading_deg?: number | null;
+            needles: components["schemas"]["Needle"][];
+            /**
+             * Format: float
+             * @description The spread of the first needle.
+             */
+            sigma_deg?: number | null;
+            /** @description Levels round the circle from the array's forward direction, clockwise. */
+            spectrum: number[];
         };
         Bookmark: {
             /** Format: double */
@@ -2928,75 +2850,15 @@ export interface components {
             label: string;
             mode?: string | null;
         };
-        BroadcastData: {
-            bytes: number[];
-            label?: number[];
-            media_type: string;
-            name: string;
-            /** Format: int32 */
-            protocol?: number | null;
-            /** Format: int32 */
-            service_id?: number | null;
-        };
-        BroadcastService: {
-            /** Format: int32 */
-            bitrate_kbps?: number | null;
-            /** Format: int32 */
-            id: number;
-            kind: components["schemas"]["BroadcastServiceKind"];
-            label: string;
-            language?: string | null;
-            selected?: boolean;
-        };
-        /** @enum {string} */
-        BroadcastServiceKind: "audio" | "data" | "video";
-        BroadcastStatus: {
-            audio_error?: string | null;
-            /** Format: int32 */
-            audio_frames_bad?: number;
-            /** Format: int32 */
-            audio_frames_ok?: number;
-            /** Format: float */
-            bit_error_rate?: number | null;
-            /** Format: int32 */
-            bitrate_kbps?: number | null;
-            code_rate?: string | null;
-            data_error?: string | null;
-            /** Format: int32 */
-            data_groups_bad?: number;
-            /** Format: int32 */
-            data_groups_ok?: number;
-            dynamic_label?: string | null;
-            /** Format: int32 */
-            ensemble_id?: number | null;
-            ensemble_label?: string | null;
-            /** Format: int32 */
-            frames_bad?: number;
-            /** Format: int32 */
-            frames_ok?: number;
-            /** Format: float */
-            frequency_error_hz: number;
-            label?: string | null;
-            locked: boolean;
-            /** Format: int32 */
-            service_id?: number | null;
-            services?: components["schemas"]["BroadcastService"][];
-            /** Format: float */
-            snr_db: number;
-            superframe?: components["schemas"]["SuperframeStatus"] | null;
+        /** @description A numeric range a setting must hold. */
+        Bounds_f64: {
+            /** @description The range excludes `min`. */
+            above?: boolean;
             /** Format: double */
-            symbol_rate?: number | null;
-            system: components["schemas"]["BroadcastSystem"];
-            text?: string | null;
-            transmission_mode?: components["schemas"]["DabTransmissionMode"] | null;
-            video_error?: string | null;
-            /** Format: int32 */
-            video_frames_bad?: number;
-            /** Format: int32 */
-            video_frames_ok?: number;
+            max: number;
+            /** Format: double */
+            min: number;
         };
-        /** @enum {string} */
-        BroadcastSystem: "dab" | "dab_plus" | "dvb_s" | "dvb_s2" | "dvb_t" | "dvb_t2" | "drm30" | "drm_plus";
         /** @enum {string} */
         CallGate: "frames" | "squelch";
         Callsign: {
@@ -3018,6 +2880,7 @@ export interface components {
             /** @description Continuous analog filter widths, for hardware whose IF filter is not a discrete menu. */
             bandwidth_ranges?: components["schemas"]["Range"][];
             bandwidths: number[];
+            bank?: components["schemas"]["ClockBank"] | null;
             bias_tee?: boolean;
             /** Format: double */
             clean_fraction?: number | null;
@@ -3051,7 +2914,7 @@ export interface components {
             tx_streams?: number;
         };
         /** @enum {string} */
-        Capability: "log" | "station" | "geo" | "bearing" | "spot" | "voice" | "duration" | "text" | "picture" | "clip";
+        Capability: "log" | "station" | "geo" | "bearing" | "spot" | "voice" | "duration" | "text" | "picture" | "clip" | "track";
         CapturedImage: {
             at: string;
             /** Format: int32 */
@@ -3084,70 +2947,11 @@ export interface components {
             name: string;
             tle: string;
         };
-        CfarKind: {
-            /** @enum {string} */
-            kind: "ca";
-        } | {
-            /** @enum {string} */
-            kind: "os";
-            /** Format: float */
-            rank: number;
-        } | {
-            /** @enum {string} */
-            kind: "go";
+        Cell: {
+            faint?: boolean;
+            text: string;
+            title?: string | null;
         };
-        CfarParams: {
-            /**
-             * Format: int32
-             * @default 1
-             */
-            guard_doppler: number;
-            /**
-             * Format: int32
-             * @default 2
-             */
-            guard_range: number;
-            /**
-             * @default {
-             *       "kind": "ca"
-             *     }
-             */
-            kind: components["schemas"]["CfarKind"];
-            /**
-             * Format: float
-             * @default 5
-             */
-            min_doppler_hz: number;
-            /**
-             * Format: float
-             * @default 1
-             */
-            min_range_km: number;
-            /**
-             * Format: float
-             * @default 8
-             */
-            min_snr_db: number;
-            /**
-             * Format: double
-             * @default 0.00001
-             */
-            pfa: number;
-            /**
-             * Format: int32
-             * @default 4
-             */
-            train_doppler: number;
-            /**
-             * Format: int32
-             * @default 8
-             */
-            train_range: number;
-            /** @default range */
-            window: components["schemas"]["CfarWindow"];
-        };
-        /** @enum {string} */
-        CfarWindow: "range" | "plane";
         Channel: components["schemas"]["ChannelMode"] & {
             name: string;
             power?: components["schemas"]["Power"];
@@ -3165,6 +2969,16 @@ export interface components {
             channel: number;
             /** Format: int32 */
             device_set: number;
+        };
+        /**
+         * @description Lowest and highest occupied offset from the channel frequency, as its decoder lays it out.
+         *     The one way to place a channel: a sideband sits on its own side, never centred on a width.
+         */
+        ChannelBand: {
+            /** Format: double */
+            high_hz: number;
+            /** Format: double */
+            low_hz: number;
         };
         ChannelCapabilities: {
             antennas: string[];
@@ -3190,28 +3004,65 @@ export interface components {
             stream_formats?: string[];
         };
         ChannelDescriptor: {
-            /** Format: double */
+            /** @description One of the plain analog voice modes a channel cycles through when retyped by hotkey. */
+            analog_voice?: boolean;
+            /** @description Where a fresh channel of this type sits around its frequency, as the decoder lays it out. */
+            band: components["schemas"]["ChannelBand"];
+            /**
+             * Format: double
+             * @description The widest signal the decoder takes, for sizing only. Where a channel sits around its
+             *     frequency is its `ChannelBand`, never this width centred.
+             */
             bandwidth_hz: number;
             calls?: components["schemas"]["CallGate"] | null;
-            can_transmit?: boolean;
-            choices?: components["schemas"]["ParamChoice"][];
+            click?: components["schemas"]["ClickProfile"];
             defaults?: components["schemas"]["ChannelSettings"] | null;
             emits?: components["schemas"]["EventKind"][];
             family?: components["schemas"]["DecoderFamily"];
             has_audio?: boolean;
             has_video?: boolean;
+            /** @description Signal ID can name this decoder's signal: it has `signatures`. */
             identifiable?: boolean;
             /** Format: double */
             input_rate_hz: number;
-            limits?: components["schemas"]["ParamLimit"][];
+            /** @description The demodulator already levels its audio, so an added AGC stage is redundant. */
+            levels_audio?: boolean;
             name: string;
             needs_position?: boolean;
             ports?: components["schemas"]["PortSpec"][];
+            /** @description The form a channel node renders for this decoder's settings, in order. */
+            settings?: components["schemas"]["SettingField"][];
+            /** @description How this decoder's signal shows on the air, for Signal ID. */
+            signatures?: components["schemas"]["SignalSignature"][];
             summary?: string;
+            trial?: components["schemas"]["SignalTrial"] | null;
+            trunking?: components["schemas"]["TrunkSpec"] | null;
             type_id: string;
+            verification?: components["schemas"]["Verification"];
+        };
+        /**
+         * @description The few facts every channel face shows in one footer, whatever the decoder. Each is unset
+         *     while the decoder cannot tell.
+         */
+        ChannelHealth: {
+            /**
+             * Format: float
+             * @description Frames or blocks that failed their check, per second.
+             */
+            errors_per_s?: number | null;
+            /**
+             * Format: double
+             * @description How far the signal sits from the tuned frequency.
+             */
+            freq_error_hz?: number | null;
+            /** @description The decoder holds sync, carrier or frame lock. */
+            lock?: boolean | null;
+            /** Format: float */
+            snr_db?: number | null;
         };
         ChannelInfo: {
             audio_recordings?: components["schemas"]["AudioRecordingStatus"][];
+            band?: components["schemas"]["ChannelBand"] | null;
             baseband_recording?: components["schemas"]["RecordingStatus"] | null;
             /** Format: int32 */
             id: number;
@@ -3253,273 +3104,28 @@ export interface components {
             mode: "dmr";
         });
         ChannelNode: {
+            audio?: components["schemas"]["AudioProcessing"];
             channel_type: string;
             tuning_locked?: boolean;
         };
+        /**
+         * @description A decoder's settings as the wire carries them: its type id and its own settings object.
+         *
+         *     Only the decoder that owns `type_id` knows the shape of `settings`; everything else passes it
+         *     through untouched.
+         */
         ChannelParams: {
-            settings: components["schemas"]["NfmParams"];
-            /** @enum {string} */
-            type: "nfm";
-        } | {
-            settings: components["schemas"]["SelcallParams"];
-            /** @enum {string} */
-            type: "selcall";
-        } | {
-            settings: components["schemas"]["AmParams"];
-            /** @enum {string} */
-            type: "am";
-        } | {
-            settings: components["schemas"]["SsbParams"];
-            /** @enum {string} */
-            type: "ssb";
-        } | {
-            settings: components["schemas"]["WfmParams"];
-            /** @enum {string} */
-            type: "wfm";
-        } | {
-            settings: components["schemas"]["PocsagParams"];
-            /** @enum {string} */
-            type: "pocsag";
-        } | {
-            settings: components["schemas"]["FlexParams"];
-            /** @enum {string} */
-            type: "flex";
-        } | {
-            settings: components["schemas"]["ErmesParams"];
-            /** @enum {string} */
-            type: "ermes";
-        } | {
-            settings: components["schemas"]["EotParams"];
-            /** @enum {string} */
-            type: "eot";
-        } | {
-            settings: components["schemas"]["SarsatParams"];
-            /** @enum {string} */
-            type: "sarsat";
-        } | {
-            settings: components["schemas"]["AdsbParams"];
-            /** @enum {string} */
-            type: "adsb";
-        } | {
-            settings: components["schemas"]["AisParams"];
-            /** @enum {string} */
-            type: "ais";
-        } | {
-            settings: components["schemas"]["AprsParams"];
-            /** @enum {string} */
-            type: "aprs";
-        } | {
-            settings: components["schemas"]["RttyParams"];
-            /** @enum {string} */
-            type: "rtty";
-        } | {
-            settings: components["schemas"]["MorseParams"];
-            /** @enum {string} */
-            type: "morse";
-        } | {
-            settings: components["schemas"]["CwSkimmerParams"];
-            /** @enum {string} */
-            type: "cw_skimmer";
-        } | {
-            settings: components["schemas"]["NavtexParams"];
-            /** @enum {string} */
-            type: "navtex";
-        } | {
-            settings: components["schemas"]["AcarsParams"];
-            /** @enum {string} */
-            type: "acars";
-        } | {
-            settings: components["schemas"]["AtvParams"];
-            /** @enum {string} */
-            type: "atv";
-        } | {
-            settings: components["schemas"]["SstvParams"];
-            /** @enum {string} */
-            type: "sstv";
-        } | {
-            settings: components["schemas"]["DabParams"];
-            /** @enum {string} */
-            type: "dab";
-        } | {
-            settings: components["schemas"]["DatvParams"];
-            /** @enum {string} */
-            type: "datv";
-        } | {
-            settings: components["schemas"]["DvbtParams"];
-            /** @enum {string} */
-            type: "dvbt";
-        } | {
-            settings: components["schemas"]["DrmParams"];
-            /** @enum {string} */
-            type: "drm";
-        } | {
-            settings: components["schemas"]["DmrParams"];
-            /** @enum {string} */
-            type: "dmr";
-        } | {
-            settings: components["schemas"]["DstarParams"];
-            /** @enum {string} */
-            type: "dstar";
-        } | {
-            settings: components["schemas"]["YsfParams"];
-            /** @enum {string} */
-            type: "ysf";
-        } | {
-            settings: components["schemas"]["NxdnParams"];
-            /** @enum {string} */
-            type: "nxdn";
-        } | {
-            settings: components["schemas"]["P25Params"];
-            /** @enum {string} */
-            type: "p25";
-        } | {
-            settings: components["schemas"]["DpmrParams"];
-            /** @enum {string} */
-            type: "dpmr";
-        } | {
-            settings: components["schemas"]["M17Params"];
-            /** @enum {string} */
-            type: "m17";
-        } | {
-            settings: components["schemas"]["TetraParams"];
-            /** @enum {string} */
-            type: "tetra";
-        } | {
-            settings: components["schemas"]["TetrapolParams"];
-            /** @enum {string} */
-            type: "tetrapol";
-        } | {
-            settings: components["schemas"]["WsjtParams"];
-            /** @enum {string} */
-            type: "ft8";
-        } | {
-            settings: components["schemas"]["WsjtParams"];
-            /** @enum {string} */
-            type: "ft4";
-        } | {
-            settings: components["schemas"]["PskParams"];
-            /** @enum {string} */
-            type: "psk";
-        } | {
-            settings: components["schemas"]["WsprParams"];
-            /** @enum {string} */
-            type: "wspr";
-        } | {
-            settings: components["schemas"]["FreeDvParams"];
-            /** @enum {string} */
-            type: "freedv";
-        } | {
-            settings: components["schemas"]["IdentParams"];
-            /** @enum {string} */
-            type: "ident";
-        } | {
-            settings: components["schemas"]["RadioClockParams"];
-            /** @enum {string} */
-            type: "radio_clock";
-        } | {
-            settings: components["schemas"]["GnssParams"];
-            /** @enum {string} */
-            type: "gnss";
-        } | {
-            settings: components["schemas"]["VorParams"];
-            /** @enum {string} */
-            type: "vor";
-        } | {
-            settings: components["schemas"]["IlsParams"];
-            /** @enum {string} */
-            type: "ils";
-        } | {
-            settings: components["schemas"]["DscParams"];
-            /** @enum {string} */
-            type: "dsc";
-        } | {
-            settings: components["schemas"]["InmarsatStdcParams"];
-            /** @enum {string} */
-            type: "inmarsat_stdc";
-        } | {
-            settings: components["schemas"]["InmarsatAeroParams"];
-            /** @enum {string} */
-            type: "inmarsat_aero";
-        } | {
-            settings: components["schemas"]["Vdl2Params"];
-            /** @enum {string} */
-            type: "vdl2";
-        } | {
-            settings: components["schemas"]["HfdlParams"];
-            /** @enum {string} */
-            type: "hfdl";
-        } | {
-            settings: components["schemas"]["IridiumParams"];
-            /** @enum {string} */
-            type: "iridium";
-        } | {
-            settings: components["schemas"]["DectParams"];
-            /** @enum {string} */
-            type: "dect";
-        } | {
-            settings: components["schemas"]["GsmParams"];
-            /** @enum {string} */
-            type: "gsm";
-        } | {
-            settings: components["schemas"]["AptParams"];
-            /** @enum {string} */
-            type: "apt";
-        } | {
-            settings: components["schemas"]["LrptParams"];
-            /** @enum {string} */
-            type: "lrpt";
-        } | {
-            settings: components["schemas"]["WefaxParams"];
-            /** @enum {string} */
-            type: "wefax";
-        } | {
-            settings: components["schemas"]["RadiosondeParams"];
-            /** @enum {string} */
-            type: "radiosonde";
-        } | {
-            settings: components["schemas"]["LoraParams"];
-            /** @enum {string} */
-            type: "lora";
-        } | {
-            settings: components["schemas"]["RemoteIdParams"];
-            /** @enum {string} */
-            type: "remote_id";
-        } | {
-            settings: components["schemas"]["BleParams"];
-            /** @enum {string} */
-            type: "ble";
-        } | {
-            settings: components["schemas"]["WifiOccupancyParams"];
-            /** @enum {string} */
-            type: "wifi_occupancy";
-        } | {
-            settings: components["schemas"]["IsmSurveyParams"];
-            /** @enum {string} */
-            type: "ism_survey";
-        } | {
-            settings: components["schemas"]["IsmParams"];
-            /** @enum {string} */
-            type: "ism";
-        } | {
-            settings: components["schemas"]["WmbusParams"];
-            /** @enum {string} */
-            type: "wmbus";
-        } | {
-            settings: components["schemas"]["NoiseFigureParams"];
-            /** @enum {string} */
-            type: "noise_figure";
-        } | {
-            settings: components["schemas"]["PerParams"];
-            /** @enum {string} */
-            type: "per";
-        } | {
-            settings: components["schemas"]["SidParams"];
-            /** @enum {string} */
-            type: "sid";
-        } | {
-            settings: components["schemas"]["StanagParams"];
-            /** @enum {string} */
-            type: "stanag";
+            /**
+             * @description The settings as asked, held while the decoder shapes some of them into `settings`, so a
+             *     later change shapes from what was asked. Absent while the two agree.
+             */
+            asked?: {
+                [key: string]: unknown;
+            } | null;
+            settings?: {
+                [key: string]: unknown;
+            };
+            type: string;
         };
         ChannelSettings: {
             blanker?: components["schemas"]["NoiseBlankerSettings"];
@@ -3528,9 +3134,20 @@ export interface components {
              * @description The frequency the decoder listens on, whatever any radio happens to be tuned to. A radio
              *     that cannot reach it simply does not carry this channel.
              */
-            frequency_hz: number;
+            frequency_hz?: number;
+            if_filter?: components["schemas"]["IfFilter"];
             params: components["schemas"]["ChannelParams"];
             squelch?: components["schemas"]["Squelch"];
+        };
+        /**
+         * @description What a running decoder reports about itself between events: the standard health footer,
+         *     readouts for its node face and the options it found for `Live` settings, keyed by the
+         *     setting.
+         */
+        ChannelStatus: {
+            choices?: components["schemas"]["ParamChoice"][];
+            health?: components["schemas"]["ChannelHealth"];
+            readouts?: components["schemas"]["Field"][];
         };
         ChannelTarget: {
             /** Format: double */
@@ -3547,8 +3164,31 @@ export interface components {
         ChannelTypesResponse: {
             types: components["schemas"]["ChannelDescriptor"][];
         };
+        ChatTalker: {
+            allowed: boolean;
+            id: string;
+            name: string;
+            /** @description False while the chat has not tied the voice to a user: `id` is a stand-in. */
+            verified: boolean;
+        };
         /** @enum {string} */
         CheckStatus: "ok" | "warn" | "fail";
+        /**
+         * @description A chirp spread spectrum family Signal ID dechirps a sweeping signal against: the sweep
+         *     widths and the spreading factors, chips per symbol as a power of two, it may use.
+         */
+        ChirpSweep: {
+            bandwidths_hz: number[];
+            /** Format: int32 */
+            max_spreading_factor: number;
+            /** Format: int32 */
+            min_spreading_factor: number;
+        };
+        /**
+         * @description The shape of the impulses a click remover looks for in this decoder's audio.
+         * @enum {string}
+         */
+        ClickProfile: "discriminator" | "detector" | "vocoder";
         ClickRemovalSettings: {
             enabled?: boolean;
             /** Format: float */
@@ -3567,6 +3207,17 @@ export interface components {
             };
             /** @enum {string} */
             type: "PublishPose";
+        } | {
+            /**
+             * @description Asks the server's time, stamped with the asker's own in microseconds since the Unix
+             *     epoch. A pose source asks so it can stamp its fixes on the server's clock.
+             */
+            data: {
+                /** Format: int64 */
+                sent_us: number;
+            };
+            /** @enum {string} */
+            type: "SyncClock";
         } | {
             data: {
                 fit?: components["schemas"]["SurfaceFit"] | null;
@@ -3618,6 +3269,14 @@ export interface components {
             data: components["schemas"]["Pointer"];
             /** @enum {string} */
             type: "Point";
+        } | {
+            /** @description One frame of a keyed Microphone node: base64 of mono 16-bit little-endian PCM at 48 kHz. */
+            data: {
+                node: string;
+                pcm: string;
+            };
+            /** @enum {string} */
+            type: "Speak";
         };
         ClientsResponse: {
             /** Format: int32 */
@@ -3630,48 +3289,24 @@ export interface components {
             started_at?: string | null;
             tag?: string | null;
         };
-        /** @enum {string} */
-        ClutterMethod: "eca_batch" | "eca_sliding" | "nlms" | "block_nlms" | "off";
-        ClutterParams: {
-            /**
-             * Format: float
-             * @default 50
-             */
-            batch_ms: number;
-            /**
-             * Format: int32
-             * @default 0
-             */
-            doppler_taps: number;
-            /**
-             * Format: float
-             * @default 25
-             */
-            extension_ms: number;
-            /**
-             * Format: int32
-             * @default 2
-             */
-            lead: number;
-            /**
-             * Format: float
-             * @default 0.00009999999747378752
-             */
-            loading: number;
-            /** @default eca_batch */
-            method: components["schemas"]["ClutterMethod"];
-            /**
-             * Format: float
-             * @default 15
-             */
-            reach_km: number;
-            /**
-             * Format: float
-             * @default 0.05000000074505806
-             */
-            step: number;
-            /** @default true */
-            taper: boolean;
+        ClockBank: {
+            id: string;
+            /** Format: int32 */
+            lane: number;
+            /** Format: int32 */
+            lanes: number;
+        };
+        /**
+         * @description One two-way time exchange in microseconds since the Unix epoch: `sent_us` on the asker's
+         *     clock, the other two on the answerer's.
+         */
+        ClockReply: {
+            /** Format: int64 */
+            received_us: number;
+            /** Format: int64 */
+            replied_us: number;
+            /** Format: int64 */
+            sent_us: number;
         };
         Codeplug: {
             channels?: components["schemas"]["Channel"][];
@@ -3719,6 +3354,14 @@ export interface components {
         Coherence: "none" | "time_sync" | "phase_coherent";
         /** @enum {string} */
         ComponentSource: "rust" | "web" | "native";
+        /**
+         * @description Shows a field only while another field holds one of these values; with none listed, while
+         *     that field is set at all.
+         */
+        Condition: {
+            any_of: unknown[];
+            key: string;
+        };
         Contact: {
             kind?: components["schemas"]["ContactKind"];
             name: string;
@@ -3728,14 +3371,68 @@ export interface components {
         };
         /** @enum {string} */
         ContactKind: "private" | "group" | "all";
+        Control: {
+            options: components["schemas"]["ParamOption"][];
+            /** @enum {string} */
+            type: "choice";
+        } | (components["schemas"]["NumberSpec"] & {
+            /** @enum {string} */
+            type: "number";
+        }) | {
+            /** @enum {string} */
+            type: "toggle";
+        } | {
+            max_len?: number | null;
+            optional?: boolean;
+            placeholder?: string | null;
+            /** @description Masked while shown, as a key is. */
+            secret?: boolean;
+            /** @enum {string} */
+            type: "text";
+        } | {
+            options: components["schemas"]["PresetOption"][];
+            /** @enum {string} */
+            type: "preset";
+        } | {
+            fallback: components["schemas"]["Control"];
+            /** @enum {string} */
+            type: "live";
+        } | {
+            empty?: string | null;
+            item: components["schemas"]["SettingField"][];
+            /** @enum {string} */
+            type: "list";
+        } | {
+            /** @description What no lane picked means, shown in place of `none`. */
+            empty?: string | null;
+            /**
+             * @description Never offers the lane the setting at this key holds; a lane picked there leaves
+             *     this setting.
+             */
+            except?: string | null;
+            pick: components["schemas"]["LanePick"];
+            /** @enum {string} */
+            type: "lanes";
+        } | {
+            max_len: number;
+            spec: components["schemas"]["NumberSpec"];
+            /** @enum {string} */
+            type: "numbers";
+        } | {
+            empty: string;
+            /** @enum {string} */
+            type: "serial_port";
+        };
         ControlAck: {
             error?: string | null;
+            /** @description The target follows another controller with a better pass, so this command waits its turn. */
+            outranked?: boolean;
             sweep?: components["schemas"]["SweepStatus"] | null;
             target: string;
             verb?: components["schemas"]["ControlVerb"] | null;
         };
         /** @enum {string} */
-        ControlVerb: "tune" | "doppler" | "sweep" | "point";
+        ControlVerb: "tune" | "doppler" | "sweep" | "point" | "run";
         ConversionIssue: {
             field?: string | null;
             item?: string | null;
@@ -3749,46 +3446,6 @@ export interface components {
             issues: components["schemas"]["ConversionIssue"][];
             source_model?: string | null;
             target_model: string;
-        };
-        CorrelatorNode: {
-            settings?: components["schemas"]["CorrelatorParams"];
-        };
-        CorrelatorParams: {
-            /**
-             * Format: double
-             * @default null
-             */
-            bandwidth_hz: number | null;
-            /**
-             * Format: int32
-             * @default 1024
-             */
-            bins: number;
-            /**
-             * Format: int32
-             * @default 256
-             */
-            channels: number;
-            /**
-             * Format: float
-             * @default 1
-             */
-            integrate_s: number;
-            /**
-             * Format: double
-             * @default 0
-             */
-            offset_hz: number;
-            /** @default false */
-            overlap: boolean;
-        };
-        CorrelatorReading: {
-            at: string;
-            baselines: components["schemas"]["Baseline"][];
-            /** Format: int64 */
-            frames?: number;
-            /** Format: float */
-            integrated_s: number;
         };
         CpsCodeplugDetail: components["schemas"]["CpsCodeplugInfo"] & {
             codeplug: components["schemas"]["Codeplug"];
@@ -3969,80 +3626,14 @@ export interface components {
         CreatePresetRequest: {
             name: string;
         };
+        CreateTestWorkspacesRequest: {
+            /** Format: float */
+            scale?: number;
+        };
         CreateWorkspaceRequest: {
             name: string;
             snapshot?: components["schemas"]["WorkspaceSnapshot"] | null;
         };
-        CwSkimmerParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            /** Format: int32 */
-            max_signals?: number;
-            /** Format: float */
-            threshold_db?: number;
-            /** Format: float */
-            wpm?: number | null;
-        };
-        CwSkimmerSpot: {
-            /** Format: float */
-            offset_hz: number;
-            /** Format: float */
-            snr_db: number;
-            text: string;
-            /** Format: float */
-            wpm: number;
-        };
-        /** @enum {string} */
-        DabMode: "auto" | "dab" | "dab_plus";
-        DabParams: {
-            mode?: components["schemas"]["DabMode"];
-            /** Format: int32 */
-            service_id?: number | null;
-            transmission_mode?: components["schemas"]["DabTransmissionMode"];
-        };
-        /** @enum {string} */
-        DabTransmissionMode: "auto" | "i" | "ii" | "iii" | "iv";
-        DataLinkMessage: {
-            crc_ok: boolean;
-            details: unknown;
-            /** Format: int32 */
-            fec_corrected?: number | null;
-            /** Format: float */
-            frequency_error_hz?: number | null;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            message_type: string;
-            raw?: string | null;
-            /** Format: float */
-            snr_db?: number | null;
-            station?: string | null;
-            text?: string | null;
-        };
-        /** @enum {string} */
-        DatvCodeRate: "auto" | "half" | "two_thirds" | "three_quarters" | "five_sixths" | "seven_eighths";
-        DatvParams: {
-            code_rate?: components["schemas"]["DatvCodeRate"];
-            /** Format: int32 */
-            input_stream?: number | null;
-            /** Format: int32 */
-            program?: number | null;
-            roll_off?: components["schemas"]["DatvRollOff"];
-            standard?: components["schemas"]["DatvStandard"];
-            /** Format: int32 */
-            superframe_payload?: number;
-            /** Format: int32 */
-            superframe_reference?: number;
-            superframe_search?: boolean;
-            superframes?: boolean;
-            /** Format: double */
-            symbol_rate?: number;
-        };
-        /** @enum {string} */
-        DatvRollOff: "pct35" | "pct25" | "pct20" | "pct15" | "pct10" | "pct5";
-        /** @enum {string} */
-        DatvStandard: "dvb_s" | "dvb_s2";
         /**
          * @description Whether a source lands its own DC term at the tuned centre, and whether the blocker that
          *     removes it starts on.
@@ -4063,257 +3654,18 @@ export interface components {
             sinks?: string[];
             view?: components["schemas"]["Presentation"] | null;
         };
+        /**
+         * @description One decoded event: the kind it is and that kind's own payload.
+         *
+         *     The payload travels as JSON text: building one on the DSP thread costs one buffer however many
+         *     fields it has, and the control plane parses it when it reads.
+         */
         DecoderEvent: {
-            data: components["schemas"]["Transmission"];
-            /** @enum {string} */
-            kind: "transmission";
-        } | {
-            data: components["schemas"]["RdsUpdate"];
-            /** @enum {string} */
-            kind: "rds";
-        } | {
-            data: components["schemas"]["PocsagMessage"];
-            /** @enum {string} */
-            kind: "pocsag";
-        } | {
-            data: components["schemas"]["FlexMessage"];
-            /** @enum {string} */
-            kind: "flex";
-        } | {
-            data: components["schemas"]["ErmesMessage"];
-            /** @enum {string} */
-            kind: "ermes";
-        } | {
-            data: components["schemas"]["EotMessage"];
-            /** @enum {string} */
-            kind: "eot";
-        } | {
-            data: components["schemas"]["SarsatMessage"];
-            /** @enum {string} */
-            kind: "sarsat";
-        } | {
-            data: components["schemas"]["TetrapolMessage"];
-            /** @enum {string} */
-            kind: "tetrapol";
-        } | {
-            data: components["schemas"]["AdsbMessage"];
-            /** @enum {string} */
-            kind: "adsb";
-        } | {
-            data: components["schemas"]["AisMessage"];
-            /** @enum {string} */
-            kind: "ais";
-        } | {
-            data: components["schemas"]["AprsPacket"];
-            /** @enum {string} */
-            kind: "aprs";
-        } | {
-            data: components["schemas"]["RttyText"];
-            /** @enum {string} */
-            kind: "rtty";
-        } | {
-            data: components["schemas"]["MorseText"];
-            /** @enum {string} */
-            kind: "morse";
-        } | {
-            data: components["schemas"]["CwSkimmerSpot"];
-            /** @enum {string} */
-            kind: "cw_skimmer";
-        } | {
-            data: components["schemas"]["SelcallSequence"];
-            /** @enum {string} */
-            kind: "selcall";
-        } | {
-            data: components["schemas"]["NavtexMessage"];
-            /** @enum {string} */
-            kind: "navtex";
-        } | {
-            data: components["schemas"]["AcarsMessage"];
-            /** @enum {string} */
-            kind: "acars";
-        } | {
-            data: components["schemas"]["ToneSquelchStatus"];
-            /** @enum {string} */
-            kind: "tone";
-        } | {
-            data: components["schemas"]["ScramblerStatus"];
-            /** @enum {string} */
-            kind: "scrambler";
-        } | {
-            data: components["schemas"]["DvFrame"];
-            /** @enum {string} */
-            kind: "dv";
-        } | {
-            data: components["schemas"]["VoiceCall"];
-            /** @enum {string} */
-            kind: "call";
-        } | {
-            data: components["schemas"]["WsjtMessage"];
-            /** @enum {string} */
-            kind: "ft8";
-        } | {
-            data: components["schemas"]["WsjtMessage"];
-            /** @enum {string} */
-            kind: "ft4";
-        } | {
-            data: components["schemas"]["PskText"];
-            /** @enum {string} */
-            kind: "psk";
-        } | {
-            data: components["schemas"]["WsprSpot"];
-            /** @enum {string} */
-            kind: "wspr";
-        } | {
-            data: components["schemas"]["IdentReport"];
-            /** @enum {string} */
-            kind: "ident";
-        } | {
-            data: components["schemas"]["BroadcastData"];
-            /** @enum {string} */
-            kind: "broadcast_data";
-        } | {
-            data: components["schemas"]["BroadcastStatus"];
-            /** @enum {string} */
-            kind: "broadcast";
-        } | {
-            data: components["schemas"]["RadioClockFrame"];
-            /** @enum {string} */
-            kind: "radio_clock";
-        } | {
-            data: components["schemas"]["GnssFrame"];
-            /** @enum {string} */
-            kind: "gnss";
-        } | {
-            data: components["schemas"]["SstvPicture"];
-            /** @enum {string} */
-            kind: "sstv";
-        } | {
-            data: components["schemas"]["VorReading"];
-            /** @enum {string} */
-            kind: "vor";
-        } | {
-            data: components["schemas"]["IlsReading"];
-            /** @enum {string} */
-            kind: "ils";
-        } | {
-            data: components["schemas"]["DataLinkMessage"];
-            /** @enum {string} */
-            kind: "dsc";
-        } | {
-            data: components["schemas"]["DataLinkMessage"];
-            /** @enum {string} */
-            kind: "inmarsat_stdc";
-        } | {
-            data: components["schemas"]["DataLinkMessage"];
-            /** @enum {string} */
-            kind: "inmarsat_aero";
-        } | {
-            data: components["schemas"]["DataLinkMessage"];
-            /** @enum {string} */
-            kind: "vdl2";
-        } | {
-            data: components["schemas"]["DataLinkMessage"];
-            /** @enum {string} */
-            kind: "hfdl";
-        } | {
-            data: components["schemas"]["DataLinkMessage"];
-            /** @enum {string} */
-            kind: "iridium";
-        } | {
-            data: components["schemas"]["DfBearing"];
-            /** @enum {string} */
-            kind: "df";
-        } | {
-            data: components["schemas"]["DfEstimate"];
-            /** @enum {string} */
-            kind: "df_fix";
-        } | {
-            data: components["schemas"]["RadarTrackEvent"];
-            /** @enum {string} */
-            kind: "radar";
-        } | {
-            data: components["schemas"]["RadarSites"];
-            /** @enum {string} */
-            kind: "radar_sites";
-        } | {
-            data: components["schemas"]["NavGuide"];
-            /** @enum {string} */
-            kind: "nav";
-        } | {
-            data: components["schemas"]["SatelliteFix"];
-            /** @enum {string} */
-            kind: "satellite";
-        } | {
-            data: components["schemas"]["DectFrame"];
-            /** @enum {string} */
-            kind: "dect";
-        } | {
-            data: components["schemas"]["GsmFrame"];
-            /** @enum {string} */
-            kind: "gsm";
-        } | {
-            data: components["schemas"]["AptImage"];
-            /** @enum {string} */
-            kind: "apt";
-        } | {
-            data: components["schemas"]["LrptImage"];
-            /** @enum {string} */
-            kind: "lrpt";
-        } | {
-            data: components["schemas"]["WefaxPicture"];
-            /** @enum {string} */
-            kind: "wefax";
-        } | {
-            data: components["schemas"]["RadiosondeFrame"];
-            /** @enum {string} */
-            kind: "radiosonde";
-        } | {
-            data: components["schemas"]["LoraFrame"];
-            /** @enum {string} */
-            kind: "lora";
-        } | {
-            data: components["schemas"]["RemoteIdFrame"];
-            /** @enum {string} */
-            kind: "remote_id";
-        } | {
-            data: components["schemas"]["BleAdvert"];
-            /** @enum {string} */
-            kind: "ble";
-        } | {
-            data: components["schemas"]["WifiOccupancyReport"];
-            /** @enum {string} */
-            kind: "wifi_occupancy";
-        } | {
-            data: components["schemas"]["IsmSurveyReport"];
-            /** @enum {string} */
-            kind: "ism_survey";
-        } | {
-            data: components["schemas"]["IsmMessage"];
-            /** @enum {string} */
-            kind: "ism";
-        } | {
-            data: components["schemas"]["WmbusMessage"];
-            /** @enum {string} */
-            kind: "wmbus";
-        } | {
-            data: components["schemas"]["NoiseFigureReport"];
-            /** @enum {string} */
-            kind: "noise_figure";
-        } | {
-            data: components["schemas"]["PerReport"];
-            /** @enum {string} */
-            kind: "per";
-        } | {
-            data: components["schemas"]["SidReport"];
-            /** @enum {string} */
-            kind: "sid";
-        } | {
-            data: components["schemas"]["StanagReport"];
-            /** @enum {string} */
-            kind: "stanag";
+            data: unknown;
+            kind: components["schemas"]["EventKind"];
         };
-        /** @enum {string} */
-        DecoderFamily: "analog_voice" | "digital_voice" | "aviation" | "marine" | "amateur" | "paging" | "video" | "broadcast" | "weather" | "utility";
+        /** @description The palette group a decoder sits in. */
+        DecoderFamily: string;
         DecoderLogEntry: {
             at: string;
             callsign?: components["schemas"]["Callsign"] | null;
@@ -4354,6 +3706,8 @@ export interface components {
         };
         DecoderLogNode: {
             group?: components["schemas"]["LogGroupKey"] | null;
+            /** Format: int32 */
+            limit?: number | null;
         };
         DecoderLogResponse: {
             /** Format: int64 */
@@ -4361,111 +3715,6 @@ export interface components {
             entries: components["schemas"]["DecoderLogEntry"][];
             /** Format: int64 */
             total: number;
-        };
-        /** @enum {string} */
-        DectArc: "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h";
-        /** @enum {string} */
-        DectBand: "eu" | "us";
-        /** @enum {string} */
-        DectCapability: "extended_fp_info" | "double_duplex_bearer" | "double_slot" | "half_slot" | "full_slot" | "frequency_control" | "page_repetition" | "co_setup_on_dummy" | "cl_uplink" | "cl_downlink" | "basic_a_field_setup" | "advanced_a_field_setup" | "b_field_setup" | "cf_messages" | "in_minimum_delay" | "in_normal_delay" | "ip_error_detection" | "ip_error_correction" | "multibearer_connections" | "adpcm" | "gap_basic_speech" | "non_voice_circuit_switched" | "non_voice_packet_switched" | "standard_authentication" | "standard_ciphering" | "location_registration" | "sim_services" | "non_static_fixed_part" | "ciss_services" | "clms_service" | "coms_service" | "access_rights_requests" | "external_handover" | "connection_handover" | "crfp_encryption" | "relay_v2" | "prolonged_preamble" | "frequency_replacement" | "mac_suspend_resume" | "ipq_service" | "extended_fp_info2" | "f_mms_interworking" | "basic_odap" | "gme_transport" | "ip_roaming" | "ethernet" | "token_ring" | "ip" | "ppp" | "v24" | "rap_part1" | "isdn_intermediate_system" | "gps_synchronized" | "tpui_registration" | "emergency_call" | "asymmetric_bearers" | "lrms" | "data_service_profile_d" | "dprs_class3_or4" | "dprs_class2" | "isdn_data_services" | "long_slot640" | "long_slot672" | "eu_mux" | "ipf_advanced" | "sipf_channel" | "gf_channel" | "ule_wrs_delayed_paging" | "extended_fp_info3" | "no_emission_any_carrier" | "wideband_voice" | "packet_data1" | "packet_data2" | "packet_data3" | "packet_data4" | "packet_data5" | "extended_wideband_voice" | "permanent_clir" | "third_party_conference" | "intrusion_call" | "call_deflection" | "multiple_lines" | "no_emission" | "ng_dect5" | "u_nemo" | "u_nemo_opportunistic" | "ule_phase1" | "ule_phase1_revised" | "ule_phase2" | "ule_phase3" | "re_keying" | "dsaa2" | "dsc2" | "light_data" | "half_slot_second_half" | "modulation_bpsk" | "modulation_qpsk" | "modulation8psk" | "modulation16qam" | "modulation64qam" | "high_level_a_field" | "wireless_microphone" | "audio_microphone" | "audio_low_latency_microphone" | "audio_speaker" | "audio_high_resolution" | "audio_gaming_headset";
-        /** @enum {string} */
-        DectCipherState: "clear" | "requested" | "confirmed" | "active" | "stopped";
-        DectFrame: {
-            /** Format: int32 */
-            bursts: number;
-            capabilities?: components["schemas"]["DectCapability"][];
-            /** Format: int32 */
-            carrier?: number | null;
-            /** Format: double */
-            carrier_hz?: number | null;
-            extended_carriers?: boolean;
-            /** Format: int32 */
-            fmid?: number | null;
-            handsets?: number[];
-            identity?: components["schemas"]["DectIdentity"] | null;
-            /** Format: float */
-            level_dbfs: number;
-            /** Format: int32 */
-            multiframe?: number | null;
-            /** Format: int32 */
-            pmid?: number | null;
-            /** Format: int32 */
-            pscn?: number | null;
-            /** Format: int32 */
-            rf_carriers?: number | null;
-            security: components["schemas"]["DectSecurity"];
-            side: components["schemas"]["DectSide"];
-            /** Format: int32 */
-            slot_pair?: number | null;
-            /** Format: int32 */
-            transceivers?: number | null;
-            update: components["schemas"]["DectUpdate"];
-            voice?: components["schemas"]["DectVoice"] | null;
-        };
-        DectIdentity: {
-            arc: components["schemas"]["DectArc"];
-            /** Format: int32 */
-            eic?: number | null;
-            /** Format: int32 */
-            emc?: number | null;
-            /** Format: int32 */
-            fil?: number | null;
-            /** Format: int32 */
-            fpn?: number | null;
-            /** Format: int32 */
-            fps?: number | null;
-            /** Format: int32 */
-            gop?: number | null;
-            /** Format: int32 */
-            mcc?: number | null;
-            /** Format: int32 */
-            mnc?: number | null;
-            multicell?: boolean | null;
-            pari: string;
-            /** Format: int32 */
-            poc?: number | null;
-            rfpi: string;
-            /** Format: int32 */
-            rpn: number;
-            sari_available: boolean;
-        };
-        DectParams: {
-            band?: components["schemas"]["DectBand"];
-            sides?: components["schemas"]["DectSides"];
-            span?: components["schemas"]["DectSpan"];
-        };
-        DectSecurity: {
-            authentication_supported?: boolean | null;
-            /** Format: int32 */
-            cipher_key_index?: number | null;
-            cipher_state: components["schemas"]["DectCipherState"];
-            ciphering_supported?: boolean | null;
-            dsaa2_supported?: boolean | null;
-            dsc2_supported?: boolean | null;
-            /** Format: int32 */
-            encryption_events?: number;
-            last_command?: string | null;
-        };
-        /** @enum {string} */
-        DectSide: "rfp" | "pp";
-        /** @enum {string} */
-        DectSides: "both" | "rfp" | "pp";
-        /** @enum {string} */
-        DectSpan: "carrier" | "band";
-        /** @enum {string} */
-        DectUpdate: "identity" | "system_info" | "capabilities" | "encryption" | "paging" | "bearer" | "voice";
-        DectVoice: {
-            /** Format: int32 */
-            encrypted?: number;
-            /** Format: int32 */
-            frames: number;
-            /** Format: int32 */
-            late?: number;
-            playing: boolean;
-            /** Format: int32 */
-            unsynced?: number;
-            /** Format: int32 */
-            x_crc_errors?: number;
         };
         DeletedCount: {
             /** Format: int64 */
@@ -4478,23 +3727,7 @@ export interface components {
         DenoiseModelsResponse: {
             models: components["schemas"]["DenoiseModelStatus"][];
         };
-        DenoiseModelState: {
-            /** @enum {string} */
-            state: "missing";
-        } | {
-            /** Format: int64 */
-            received: number;
-            /** @enum {string} */
-            state: "downloading";
-        } | {
-            /** @enum {string} */
-            state: "ready";
-        } | {
-            error: string;
-            /** @enum {string} */
-            state: "failed";
-        };
-        DenoiseModelStatus: components["schemas"]["DenoiseModelState"] & {
+        DenoiseModelStatus: components["schemas"]["ModelState"] & {
             /** Format: int64 */
             bytes: number;
             model: components["schemas"]["DenoiseModel"];
@@ -4506,6 +3739,8 @@ export interface components {
             /** Format: float */
             strength?: number;
         };
+        /** @description Which driver opens a radio: a built-in or a device plugin's id. */
+        DeviceBackend: string;
         DeviceClaim: {
             device: string;
             node: string;
@@ -4516,7 +3751,7 @@ export interface components {
          */
         DeviceFault: "unplugged" | "in_use" | "permissions" | "other";
         DeviceInfo: {
-            driver: string;
+            driver: components["schemas"]["DeviceBackend"];
             key: string;
             label: string;
             profile?: components["schemas"]["DeviceProfile"] | null;
@@ -4525,9 +3760,12 @@ export interface components {
         DeviceNode: {
             device?: components["schemas"]["DeviceRef"] | null;
             locked_streams?: number[];
+            radio_use?: components["schemas"]["RadioUse"];
             split_tuning?: boolean;
+            stopped?: boolean;
         };
         DeviceProfile: {
+            bank?: components["schemas"]["ClockBank"] | null;
             coherence?: components["schemas"]["Coherence"];
             duplex: components["schemas"]["Duplex"];
             freq_ranges: components["schemas"]["Range"][];
@@ -4541,11 +3779,12 @@ export interface components {
             tx_streams: number;
         };
         DeviceRef: {
-            backend: string;
+            backend: components["schemas"]["DeviceBackend"];
             key?: string | null;
             serial?: string | null;
         };
         DeviceSet: {
+            activity?: components["schemas"]["RadioActivity"];
             agc_gains?: components["schemas"]["AgcGain"][];
             capabilities: components["schemas"]["Capabilities"];
             channels: components["schemas"]["ChannelInfo"][];
@@ -4564,13 +3803,18 @@ export interface components {
             /** Format: int64 */
             overruns?: number;
             playback?: components["schemas"]["PlaybackStatus"] | null;
+            pre_roll?: components["schemas"]["PreRollStatus"] | null;
+            /** @description What the radio is used for, narrowed to what it can do. */
+            radio_use?: components["schemas"]["RadioUse"];
             recording?: components["schemas"]["RecordingStatus"] | null;
             refused?: components["schemas"]["SettingsRefused"] | null;
             /** @description One scan per decoder that is being driven. */
             scanners?: components["schemas"]["ScannerStatus"][];
             settings: components["schemas"]["DeviceSettings"];
             status: components["schemas"]["DeviceSetStatus"];
-            time_machine?: components["schemas"]["TimeMachineStatus"] | null;
+            transmit?: components["schemas"]["TransmitStatus"] | null;
+            /** @description The uses its duplex offers. */
+            uses?: components["schemas"]["RadioUse"][];
             virtual_lanes?: components["schemas"]["VirtualLane"][];
         };
         /** @enum {string} */
@@ -4596,42 +3840,14 @@ export interface components {
             tuning?: components["schemas"]["Tuning"] | null;
         };
         DevicesResponse: {
+            /** @description Ids of the radios added by address, which `DELETE /api/devices/network` removes. */
+            adopted?: string[];
+            /** @description Every backend this server drives, built-in or plugin, for labels, reach and address hints. */
+            backends?: components["schemas"]["BackendSpec"][];
             claims?: components["schemas"]["DeviceClaim"][];
             devices: components["schemas"]["DeviceInfo"][];
-        };
-        /** @enum {string} */
-        DfAlgorithm: "bartlett" | "capon" | "music" | "root_music" | "esprit";
-        DfBearing: {
-            /** Format: float */
-            accuracy_m?: number | null;
-            /** Format: float */
-            bearing_deg: number;
-            /** Format: float */
-            confidence: number;
-            /** Format: double */
-            freq_hz?: number | null;
-            /** Format: float */
-            heading_deg?: number | null;
-            /** Format: float */
-            heading_sigma_deg?: number | null;
-            /** Format: double */
-            lat?: number | null;
-            likelihood?: number[];
-            /** Format: double */
-            lon?: number | null;
-            /** Format: float */
-            mirror_deg?: number | null;
-            moving?: boolean;
-            node?: string;
-            others?: components["schemas"]["DfOtherPeak"][];
-            /** Format: float */
-            relative_deg?: number | null;
-            /** Format: float */
-            sigma_deg?: number;
-            /** Format: float */
-            snr_db?: number | null;
-            source?: components["schemas"]["BearingSource"];
-            station_id?: string | null;
+            synthetic: boolean;
+            unreached?: components["schemas"]["UnreachedRadio"][];
         };
         DfEstimate: {
             converged: boolean;
@@ -4666,156 +3882,17 @@ export interface components {
             samples: number;
             stations?: components["schemas"]["DfStation"][];
         };
+        /** @description A triangulation as a read returns it: its state and the readouts its face shows. */
+        DfFusionView: {
+            state: components["schemas"]["DfFusionState"];
+            status: components["schemas"]["ChannelStatus"];
+        };
         DfMission: {
             array?: string | null;
             /** Format: double */
             center_hz?: number | null;
             device_sets?: number[];
             position?: components["schemas"]["PositionLink"] | null;
-        };
-        DfNode: {
-            settings?: components["schemas"]["DfParams"];
-        };
-        DfOtherPeak: {
-            /** Format: float */
-            bearing_deg: number;
-            /** Format: float */
-            confidence: number;
-            /** Format: float */
-            sigma_deg: number;
-        };
-        DfParams: {
-            /** @default music */
-            algorithm: components["schemas"]["DfAlgorithm"];
-            /**
-             * Format: double
-             * @default 1
-             */
-            azimuth_step_deg: number;
-            /**
-             * Format: double
-             * @default 20000
-             */
-            bandwidth_hz: number;
-            /**
-             * Format: float
-             * @default 0.5
-             */
-            carry_over: number;
-            /** @default false */
-            elevation: boolean;
-            /** @default false */
-            forward_backward: boolean;
-            /**
-             * Format: float
-             * @default 0.0010000000474974513
-             */
-            loading: number;
-            /**
-             * Format: int32
-             * @default 2
-             */
-            max_peaks: number;
-            /**
-             * Format: double
-             * @default 0
-             */
-            offset_hz: number;
-            /**
-             * Format: int32
-             * @default 500
-             */
-            report_ms: number;
-            /**
-             * Format: int32
-             * @default 0
-             */
-            smoothing: number;
-            /** @default dominance */
-            source_rule: components["schemas"]["SourceRule"];
-            /**
-             * Format: int32
-             * @default null
-             */
-            sources: number | null;
-            /**
-             * Format: float
-             * @default 6
-             */
-            squelch_db: number;
-            /** @default null */
-            station_id: string | null;
-            /** @default both */
-            ula_side: components["schemas"]["UlaSide"];
-            /**
-             * Format: float
-             * @default 20
-             */
-            yaw_gate_dps: number;
-        };
-        DfPeak: {
-            /** Format: float */
-            confidence: number;
-            /** Format: float */
-            elevation_deg?: number | null;
-            /** Format: float */
-            fit?: number;
-            /** Format: float */
-            mirror_deg?: number | null;
-            /** Format: float */
-            mirror_true_deg?: number | null;
-            /** Format: float */
-            power_db: number;
-            /** Format: float */
-            relative_deg: number;
-            /** Format: float */
-            sigma_deg: number;
-            /** Format: float */
-            true_deg?: number | null;
-        };
-        DfReading: {
-            algorithm?: components["schemas"]["DfAlgorithm"];
-            aliasing: boolean;
-            /** Format: float */
-            aperture_wavelengths?: number;
-            at: string;
-            /** Format: double */
-            azimuth_deg?: number | null;
-            /** Format: float */
-            eig_ratio_db?: number;
-            eigenvalues_db?: number[];
-            /** Format: float */
-            fit?: number;
-            /** Format: double */
-            freq_hz?: number;
-            /** Format: int32 */
-            gated_blocks?: number;
-            /** Format: float */
-            heading_sigma_deg?: number | null;
-            /** Format: float */
-            lambda12_db?: number;
-            likelihood?: number[];
-            likelihood_true?: boolean;
-            mirror?: boolean;
-            mode_aliasing?: boolean;
-            peaks: components["schemas"]["DfPeak"][];
-            pseudospectrum: number[];
-            rotating?: boolean;
-            singular?: boolean;
-            /** Format: float */
-            snapshots?: number;
-            /** Format: float */
-            snr_db?: number;
-            /** Format: int32 */
-            sources: number;
-            sources_auto: boolean;
-            /** Format: float */
-            spacing_ratio?: number;
-            /** Format: float */
-            span_db?: number;
-            squelched: boolean;
-            station?: components["schemas"]["LatLon"] | null;
-            table_out_of_range?: boolean;
         };
         DfStation: {
             /** Format: float */
@@ -4847,6 +3924,8 @@ export interface components {
              *     one.
              */
             dropped: number;
+            /** @description Every server part that panicked since the server started. */
+            faults: components["schemas"]["PartFault"][];
             generated_at: string;
             log: components["schemas"]["LogLine"][];
         };
@@ -4878,42 +3957,6 @@ export interface components {
             radio_id?: string | null;
             time_slot?: components["schemas"]["TimeSlot"];
         };
-        DmrChannelEntry: {
-            /** Format: int64 */
-            freq_hz: number;
-            /** Format: int32 */
-            lcn: number;
-        };
-        DmrDiscovery: {
-            enabled?: boolean;
-            /** Format: int32 */
-            max_probes?: number;
-            ranges?: components["schemas"]["DmrSearchRange"][];
-        };
-        DmrParams: {
-            ignore_crc?: boolean;
-            slots?: components["schemas"]["DmrSlots"];
-        };
-        DmrSearchRange: {
-            /** Format: int64 */
-            end_hz: number;
-            /** Format: int64 */
-            start_hz: number;
-            /** Format: int64 */
-            step_hz: number;
-        };
-        /** @enum {string} */
-        DmrSlots: "both" | "one" | "two";
-        DmrTrunkNode: {
-            channel_map?: components["schemas"]["DmrChannelEntry"][];
-            /** Format: int64 */
-            control_hz?: number | null;
-            discovery?: components["schemas"]["DmrDiscovery"];
-            ignore_crc?: boolean;
-            protocol?: components["schemas"]["DmrTrunkProtocol"];
-        };
-        /** @enum {string} */
-        DmrTrunkProtocol: "auto" | "capacity_plus" | "hytera_xpt" | "tier_three";
         DoctorCheck: {
             detail: string;
             hint?: string | null;
@@ -4926,129 +3969,76 @@ export interface components {
             platform: string;
             version: string;
         };
-        /** @enum {string} */
-        DopplerWindow: "hann" | "blackman_harris" | "rectangular";
-        DpmrParams: Record<string, never>;
         DraggedNode: {
             node: string;
             position: components["schemas"]["Position"];
-        };
-        /** @enum {string} */
-        DrmMode: "auto" | "drm30" | "drm_plus";
-        DrmParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            mode?: components["schemas"]["DrmMode"];
-            /** Format: int32 */
-            service?: number | null;
         };
         DroppedNode: {
             id: string;
             kind: string;
             label?: string | null;
         };
-        DscParams: Record<string, never>;
-        DstarParams: Record<string, never>;
         /** @enum {string} */
         Duplex: "rx_only" | "tx_only" | "half" | "full";
-        /** @enum {string} */
-        DvbtBandwidth: "khz250" | "khz333" | "khz500" | "mhz1" | "mhz1_7" | "mhz2" | "mhz5" | "mhz10" | "mhz6" | "mhz7" | "mhz8";
-        DvbtParams: {
-            bandwidth?: components["schemas"]["DvbtBandwidth"];
-            low_priority?: boolean;
-            /** Format: int32 */
-            plp?: number | null;
-            /** Format: int32 */
-            program?: number | null;
-            standard?: components["schemas"]["DvbtStandard"];
-        };
-        /** @enum {string} */
-        DvbtStandard: "dvb_t" | "dvb_t2";
-        DvChannelDefinition: {
-            /** Format: int32 */
-            channel: number;
-            /** Format: int32 */
-            color_code?: number | null;
-            /** Format: int64 */
-            rx_hz: number;
-            /** Format: int64 */
-            tx_hz: number;
-        };
-        DvFrame: {
-            /** Format: int32 */
-            algorithm_id?: number | null;
-            /** Format: int32 */
-            channel?: number | null;
-            channel_definition?: components["schemas"]["DvChannelDefinition"] | null;
-            /** Format: int32 */
-            color_code?: number | null;
+        EllipseView: {
+            /** Format: float */
+            angle_deg: number;
+            /** Format: float */
+            ellipticity_deg: number;
             /**
-             * @description Whether the burst came from a trunked site's control channel rather than one of its
-             *     traffic channels, where the air interface says so outright.
+             * Format: float
+             * @description Its sign gives the sense of rotation.
              */
-            control_channel?: boolean | null;
-            crc_verified?: boolean | null;
-            data?: string | null;
-            /** Format: int32 */
-            destination?: number | null;
-            destination_call?: string | null;
-            emergency?: boolean | null;
-            encrypted?: boolean | null;
-            /** Format: int32 */
-            errors_corrected: number;
-            group_call?: boolean | null;
-            /** Format: int32 */
-            key_id?: number | null;
-            kind: components["schemas"]["DvFrameKind"];
-            /** Format: double */
-            lat?: number | null;
-            late_entry?: boolean | null;
-            /** Format: double */
-            lon?: number | null;
-            /** Format: int32 */
-            manufacturer_id?: number | null;
-            message_indicator?: string | null;
-            mode: components["schemas"]["DvMode"];
-            /** Format: int32 */
-            network_id?: number | null;
-            opcode?: string | null;
-            /** Format: int32 */
-            position_error_m?: number | null;
-            /** Format: int32 */
-            rest_channel?: number | null;
-            /** Format: int32 */
-            site_id?: number | null;
-            /** Format: int32 */
-            slot?: number | null;
-            slot_activity?: components["schemas"]["DvSlotActivity"][];
-            /** Format: int32 */
-            source?: number | null;
-            source_call?: string | null;
-            /** Format: int32 */
-            system_id?: number | null;
-            talker_alias?: string | null;
-            text?: string | null;
-            trunk_protocol?: components["schemas"]["DvTrunkProtocol"] | null;
-            vendor?: components["schemas"]["Vendor"] | null;
-            via?: string | null;
+            v: number;
         };
-        /** @enum {string} */
-        DvFrameKind: "header" | "voice" | "terminator" | "control" | "data";
-        /** @enum {string} */
-        DvMode: "dmr" | "dstar" | "ysf" | "nxdn" | "p25" | "dpmr" | "m17" | "freedv" | "tetra";
-        DvSlotActivity: {
-            activity: string;
-            /** Format: int32 */
-            destination?: number | null;
-            /** Format: int32 */
-            destination_hash?: number | null;
-            /** Format: int32 */
-            logical_channel?: number | null;
-            /** Format: int32 */
-            slot: number;
+        /** @description One mode the server can transmit, built in or loaded as a plugin. */
+        EncoderDescriptor: {
+            /**
+             * Format: double
+             * @description The width the signal stays inside at the default settings.
+             */
+            bandwidth_hz: number;
+            /** @description What a fresh encoder starts on. */
+            defaults?: {
+                [key: string]: unknown;
+            };
+            input?: components["schemas"]["EncoderInput"];
+            /** @description The form of one message, in order. Only a message encoder has one. */
+            message?: components["schemas"]["SettingField"][];
+            name: string;
+            /**
+             * Format: double
+             * @description The baseband rate the encoder produces.
+             */
+            rate_hz: number;
+            /** @description The form an encoder node renders for its settings, in order. */
+            settings?: components["schemas"]["SettingField"][];
+            summary?: string;
+            type_id: string;
         };
-        /** @enum {string} */
-        DvTrunkProtocol: "capacity_plus" | "hytera_xpt" | "tier_three";
+        /**
+         * @description What an encoder turns into a signal.
+         * @enum {string}
+         */
+        EncoderInput: "audio" | "message";
+        EncoderMessage: {
+            /** @description One message, shaped by the form its encoder declares. */
+            message: {
+                [key: string]: unknown;
+            };
+        };
+        EncoderNode: {
+            /** @description What a voice encoder's audio runs through before it is modulated. */
+            audio?: components["schemas"]["AudioProcessing"];
+            encoder_type: string;
+            /** @description The encoder's own settings object, absent fields taking its defaults. */
+            settings?: {
+                [key: string]: unknown;
+            };
+        };
+        EncoderTypesResponse: {
+            types: components["schemas"]["EncoderDescriptor"][];
+        };
         Entity: {
             event: components["schemas"]["DecoderEvent"];
             first_seen: string;
@@ -5068,77 +4058,11 @@ export interface components {
             kind: components["schemas"]["EventKind"];
             source: string;
         };
-        /** @enum {string} */
-        EotArming: "normal" | "arming" | "armed";
-        /** @enum {string} */
-        EotBattery: "not_monitored" | "very_low" | "low" | "ok";
-        EotMessage: {
-            /** Format: int32 */
-            errors_corrected: number;
-            report: components["schemas"]["EotReport"];
-            /** Format: int32 */
-            unit_address: number;
-        };
-        EotParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-        };
-        EotReport: (components["schemas"]["EotStatus"] & {
-            /** @enum {string} */
-            unit: "rear";
-        }) | (components["schemas"]["HotRequest"] & {
-            /** @enum {string} */
-            unit: "head";
-        });
-        EotStatus: {
-            arming: components["schemas"]["EotArming"];
-            battery: components["schemas"]["EotBattery"];
-            /** Format: int32 */
-            battery_charge_pct: number;
-            /** Format: int32 */
-            chaining: number;
-            confirmed: boolean;
-            discretionary: boolean;
-            marker_battery_low: boolean;
-            marker_light: boolean;
-            /** Format: int32 */
-            message_type: number;
-            motion: boolean;
-            /** Format: int32 */
-            pressure_psig: number;
-            turbine: boolean;
-            valve_ok: boolean;
-        };
-        ErmesMessage: {
-            /** Format: int32 */
-            alert: number;
-            /** Format: int32 */
-            errors_corrected: number;
-            /** Format: int32 */
-            local_address: number;
-            /** Format: int32 */
-            message_number: number;
-            payload: components["schemas"]["PagerPayload"];
-            text: string;
-            urgent: boolean;
-        };
-        ErmesParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            invert?: boolean;
-        };
         /**
          * @description Which part of the server refused. Stable, unlike the wording in `error`.
          * @enum {string}
          */
         ErrorCode: "request" | "not_found" | "conflict" | "unavailable" | "engine" | "storage" | "tool" | "forbidden" | "internal" | "auth" | "rate_limited";
-        /** @enum {string} */
-        EuCategory: "undeclared" | "open" | "specific" | "certified" | "reserved";
-        EuClassification: {
-            category: components["schemas"]["EuCategory"];
-            /** Format: int32 */
-            class?: number | null;
-        };
         EventAudio: {
             media_type: string;
             url: string;
@@ -5160,9 +4084,14 @@ export interface components {
             media_type: string;
             url: string;
         };
-        /** @enum {string} */
-        EventKind: "transmission" | "rds" | "pocsag" | "flex" | "ermes" | "eot" | "sarsat" | "tetrapol" | "adsb" | "ais" | "aprs" | "rtty" | "morse" | "cw_skimmer" | "selcall" | "navtex" | "acars" | "tone" | "scrambler" | "dv" | "call" | "ft8" | "ft4" | "psk" | "wspr" | "ident" | "broadcast_data" | "broadcast" | "radio_clock" | "gnss" | "sstv" | "vor" | "ils" | "dsc" | "inmarsat_stdc" | "inmarsat_aero" | "vdl2" | "hfdl" | "iridium" | "df" | "df_fix" | "radar" | "radar_sites" | "nav" | "satellite" | "dect" | "gsm" | "apt" | "lrpt" | "wefax" | "radiosonde" | "lora" | "remote_id" | "ble" | "wifi_occupancy" | "ism_survey" | "ism" | "wmbus" | "noise_figure" | "per" | "sid" | "stanag";
+        /** @description The name an event kind goes by on the wire, in filters and in the registry. */
+        EventKind: string;
         EventKindEntry: {
+            /**
+             * @description A reading of this kind stands only inside its decoder's allocation: the decoder measures
+             *     whatever carrier it is given.
+             */
+            allocated?: boolean;
             caps: components["schemas"]["Capability"][];
             hue: components["schemas"]["Hue"];
             kind: components["schemas"]["EventKind"];
@@ -5170,6 +4099,12 @@ export interface components {
             name: string;
             noun: string;
             symbol?: components["schemas"]["Symbol"] | null;
+            /**
+             * @description A decode of this kind shows the signal is the decoder's. Free text a decoder reads out of
+             *     any noise does not.
+             */
+            verifies?: boolean;
+            views?: components["schemas"]["KindView"][];
         };
         EventOrigin: {
             node: string;
@@ -5177,6 +4112,8 @@ export interface components {
             transmission: number;
         };
         EventOutputNode: {
+            /** @description The operator's own layout for outputs that send text. Empty keeps the usual one. */
+            message?: string;
             target: components["schemas"]["EventOutputTarget"];
         };
         EventOutputStatus: {
@@ -5187,6 +4124,10 @@ export interface components {
             failed: number;
             node: string;
         };
+        /**
+         * @description Where an output sends. A service that signs in names its account and keeps only the place
+         *     inside it: the room, topic, table or bucket.
+         */
         EventOutputTarget: {
             /** @enum {string} */
             service: "recordings";
@@ -5198,10 +4139,15 @@ export interface components {
             /** @enum {string} */
             service: "csv";
         } | {
+            file: string;
+            /** @enum {string} */
+            service: "text";
+        } | {
             address: string;
             enabled?: boolean;
+            format?: string;
             /** @enum {string} */
-            service: "beast";
+            service: "feed";
         } | {
             /** Format: ipv4 */
             address: string;
@@ -5211,40 +4157,55 @@ export interface components {
             /** @enum {string} */
             service: "tunnel";
         } | {
+            account?: string;
             format?: components["schemas"]["WebhookFormat"];
             /** @enum {string} */
             service: "webhook";
-            url: string;
         } | {
-            access_token: string;
-            homeserver_url: string;
+            account?: string;
             room_id: string;
             /** @enum {string} */
             service: "matrix";
         } | {
-            broker_url: string;
-            password?: string;
+            account?: string;
             /** @enum {string} */
             service: "mqtt";
             topic: string;
-            username?: string;
         } | {
-            password?: string;
+            account?: string;
             /** @enum {string} */
             service: "postgres";
             table: string;
-            url: string;
-            username?: string;
         } | {
+            account?: string;
             bucket: string;
-            org?: string;
             /** @enum {string} */
             service: "influx";
-            token?: string;
-            url: string;
+        };
+        ExampleInfo: {
+            description: string;
+            id: string;
+            name: string;
+            needs: components["schemas"]["ExampleNeeds"];
+            node_kinds: components["schemas"]["NodeKind"][];
+        };
+        ExampleNeeds: {
+            /** Format: int32 */
+            lanes: number;
+            /** Format: double */
+            max_freq_hz: number;
+            /** Format: double */
+            min_freq_hz: number;
+            /** Format: int32 */
+            radios: number;
+            /** Format: int32 */
+            recordings: number;
+        };
+        ExamplesResponse: {
+            examples: components["schemas"]["ExampleInfo"][];
         };
         /** @enum {string} */
-        ExportFormat: "csv" | "json";
+        ExportFormat: "csv" | "json" | "txt";
         ExtraSetting: {
             default: boolean;
             group?: string | null;
@@ -5294,6 +4255,11 @@ export interface components {
             /** Format: int32 */
             width: number;
         };
+        /** @description A decoder group and the heading it shows under. */
+        FamilyEntry: {
+            id: components["schemas"]["DecoderFamily"];
+            title: string;
+        };
         Feed: {
             drives?: components["schemas"]["ControlVerb"] | null;
             payload: components["schemas"]["Payload"];
@@ -5304,7 +4270,32 @@ export interface components {
             tap?: components["schemas"]["Tap"] | null;
             via?: string[];
         };
+        /** @description A feed format as the frontend lists it. */
+        FeedEntry: {
+            default_address: string;
+            format: string;
+            kinds: components["schemas"]["KindSet"];
+            name: string;
+        };
+        FeedStatus: {
+            address: string;
+            /** Format: int32 */
+            clients: number;
+            error?: string | null;
+            format: string;
+            /** Format: int64 */
+            frames: number;
+            listening: boolean;
+            node: string;
+            /** @description What the node waits for, never a fault: a wire, a setting or data still to come. */
+            waiting?: string | null;
+        };
+        /**
+         * @description One named value of a presentation. `key` stays fixed while `label` may change or be
+         *     translated, so tables, sorts and view hints refer to `key`.
+         */
         Field: {
+            key: string;
             label: string;
             value: components["schemas"]["FieldValue"];
         };
@@ -5337,27 +4328,16 @@ export interface components {
         };
         /** @enum {string} */
         FilterMode: "keep" | "drop";
-        FlexMessage: {
-            /** Format: int64 */
-            address: number;
-            /** Format: int32 */
-            baud: number;
-            /** Format: int32 */
-            cycle: number;
-            /** Format: int32 */
-            errors_corrected: number;
-            /** Format: int32 */
-            frame: number;
-            /** Format: int32 */
-            levels: number;
-            payload: components["schemas"]["PagerPayload"];
-            phase: string;
-            text: string;
-        };
-        FlexParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            invert?: boolean;
+        /**
+         * @description How a triangulation crosses its bearings.
+         * @enum {string}
+         */
+        FixMethod: "grid" | "lines";
+        /** @description A condition a face shows as a chip. */
+        Flag: {
+            danger?: boolean;
+            label: string;
+            title: string;
         };
         FmChannel: {
             admit?: components["schemas"]["Admit"];
@@ -5367,11 +4347,32 @@ export interface components {
             squelch?: number | null;
             tx_tone?: components["schemas"]["Tone"] | null;
         };
-        /** @enum {string} */
-        FreeDvMode: "mode1600";
-        FreeDvParams: {
-            mode?: components["schemas"]["FreeDvMode"];
-            sideband?: components["schemas"]["Sideband"];
+        /**
+         * @description A frame sync word Signal ID searches a keyed FSK signal's symbols for, so a match is proven
+         *     by the framing and not only by the waveform.
+         */
+        FrameSync: {
+            /**
+             * Format: int32
+             * @description Sync word length.
+             */
+            bits: number;
+            /** Format: double */
+            deviation_hz: number;
+            /**
+             * Format: int32
+             * @description Sync words a search window must hold before the signal counts as found.
+             */
+            min_hits: number;
+            patterns: number[];
+            pulse: components["schemas"]["SyncPulse"];
+            /** Format: double */
+            symbol_rate_hz: number;
+            /**
+             * Format: int32
+             * @description Bit errors a sync word may carry and still count.
+             */
+            tolerance: number;
         };
         FrequencyRange: {
             /** Format: int64 */
@@ -5423,36 +4424,9 @@ export interface components {
             /** Format: int32 */
             vox?: number | null;
         };
-        GnssFrame: {
-            /** Format: float */
-            cn0_db_hz: number;
-            /** Format: float */
-            code_phase_chips: number;
-            /** Format: float */
-            doppler_hz: number;
-            /** Format: int32 */
-            prn: number;
-            /** Format: int32 */
-            subframe?: number | null;
-            /** Format: int32 */
-            tow_seconds?: number | null;
-            /** Format: int32 */
-            week?: number | null;
-            words?: string[];
-        };
-        GnssParams: {
-            /** Format: int32 */
-            doppler_hz?: number;
-            /** Format: int32 */
-            prn?: number;
-            /** Format: float */
-            threshold?: number;
-        };
         GpsNode: {
             source?: components["schemas"]["PositionSource"] | null;
         };
-        /** @enum {string} */
-        GpuUse: "auto" | "off";
         GroundPlaneParams: {
             /** Format: double */
             radial_slope_deg?: number;
@@ -5463,135 +4437,32 @@ export interface components {
             contacts?: string[];
             name: string;
         };
-        GsmAssignment: {
-            /** Format: int32 */
-            arfcn?: number | null;
-            channel: components["schemas"]["GsmChannelType"];
-            hopping?: components["schemas"]["GsmHopping"] | null;
-            /** Format: int32 */
-            request: number;
-            /** Format: int32 */
-            subchannel?: number | null;
-            /** Format: int32 */
-            timeslot: number;
-            /** Format: int32 */
-            timing_advance: number;
-            /** Format: int32 */
-            tsc: number;
-        };
-        /** @enum {string} */
-        GsmBand: "gsm450" | "gsm480" | "gsm850" | "gsm900" | "dcs1800" | "pcs1900";
-        /** @enum {string} */
-        GsmCcch: "separate" | "combined" | "two" | "three" | "four";
-        GsmCell: {
-            barred?: boolean;
-            ccch?: components["schemas"]["GsmCcch"] | null;
-            cell_channels?: number[];
-            /** Format: int32 */
-            cell_id?: number | null;
-            gprs?: boolean;
-            /** Format: int32 */
-            lac?: number | null;
-            mcc?: string | null;
-            mnc?: string | null;
-            /** Format: int32 */
-            ms_txpwr_max_cch?: number | null;
-            neighbours?: number[];
-            /** Format: int32 */
-            rxlev_access_min_dbm?: number | null;
-            system_information?: components["schemas"]["GsmSi"][];
-            /** Format: int32 */
-            t3212_min?: number | null;
-        };
-        /** @enum {string} */
-        GsmChannelType: "tch_f" | "tch_h" | "sdcch4" | "sdcch8" | "pdch";
-        GsmDedicated: {
-            /** Format: int32 */
-            cipher?: number | null;
-            frame: components["schemas"]["GsmLapdmFrame"];
-            identity?: components["schemas"]["GsmIdentity"] | null;
-            message?: string | null;
-            protocol?: components["schemas"]["GsmProtocol"] | null;
-            /** Format: int32 */
-            sapi: number;
-        };
-        GsmFrame: {
-            /** Format: int32 */
-            arfcn?: number | null;
-            band?: components["schemas"]["GsmBand"] | null;
-            /** Format: int32 */
-            bsic: number;
-            cgi?: string | null;
-            channel: components["schemas"]["GsmLogicalChannel"];
-            /** Format: int32 */
-            frame_number: number;
-            /** Format: float */
-            frequency_error_hz: number;
-            message: components["schemas"]["GsmMessage"];
-            raw: string;
-            /** Format: float */
-            snr_db: number;
-            /** Format: int32 */
-            subchannel?: number | null;
-            /** Format: int32 */
-            timeslot: number;
-        };
-        GsmHopping: {
-            /** Format: int32 */
-            hsn: number;
-            /** Format: int32 */
-            maio: number;
-        };
-        GsmIdentity: {
-            kind: components["schemas"]["GsmIdentityKind"];
-            value: string;
-        };
-        /** @enum {string} */
-        GsmIdentityKind: "imsi" | "imei" | "imeisv" | "tmsi";
-        /** @enum {string} */
-        GsmLapdmFrame: "i" | "rr" | "rnr" | "rej" | "sabm" | "dm" | "ui" | "disc" | "ua" | "frmr" | "unknown";
-        /** @enum {string} */
-        GsmLogicalChannel: "bcch" | "ccch" | "sdcch" | "sacch";
-        GsmMessage: {
-            cell: components["schemas"]["GsmCell"];
-            si: components["schemas"]["GsmSi"];
-            /** @enum {string} */
-            type: "system_information";
-        } | {
-            identities: components["schemas"]["GsmIdentity"][];
-            /** @enum {string} */
-            type: "paging";
-        } | {
-            assignments: components["schemas"]["GsmAssignment"][];
-            /** @enum {string} */
-            type: "immediate_assignment";
-        } | {
-            requests: number[];
-            /** @enum {string} */
-            type: "assignment_reject";
-        } | (components["schemas"]["GsmDedicated"] & {
-            /** @enum {string} */
-            type: "dedicated";
-        }) | {
-            /** Format: int32 */
-            message_type: number;
-            /** @enum {string} */
-            type: "other";
-        };
-        GsmParams: {
-            follow?: boolean;
-            paging?: boolean;
-        };
-        /** @enum {string} */
-        GsmProtocol: "rr" | "mm" | "cc" | "ss" | "sms" | "gmm" | "sm" | "other";
-        /** @enum {string} */
-        GsmSi: "si1" | "si2" | "si2bis" | "si2ter" | "si2quater" | "si3" | "si4" | "si5" | "si5bis" | "si5ter" | "si6" | "si7" | "si8" | "si9" | "si13";
-        /** @enum {string} */
-        Hand: "right" | "left" | "linear";
         /** @enum {string} */
         HeadingSource: "compass" | "course" | "fused" | "gnss" | "sensor";
-        /** @enum {string} */
-        HeightReference: "takeoff" | "ground";
+        /** @description The face's subtitle when a reading has more to say than the lane count. */
+        Headline: {
+            text: string;
+            warn?: boolean;
+        };
+        HeardSignal: {
+            /** Format: int64 */
+            at_ms: number;
+            /** Format: double */
+            hz: number;
+            /** Format: float */
+            snr_db: number;
+        };
+        /** @description A group talkgroup the system called, as the trunk node heard it. */
+        HeardTalkgroup: {
+            /**
+             * Format: int32
+             * @description Calls heard, each counted once however often the site repeats its grant.
+             */
+            calls: number;
+            /** Format: int32 */
+            id: number;
+            last_heard: string;
+        };
         Held: {
             /** @enum {string} */
             by: "hand";
@@ -5605,16 +4476,6 @@ export interface components {
             /** Format: int32 */
             stream: number;
         };
-        HfdlParams: Record<string, never>;
-        /** @enum {string} */
-        HotCommand: "status_request" | "emergency" | "other";
-        HotRequest: {
-            /** Format: int32 */
-            code: number;
-            command: components["schemas"]["HotCommand"];
-            /** Format: int32 */
-            copies: number;
-        };
         /** @enum {string} */
         Hue: "accent" | "muted" | "blue" | "cyan" | "teal" | "green" | "amber" | "orange" | "violet" | "indigo" | "pink";
         /** @enum {string} */
@@ -5627,6 +4488,8 @@ export interface components {
         };
         HuntNode: {
             clicks?: boolean;
+            /** @description The operator started the hunt; the server keeps it going across restarts and switches. */
+            running?: boolean;
             sweep?: components["schemas"]["HuntSweepParams"];
         };
         HuntSettings: {
@@ -5710,116 +4573,34 @@ export interface components {
              */
             mount_offset_deg: number;
         };
-        IdentFeatures: {
-            /** Format: float */
-            carrier_db: number;
-            /** Format: float */
-            duty: number;
-            /** Format: float */
-            envelope_variation: number;
-            /** Format: int32 */
-            frequency_levels: number;
+        /** @description A closed range of a measured quantity, in the unit its field names. */
+        HzRange: {
             /** Format: double */
-            frequency_spread_hz: number;
-            /** Format: float */
-            keying_depth_db: number;
-            /** Format: float */
-            quartic_line_db: number;
-            /** Format: float */
-            spectral_asymmetry: number;
-            /** Format: float */
-            spectral_flatness: number;
-            /** Format: float */
-            square_line_db: number;
+            high: number;
+            /** Format: double */
+            low: number;
         };
-        IdentParams: {
+        /**
+         * @description Shapes the IF ahead of the demodulator, so a neighbour is cut before it can capture it.
+         *
+         *     Edges are offsets from the channel frequency and only narrow the decoder's own passband.
+         *     Notches sit at fixed radio frequencies: a retune moves the channel, never the notch, so a notch
+         *     stays on its interferer.
+         */
+        IfFilter: {
+            enabled?: boolean;
             /** Format: double */
-            bandwidth_hz?: number;
-            /** Format: int32 */
-            interval_ms?: number;
-            /** Format: float */
-            threshold_db?: number;
+            high_hz?: number | null;
+            /** Format: double */
+            low_hz?: number | null;
+            notches?: components["schemas"]["IfNotch"][];
         };
-        IdentReport: {
-            signals?: components["schemas"]["IdentSignal"][];
-            /**
-             * Format: float
-             * @description The loudest bin over the noise floor, measured even when nothing crossed the threshold.
-             */
-            snr_db: number;
-        };
-        IdentSignal: {
+        IfNotch: {
             /** Format: double */
-            bandwidth_hz: number;
-            /** Format: double */
-            burst_ms?: number | null;
-            /** Format: double */
-            burst_period_ms?: number | null;
-            candidates?: components["schemas"]["ProtocolMatch"][];
-            /** Format: double */
-            center_offset_hz: number;
-            /** Format: float */
-            confidence: number;
-            /** Format: double */
-            deviation_hz?: number | null;
-            features: components["schemas"]["IdentFeatures"];
-            /**
-             * Format: double
-             * @description Where the signal sits on the dial, in absolute Hz.
-             */
             frequency_hz: number;
-            modulation: components["schemas"]["Modulation"];
             /** Format: double */
-            ofdm_guard_us?: number | null;
-            /** Format: double */
-            ofdm_symbol_us?: number | null;
-            sideband?: components["schemas"]["Sideband"] | null;
-            /** Format: float */
-            snr_db: number;
-            /** Format: double */
-            symbol_rate_hz?: number | null;
+            width_hz?: number;
         };
-        Illuminator: {
-            /** @enum {string} */
-            kind: "fm";
-        } | {
-            /** @enum {string} */
-            kind: "dab";
-        } | {
-            /** Format: double */
-            bandwidth_hz: number;
-            /** @enum {string} */
-            kind: "dvbt_partial";
-        } | {
-            /** Format: double */
-            bandwidth_hz: number;
-            /** @enum {string} */
-            kind: "custom";
-        };
-        /** @enum {string} */
-        IlsComponent: "localizer" | "glideslope";
-        IlsParams: {
-            component?: components["schemas"]["IlsComponent"];
-            /** Format: int32 */
-            report_ms?: number;
-        };
-        IlsReading: {
-            component: components["schemas"]["IlsComponent"];
-            /** Format: float */
-            ddm: number;
-            /** Format: float */
-            deviation_dots: number;
-            /** Format: float */
-            modulation_90: number;
-            /** Format: float */
-            modulation_150: number;
-            /** Format: float */
-            signal_db: number;
-        };
-        InmarsatAeroParams: {
-            channel?: components["schemas"]["AeroChannel"];
-        };
-        InmarsatStdcParams: Record<string, never>;
         InvertedVParams: {
             /** Format: double */
             apex_angle_deg?: number;
@@ -5850,100 +4631,6 @@ export interface components {
         };
         /** @enum {string} */
         IqOrigin: "radio" | "synthetic" | "derived";
-        IridiumParams: {
-            span?: components["schemas"]["IridiumSpan"];
-        };
-        /** @enum {string} */
-        IridiumSpan: "channel" | "mhz1" | "mhz2_5" | "mhz5" | "mhz10";
-        /** @enum {string} */
-        IsmCoding: "pwm" | "ppm" | "pcm" | "manchester";
-        /** @enum {string} */
-        IsmIntegrity: "crc" | "checksum" | "repeats";
-        /** @enum {string} */
-        IsmKind: "wifi" | "bluetooth" | "ieee802154" | "microwave_oven" | "narrowband" | "wideband" | "continuous";
-        IsmKindLoad: {
-            /** Format: float */
-            airtime: number;
-            /** Format: int32 */
-            bursts: number;
-            centres_mhz?: number[];
-            kind: components["schemas"]["IsmKind"];
-            /** Format: float */
-            mean_us: number;
-            /** Format: float */
-            peak_dbfs: number;
-        };
-        IsmMessage: {
-            alarm?: boolean | null;
-            battery_ok?: boolean | null;
-            /** Format: int32 */
-            bits: number;
-            channel?: string | null;
-            coding: components["schemas"]["IsmCoding"];
-            /** Format: int32 */
-            command?: number | null;
-            contact_open?: boolean | null;
-            /** Format: int32 */
-            humidity_pct?: number | null;
-            id: string;
-            integrity: components["schemas"]["IsmIntegrity"];
-            /** Format: float */
-            light_lux?: number | null;
-            /** Format: int32 */
-            long_us?: number | null;
-            model: string;
-            modulation: components["schemas"]["IsmModulation"];
-            /** Format: float */
-            pressure_kpa?: number | null;
-            /** Format: float */
-            rain_mm?: number | null;
-            raw: string;
-            /** Format: int32 */
-            short_us?: number | null;
-            /** Format: float */
-            snr_db: number;
-            tamper?: boolean | null;
-            /** Format: float */
-            temperature_2_c?: number | null;
-            /** Format: float */
-            temperature_c?: number | null;
-            tristate?: string | null;
-            /** Format: float */
-            uv_index?: number | null;
-            /** Format: float */
-            wind_avg_m_s?: number | null;
-            /** Format: float */
-            wind_dir_deg?: number | null;
-            /** Format: float */
-            wind_max_m_s?: number | null;
-        };
-        /** @enum {string} */
-        IsmModulation: "ook" | "fsk";
-        IsmParams: {
-            unknown?: boolean;
-        };
-        IsmSurveyParams: {
-            /** Format: float */
-            margin_db?: number;
-            span?: components["schemas"]["AirtimeSpan"];
-        };
-        IsmSurveyReport: {
-            /** Format: float */
-            busy: number;
-            /** Format: int32 */
-            dropped?: number;
-            /** Format: float */
-            floor_dbfs?: number | null;
-            /** Format: double */
-            high_hz: number;
-            kinds: components["schemas"]["IsmKindLoad"][];
-            /** Format: double */
-            low_hz: number;
-            /** Format: float */
-            measured: number;
-            /** Format: int32 */
-            window_ms: number;
-        };
         /** @enum {string} */
         IssueScope: "settings" | "radio_id" | "contact" | "group_list" | "channel" | "zone" | "scan_list" | "extension";
         /** @enum {string} */
@@ -5952,13 +4639,48 @@ export interface components {
         ItuRegion: "r1" | "r2" | "r3";
         /** @enum {string} */
         Keeps: "history" | "clips" | "pictures";
-        KindSet: ("transmission" | "rds" | "pocsag" | "flex" | "ermes" | "eot" | "sarsat" | "tetrapol" | "adsb" | "ais" | "aprs" | "rtty" | "morse" | "cw_skimmer" | "selcall" | "navtex" | "acars" | "tone" | "scrambler" | "dv" | "call" | "ft8" | "ft4" | "psk" | "wspr" | "ident" | "broadcast_data" | "broadcast" | "radio_clock" | "gnss" | "sstv" | "vor" | "ils" | "dsc" | "inmarsat_stdc" | "inmarsat_aero" | "vdl2" | "hfdl" | "iridium" | "df" | "df_fix" | "radar" | "radar_sites" | "nav" | "satellite" | "dect" | "gsm" | "apt" | "lrpt" | "wefax" | "radiosonde" | "lora" | "remote_id" | "ble" | "wifi_occupancy" | "ism_survey" | "ism" | "wmbus" | "noise_figure" | "per" | "sid" | "stanag")[];
+        KindSet: string[];
+        /**
+         * @description How the frontend lays out a kind's events beyond the plain log. Each names fields by
+         *     `Field::key`, so a renamed label keeps its column.
+         */
+        KindView: {
+            columns: string[];
+            /** @description The field that tells rows apart; unset uses the presentation's entity. */
+            key?: string | null;
+            sort?: components["schemas"]["SortKey"] | null;
+            /** @enum {string} */
+            type: "table";
+        } | {
+            field: string;
+            /** Format: double */
+            max: number;
+            /** Format: double */
+            min: number;
+            /** @enum {string} */
+            type: "meter";
+        } | {
+            fields: string[];
+            /** @enum {string} */
+            type: "trend";
+            /** Format: int32 */
+            window_s: number;
+        } | {
+            /** @enum {string} */
+            type: "picture";
+        };
         LaneLevel: {
             /** Format: float */
             peak_db: number;
             /** Format: int32 */
             stream: number;
         };
+        /**
+         * @description How a `Lanes` setting stores what is picked.
+         * @enum {string}
+         */
+        LanePick: "one" | "list" | "mask";
+        /** @description The amplitude and phase a beam puts on one lane. */
         LaneWeight: {
             /** Format: float */
             amplitude_db: number;
@@ -5974,6 +4696,17 @@ export interface components {
             lat: number;
             /** Format: double */
             lon: number;
+        };
+        /** @description One of several layers a surface holds, such as a baseline. */
+        Layer: {
+            label: string;
+            /**
+             * Format: float
+             * @description Followed over time while the layer is shown.
+             */
+            phase_deg?: number | null;
+            text: string;
+            title: string;
         };
         LicenseTextResponse: {
             id: string;
@@ -5993,6 +4726,16 @@ export interface components {
         };
         /** @enum {string} */
         LineStyle: "track" | "forecast" | "route" | "footprint";
+        /** @description How the network path to one client fares, where the transport can tell. */
+        LinkHealth: {
+            /**
+             * Format: float
+             * @description Share of the packets sent since the last report that were lost, from 0 to 1.
+             */
+            loss: number;
+            /** Format: float */
+            rtt_ms: number;
+        };
         /**
          * @description What a grouped decoder log keeps one row for.
          * @enum {string}
@@ -6006,146 +4749,52 @@ export interface components {
             message: string;
             target: string;
         };
-        /** @enum {string} */
-        LoraBandwidth: "khz7_8" | "khz10_4" | "khz15_6" | "khz20_8" | "khz31_25" | "khz41_7" | "khz62_5" | "khz125" | "khz250" | "khz500";
-        /** @enum {string} */
-        LoraCodingRate: "4/5" | "4/6" | "4/7" | "4/8";
-        LoraFrame: {
+        /** @description A point on a surface, in the surface's own axes. */
+        Mark: {
+            faint?: boolean;
+            /** Format: int32 */
+            key?: number | null;
+            label?: string | null;
+            shape: components["schemas"]["MarkShape"];
+            title?: string | null;
+            /** @description Where it was before, oldest first. */
+            trail?: number[][];
+            /**
+             * Format: double
+             * @description `y` from true north, for a surface with a bearing axis.
+             */
+            true_y?: number | null;
             /** Format: double */
-            bandwidth_hz: number;
-            coding_rate: components["schemas"]["LoraCodingRate"];
-            decoded?: components["schemas"]["LoraPayload"] | null;
-            /** Format: int32 */
-            fec_corrected: number;
-            /** Format: float */
-            frequency_error_hz: number;
-            implicit_header: boolean;
-            integrity: components["schemas"]["LoraIntegrity"];
-            inverted_iq: boolean;
-            low_data_rate: boolean;
-            payload: string;
-            /** Format: float */
-            snr_db: number;
-            /** Format: int32 */
-            spreading_factor: number;
-            /** Format: int32 */
-            sync_word: number;
-        };
-        LoraImplicitHeader: {
-            coding_rate?: components["schemas"]["LoraCodingRate"];
-            crc?: boolean;
-            /** Format: int32 */
-            length: number;
+            x: number;
+            /** Format: double */
+            y: number;
         };
         /** @enum {string} */
-        LoraIntegrity: "crc_ok" | "crc_failed" | "no_crc" | "header_failed";
-        /** @enum {string} */
-        LoraIq: "normal" | "inverted" | "both";
-        LoraKey: {
-            /** @enum {string} */
-            kind: "meshtastic_channel";
-            name: string;
-            psk: string;
-        } | {
-            /** @enum {string} */
-            kind: "meshcore_channel";
-            name: string;
-            secret: string;
-        } | {
-            app_s_key: string;
-            dev_addr: string;
-            /** @enum {string} */
-            kind: "lorawan_session";
-            nwk_s_key: string;
-        } | {
-            app_key: string;
-            /** @enum {string} */
-            kind: "lorawan_app_key";
+        MarkShape: "dot" | "cross" | "square" | "triangle";
+        /**
+         * @description How a Matrix account signs in. A token only sends events; voice needs a device of its own,
+         *     made by a password or an OAuth sign-in.
+         * @enum {string}
+         */
+        MatrixLogin: "token" | "password" | "oauth";
+        /** @description What the operator opens to approve a Matrix OAuth sign-in. */
+        MatrixSignInPrompt: {
+            /** Format: int32 */
+            expires_in_s: number;
+            user_code: string;
+            verification_uri: string;
         };
-        LoraParams: {
-            bandwidth?: components["schemas"]["LoraBandwidth"];
-            implicit_header?: components["schemas"]["LoraImplicitHeader"] | null;
-            iq?: components["schemas"]["LoraIq"];
-            keys?: components["schemas"]["LoraKey"][];
-            protocol?: components["schemas"]["LoraProtocol"];
-            spreading_factor?: components["schemas"]["LoraSpreadingFactor"];
-        };
-        LoraPayload: (components["schemas"]["LorawanFrame"] & {
+        MatrixSignInState: {
             /** @enum {string} */
-            protocol: "lorawan";
-        }) | (components["schemas"]["MeshtasticPacket"] & {
+            state: "idle";
+        } | (components["schemas"]["MatrixSignInPrompt"] & {
             /** @enum {string} */
-            protocol: "meshtastic";
-        }) | (components["schemas"]["MeshcorePacket"] & {
+            state: "pending";
+        }) | {
+            error: string;
             /** @enum {string} */
-            protocol: "meshcore";
-        });
-        /** @enum {string} */
-        LoraProtocol: "auto" | "raw" | "lorawan" | "meshtastic" | "meshcore";
-        /** @enum {string} */
-        LoraSpreadingFactor: "all" | "sf7" | "sf8" | "sf9" | "sf10" | "sf11" | "sf12";
-        LorawanFrame: {
-            ack?: boolean | null;
-            adr?: boolean | null;
-            adr_ack_req?: boolean | null;
-            cf_list_hz?: number[];
-            decrypted?: string | null;
-            dev_addr?: string | null;
-            dev_eui?: string | null;
-            /** Format: int32 */
-            dev_nonce?: number | null;
-            /** Format: int32 */
-            f_cnt?: number | null;
-            /** Format: int32 */
-            f_port?: number | null;
-            frm_payload?: string | null;
-            join_eui?: string | null;
-            /** Format: int32 */
-            join_nonce?: number | null;
-            mac_commands?: string[];
-            /** Format: int32 */
-            major: number;
-            message_type: components["schemas"]["LorawanMessageType"];
-            mic: string;
-            mic_ok?: boolean | null;
-            net_id?: string | null;
-            pending_or_class_b?: boolean | null;
-            /** Format: int32 */
-            rx_delay_s?: number | null;
-            /** Format: int32 */
-            rx1_dr_offset?: number | null;
-            /** Format: int32 */
-            rx2_data_rate?: number | null;
+            state: "failed";
         };
-        /** @enum {string} */
-        LorawanMessageType: "join_request" | "join_accept" | "unconfirmed_up" | "unconfirmed_down" | "confirmed_up" | "confirmed_down" | "rejoin_request" | "proprietary";
-        LrptImage: {
-            apids: number[];
-            complete: boolean;
-            /** Format: int32 */
-            duration_ms: number;
-            /** Format: int32 */
-            frames: number;
-            /** Format: int32 */
-            frames_corrected: number;
-            /** Format: int32 */
-            frames_failed: number;
-            /** Format: int32 */
-            lines: number;
-            mode: components["schemas"]["LrptMode"];
-            /** Format: int32 */
-            packets_lost: number;
-            /** Format: int32 */
-            seq: number;
-            /** Format: int32 */
-            width: number;
-        };
-        /** @enum {string} */
-        LrptMode: "qpsk72" | "oqpsk72" | "oqpsk80";
-        LrptParams: {
-            mode?: components["schemas"]["LrptMode"];
-        };
-        M17Params: Record<string, never>;
         MdnsState: {
             /** @enum {string} */
             state: "off";
@@ -6158,234 +4807,31 @@ export interface components {
             /** @enum {string} */
             state: "failed";
         };
+        /** @description Who the caller is. `name` is set for a signed-in user only. */
+        Me: {
+            email?: string | null;
+            name?: string | null;
+            role: components["schemas"]["UserRole"];
+            signed_in: boolean;
+        };
         /** @enum {string} */
         MergeMode: "replace" | "append" | "union";
         /** @enum {string} */
         MergePart: "contacts" | "group_lists" | "channels" | "zones" | "scan_lists" | "radio_ids" | "settings";
-        MeshcoreContent: {
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            name?: string | null;
-            node_type: components["schemas"]["MeshcoreNodeType"];
-            public_key: string;
-            signature_ok: boolean;
-            /** Format: int32 */
-            timestamp: number;
-            /** @enum {string} */
-            type: "advert";
-        } | {
-            channel?: string | null;
-            /** Format: int32 */
-            channel_hash: number;
-            sender?: string | null;
-            text?: string | null;
-            /** Format: int32 */
-            timestamp?: number | null;
-            /** @enum {string} */
-            type: "group_text";
-        } | {
-            channel?: string | null;
-            /** Format: int32 */
-            channel_hash: number;
-            data?: string | null;
-            /** Format: int32 */
-            data_type?: number | null;
-            /** @enum {string} */
-            type: "group_data";
-        } | {
-            destination: string;
-            mac: string;
-            source: string;
-            /** @enum {string} */
-            type: "encrypted";
-        } | {
-            destination: string;
-            public_key: string;
-            /** @enum {string} */
-            type: "anon_request";
-        } | {
-            /** Format: int32 */
-            checksum: number;
-            /** @enum {string} */
-            type: "ack";
-        } | {
-            /** Format: int32 */
-            auth_code: number;
-            /** Format: int32 */
-            flags: number;
-            hops: string[];
-            /** Format: int32 */
-            tag: number;
-            /** @enum {string} */
-            type: "trace";
-        } | {
-            data: string;
-            /** Format: int32 */
-            subtype: number;
-            /** @enum {string} */
-            type: "control";
-        } | {
-            data: string;
-            /** Format: int32 */
-            inner_type: number;
-            /** Format: int32 */
-            remaining: number;
-            /** @enum {string} */
-            type: "multipart";
-        } | {
-            data: string;
-            /** @enum {string} */
-            type: "raw";
-        };
-        /** @enum {string} */
-        MeshcoreNodeType: "none" | "chat" | "repeater" | "room" | "sensor" | "other";
-        MeshcorePacket: {
-            content: components["schemas"]["MeshcoreContent"];
-            path?: string[];
-            payload_type: components["schemas"]["MeshcorePayloadType"];
-            route: components["schemas"]["MeshcoreRoute"];
-            transport_codes?: number[];
-            /** Format: int32 */
-            version: number;
-        };
-        /** @enum {string} */
-        MeshcorePayloadType: "request" | "response" | "text" | "ack" | "advert" | "group_text" | "group_data" | "anon_request" | "path" | "trace" | "multipart" | "control" | "reserved" | "raw_custom";
-        /** @enum {string} */
-        MeshcoreRoute: "transport_flood" | "flood" | "direct" | "transport_direct";
-        MeshtasticContent: {
-            text: string;
-            /** @enum {string} */
-            type: "text";
-        } | {
-            /** Format: int32 */
-            altitude_m?: number | null;
-            /** Format: int32 */
-            ground_speed_kmh?: number | null;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            /** Format: int32 */
-            precision_bits?: number | null;
-            /** Format: int32 */
-            satellites?: number | null;
-            /** Format: int32 */
-            time?: number | null;
-            /** @enum {string} */
-            type: "position";
-        } | {
-            /** Format: int32 */
-            hw_model?: number | null;
-            id: string;
-            licensed: boolean;
-            long_name: string;
-            public_key?: string | null;
-            /** Format: int32 */
-            role?: number | null;
-            short_name: string;
-            /** @enum {string} */
-            type: "node_info";
-        } | {
-            kind: string;
-            metrics: components["schemas"]["MeshtasticMetric"][];
-            /** Format: int32 */
-            time?: number | null;
-            /** @enum {string} */
-            type: "telemetry";
-        } | {
-            error?: string | null;
-            route?: number[];
-            /** @enum {string} */
-            type: "routing";
-        } | {
-            route: number[];
-            route_back: number[];
-            snr_back_db: number[];
-            snr_towards_db: number[];
-            /** @enum {string} */
-            type: "traceroute";
-        } | {
-            neighbors: components["schemas"]["MeshtasticNeighbor"][];
-            /** Format: int32 */
-            node: number;
-            /** @enum {string} */
-            type: "neighbor_info";
-        } | {
-            description: string;
-            /** Format: int32 */
-            expire?: number | null;
-            /** Format: int32 */
-            id: number;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            name: string;
-            /** @enum {string} */
-            type: "waypoint";
-        } | {
-            /** Format: int32 */
-            altitude_m?: number | null;
-            firmware_version: string;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            long_name: string;
-            /** Format: int32 */
-            online_nodes?: number | null;
-            short_name: string;
-            /** @enum {string} */
-            type: "map_report";
-        } | {
-            bytes: string;
-            /** @enum {string} */
-            type: "data";
-        };
-        /** @enum {string} */
-        MeshtasticEncryption: "open" | "channel" | "pki" | "unknown";
-        MeshtasticMetric: {
-            name: string;
-            /** Format: double */
-            value: number;
-        };
-        MeshtasticNeighbor: {
-            /** Format: int32 */
-            node: number;
-            /** Format: float */
-            snr_db: number;
-        };
-        MeshtasticPacket: {
-            channel?: string | null;
-            /** Format: int32 */
-            channel_hash: number;
-            content?: components["schemas"]["MeshtasticContent"] | null;
-            encryption: components["schemas"]["MeshtasticEncryption"];
-            /** Format: int32 */
-            from: number;
-            /** Format: int32 */
-            hop_limit: number;
-            /** Format: int32 */
-            hop_start: number;
-            /** Format: int32 */
-            id: number;
-            /** Format: int32 */
-            next_hop: number;
-            /** Format: int32 */
-            port?: number | null;
-            port_name?: string | null;
-            /** Format: int32 */
-            relay_node: number;
-            /** Format: int32 */
-            reply_id?: number | null;
-            /** Format: int32 */
-            request_id?: number | null;
-            /** Format: int32 */
-            to: number;
-            via_mqtt: boolean;
-            want_ack: boolean;
+        MicrophoneNode: {
+            audio?: components["schemas"]["AudioProcessing"];
+            /**
+             * Format: int32
+             * @description How long the voice key stays open after the level falls.
+             */
+            hang_ms: number;
+            /** @description What keys the microphone: the key, the voice, or nothing. */
+            send: components["schemas"]["SendMode"];
+            /**
+             * Format: double
+             * @description Peak level, in dB below full scale, that opens the voice key.
+             */
+            threshold_db: number;
         };
         Mission: components["schemas"]["MissionBody"] & {
             controls?: components["schemas"]["MissionControl"][];
@@ -6499,19 +4945,24 @@ export interface components {
             id: number;
             name: string;
         };
+        ModelState: {
+            /** @enum {string} */
+            state: "missing";
+        } | {
+            /** Format: int64 */
+            received: number;
+            /** @enum {string} */
+            state: "downloading";
+        } | {
+            /** @enum {string} */
+            state: "ready";
+        } | {
+            error: string;
+            /** @enum {string} */
+            state: "failed";
+        };
         /** @enum {string} */
         Modulation: "none" | "carrier" | "ook" | "am" | "ssb" | "fm" | "fsk2" | "fsk4" | "fsk8" | "psk2" | "psk4" | "ofdm" | "chirp" | "noise_like" | "unknown";
-        MorseParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            /** Format: float */
-            wpm?: number | null;
-        };
-        MorseText: {
-            text: string;
-            /** Format: float */
-            wpm: number;
-        };
         /** @enum {string} */
         Multi: "one" | "many" | "many_lanes";
         NanoVnaAntenna: {
@@ -6731,10 +5182,6 @@ export interface components {
             /** Format: int64 */
             stop_hz: number;
         };
-        NavGuide: {
-            from?: components["schemas"]["LatLon"] | null;
-            target?: components["schemas"]["NavTarget"] | null;
-        };
         /** @enum {string} */
         NavMode: "auto" | "direct" | "off";
         NavTarget: {
@@ -6752,20 +5199,15 @@ export interface components {
         };
         /** @enum {string} */
         NavTargetKind: "probe" | "estimate";
-        NavtexMessage: {
-            complete: boolean;
-            /** Format: int32 */
-            errors_corrected: number;
-            /** Format: int32 */
-            serial?: number | null;
-            station?: string | null;
-            subject?: string | null;
-            subject_name?: string | null;
-            text: string;
+        Needle: {
+            /** Format: float */
+            relative_deg: number;
+            /** Format: float */
+            true_deg?: number | null;
+            weight: components["schemas"]["NeedleWeight"];
         };
-        NavtexParams: {
-            invert?: boolean;
-        };
+        /** @enum {string} */
+        NeedleWeight: "primary" | "secondary" | "mirror";
         /** @enum {string} */
         NetworkExportAction: "start" | "stop";
         NetworkExportNode: components["schemas"]["NetworkExportSettings"];
@@ -6805,36 +5247,6 @@ export interface components {
         NetworkSampleFormat: "cf32_le" | "ci16_le" | "cu8";
         /** @enum {string} */
         NetworkTransport: "udp" | "tcp" | "rtl_tcp";
-        NfmParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            compander?: boolean;
-            /** Format: double */
-            ctcss_hz?: number | null;
-            /** Format: int32 */
-            dcs_code?: number | null;
-            /** Format: double */
-            inversion_hz?: number | null;
-            scrambler_mode?: components["schemas"]["NfmScramblerMode"];
-            tone_mode?: components["schemas"]["NfmToneMode"];
-        };
-        /** @enum {string} */
-        NfmScramblerMode: "off" | "inversion" | "auto";
-        /** @enum {string} */
-        NfmToneMode: "off" | "detect" | "ctcss" | "dcs";
-        NmeaDeviceInfo: {
-            manufacturer?: string | null;
-            path: string;
-            product?: string | null;
-            serial?: string | null;
-            /** Format: int32 */
-            usb_pid?: number | null;
-            /** Format: int32 */
-            usb_vid?: number | null;
-        };
-        NmeaDevicesResponse: {
-            devices: components["schemas"]["NmeaDeviceInfo"][];
-        };
         NodeActed: {
             /** @enum {string} */
             result: "controlled";
@@ -6850,16 +5262,25 @@ export interface components {
             };
         } | {
             /** @enum {string} */
-            result: "time_machine";
-            with: components["schemas"]["TimeMachineStatus"];
-        } | {
-            /** @enum {string} */
             result: "playback";
             with: components["schemas"]["PlaybackStatus"];
         } | {
             /** @enum {string} */
             result: "network_export";
             with: components["schemas"]["NetworkExportStatus"];
+        } | {
+            /** @enum {string} */
+            result: "armed";
+            with: components["schemas"]["TransmitStatus"];
+        } | {
+            /** @enum {string} */
+            result: "disarmed";
+        } | {
+            /** @enum {string} */
+            result: "sent";
+        } | {
+            /** @enum {string} */
+            result: "processed";
         };
         NodeAction: {
             /** @enum {string} */
@@ -6884,29 +5305,30 @@ export interface components {
             with: components["schemas"]["HuntAction"];
         } | {
             /** @enum {string} */
-            action: "time_machine";
-            with: components["schemas"]["TimeMachineAction"];
-        } | {
-            /** @enum {string} */
             action: "playback";
             with: components["schemas"]["PlaybackRequest"];
         } | {
             /** @enum {string} */
             action: "network_export";
             with: components["schemas"]["NetworkExportAction"];
+        } | {
+            /** @enum {string} */
+            action: "transmit";
+            with: components["schemas"]["TransmitAction"];
+        } | {
+            /** @enum {string} */
+            action: "send";
+            with: components["schemas"]["EncoderMessage"];
+        } | {
+            /** @enum {string} */
+            action: "processor";
+            /** @description One of the actions a processor declares. */
+            with: components["schemas"]["ProcessorAction"];
         };
         NodeBody: {
             data: components["schemas"]["DeviceNode"];
             /** @enum {string} */
             kind: "device";
-        } | {
-            data: components["schemas"]["RecordingNode"];
-            /** @enum {string} */
-            kind: "recording";
-        } | {
-            data: components["schemas"]["SignalGenNode"];
-            /** @enum {string} */
-            kind: "signal_gen";
         } | {
             data: components["schemas"]["GpsNode"];
             /** @enum {string} */
@@ -6923,9 +5345,7 @@ export interface components {
             /** @enum {string} */
             kind: "scope";
         } | {
-            /** @enum {string} */
-            kind: "baseband_scope";
-        } | {
+            data: components["schemas"]["SpeakerNode"];
             /** @enum {string} */
             kind: "speaker";
         } | {
@@ -6951,17 +5371,13 @@ export interface components {
             /** @enum {string} */
             kind: "spectrum_monitor";
         } | {
-            data: components["schemas"]["DmrTrunkNode"];
+            data: components["schemas"]["TrunkNode"];
             /** @enum {string} */
-            kind: "dmr_trunk";
+            kind: "trunk";
         } | {
             data: components["schemas"]["EventFilterNode"];
             /** @enum {string} */
             kind: "event_filter";
-        } | {
-            data: components["schemas"]["AudioFxNode"];
-            /** @enum {string} */
-            kind: "audio_fx";
         } | {
             data: components["schemas"]["EventOutputNode"];
             /** @enum {string} */
@@ -6978,17 +5394,13 @@ export interface components {
             /** @enum {string} */
             kind: "audio_recorder";
         } | {
-            data: components["schemas"]["RecorderNode"];
-            /** @enum {string} */
-            kind: "baseband_recorder";
-        } | {
-            data: components["schemas"]["TimeMachineNode"];
-            /** @enum {string} */
-            kind: "time_machine";
-        } | {
             data: components["schemas"]["NetworkExportNode"];
             /** @enum {string} */
             kind: "network_export";
+        } | {
+            data: components["schemas"]["StreamOutNode"];
+            /** @enum {string} */
+            kind: "stream_out";
         } | {
             /** @enum {string} */
             kind: "export";
@@ -7001,6 +5413,10 @@ export interface components {
             /** @enum {string} */
             kind: "hunt";
         } | {
+            data: components["schemas"]["ScheduleNode"];
+            /** @enum {string} */
+            kind: "schedule";
+        } | {
             data: components["schemas"]["SatelliteNode"];
             /** @enum {string} */
             kind: "satellite";
@@ -7009,46 +5425,64 @@ export interface components {
             /** @enum {string} */
             kind: "rotator";
         } | {
-            data: components["schemas"]["DfNode"];
+            data: components["schemas"]["AimNode"];
             /** @enum {string} */
-            kind: "df";
+            kind: "aim";
         } | {
-            data: components["schemas"]["BeamformerNode"];
+            data: components["schemas"]["SkyScanNode"];
             /** @enum {string} */
-            kind: "beamformer";
+            kind: "sky_scan";
         } | {
-            data: components["schemas"]["PassiveRadarNode"];
+            data: components["schemas"]["ProcessorNode"];
             /** @enum {string} */
-            kind: "passive_radar";
-        } | {
-            data: components["schemas"]["StitchNode"];
-            /** @enum {string} */
-            kind: "stitch";
-        } | {
-            data: components["schemas"]["SpatialSpectrumNode"];
-            /** @enum {string} */
-            kind: "spatial_spectrum";
-        } | {
-            data: components["schemas"]["CorrelatorNode"];
-            /** @enum {string} */
-            kind: "correlator";
-        } | {
-            data: components["schemas"]["PolarimeterNode"];
-            /** @enum {string} */
-            kind: "polarimeter";
+            kind: "processor";
         } | {
             data: components["schemas"]["TriangulationNode"];
             /** @enum {string} */
             kind: "triangulation";
+        } | {
+            data: components["schemas"]["MicrophoneNode"];
+            /** @enum {string} */
+            kind: "microphone";
+        } | {
+            data: components["schemas"]["EncoderNode"];
+            /** @enum {string} */
+            kind: "encoder";
+        } | {
+            data: components["schemas"]["TransmitNode"];
+            /** @enum {string} */
+            kind: "transmit";
+        } | {
+            data: components["schemas"]["TranscriberNode"];
+            /** @enum {string} */
+            kind: "transcriber";
+        } | {
+            data: components["schemas"]["NoteNode"];
+            /** @enum {string} */
+            kind: "note";
+        } | {
+            data: components["schemas"]["VoiceChatNode"];
+            /** @enum {string} */
+            kind: "voice_chat";
         };
         /** @enum {string} */
-        NodeCategory: "source" | "channel" | "tool" | "output";
+        NodeCategory: "source" | "channel" | "encoder" | "tool" | "output";
         /** @enum {string} */
-        NodeKind: "device" | "recording" | "signal_gen" | "gps" | "array" | "channel" | "scope" | "baseband_scope" | "speaker" | "map" | "signal_map" | "propagation" | "readout" | "decoder_log" | "spectrum_monitor" | "dmr_trunk" | "event_filter" | "audio_fx" | "event_output" | "video" | "recorder" | "audio_recorder" | "baseband_recorder" | "time_machine" | "network_export" | "export" | "scanner" | "hunt" | "satellite" | "rotator" | "df" | "beamformer" | "passive_radar" | "stitch" | "spatial_spectrum" | "correlator" | "polarimeter" | "triangulation";
+        NodeKind: "device" | "gps" | "array" | "channel" | "scope" | "speaker" | "map" | "signal_map" | "propagation" | "readout" | "decoder_log" | "spectrum_monitor" | "trunk" | "event_filter" | "event_output" | "video" | "recorder" | "audio_recorder" | "network_export" | "stream_out" | "export" | "scanner" | "hunt" | "schedule" | "satellite" | "rotator" | "aim" | "sky_scan" | "processor" | "triangulation" | "microphone" | "encoder" | "transmit" | "transcriber" | "note" | "voice_chat";
         NodeProblem: {
             node: string;
             source: components["schemas"]["ProblemSource"];
             text: string;
+        };
+        /**
+         * @description A stream a node makes itself, outside any radio: a voice, an encoder's baseband. Its sinks
+         *     show here the way a channel's do.
+         */
+        NodeStream: {
+            audio_recordings?: components["schemas"]["AudioRecordingStatus"][];
+            baseband_recording?: components["schemas"]["RecordingStatus"] | null;
+            network_export?: components["schemas"]["NetworkExportStatus"] | null;
+            node: string;
         };
         NodeTypeInfo: {
             category: components["schemas"]["NodeCategory"];
@@ -7056,9 +5490,11 @@ export interface components {
             face: components["schemas"]["Face"];
             kind: components["schemas"]["NodeKind"];
             name: string;
-            needs_channel_type?: boolean;
+            picks?: components["schemas"]["Picks"] | null;
             ports: components["schemas"]["PortSpec"][];
             role: components["schemas"]["Role"];
+            /** @description The form a face renders for this node's settings, in order. */
+            settings?: components["schemas"]["SettingField"][];
             summary?: string;
         };
         NoiseBlankerSettings: {
@@ -7066,31 +5502,6 @@ export interface components {
             /** Format: float */
             threshold?: number;
         };
-        NoiseFigureParams: {
-            /** Format: float */
-            enr_db?: number;
-        };
-        NoiseFigureReport: {
-            /** Format: float */
-            cold_dbfs?: number | null;
-            /** Format: float */
-            hot_dbfs?: number | null;
-            /** Format: float */
-            level_dbfs: number;
-            /** Format: float */
-            nf_db?: number | null;
-            /** Format: float */
-            settled_s: number;
-            source_on?: boolean | null;
-            /** Format: float */
-            temperature_k?: number | null;
-            /** Format: int32 */
-            window_ms: number;
-            /** Format: float */
-            y_db?: number | null;
-        };
-        /** @enum {string} */
-        NoiseModel: "measured" | "white";
         /** @enum {string} */
         NoiseSource: "none" | "isolated" | "unisolated" | "replayed";
         NotchSettings: {
@@ -7099,31 +5510,32 @@ export interface components {
             /** Format: double */
             width_hz?: number;
         };
+        NoteNode: {
+            /** @default  */
+            text: string;
+        };
         NoticeWire: {
             from: components["schemas"]["PortRef"];
             reason: string;
             to: components["schemas"]["PortRef"];
         };
-        /** @enum {string} */
-        NxdnBandwidth: "narrow" | "wide";
-        NxdnParams: {
-            bandwidth?: components["schemas"]["NxdnBandwidth"];
-        };
-        OccupancyBucket: {
-            by_hour: number[];
-            /** Format: float */
-            duty: number;
-            /** Format: int64 */
-            freq_hz: number;
-            last_seen: string;
-            /** Format: int64 */
-            samples: number;
-        };
-        OccupancyReport: {
-            /** Format: int64 */
-            bucket_hz: number;
-            buckets: components["schemas"]["OccupancyBucket"][];
-            since: string;
+        NumberSpec: {
+            /** Format: double */
+            max?: number | null;
+            /** Format: double */
+            min?: number | null;
+            /** @description Unset is allowed and shows this placeholder. */
+            optional?: string | null;
+            presets?: components["schemas"]["ParamOption"][];
+            /**
+             * Format: double
+             * @description The control shows the stored value divided by this, so a setting kept in Hz can be
+             *     typed in MHz. `min`, `max`, `step` and presets stay in stored units.
+             */
+            scale?: number | null;
+            /** Format: double */
+            step?: number | null;
+            unit?: string | null;
         };
         OfferState: {
             /** @enum {string} */
@@ -7145,11 +5557,6 @@ export interface components {
             /** @enum {string} */
             state: "superseded";
         };
-        /** @enum {string} */
-        OperatorLocationType: "takeoff" | "live_gnss" | "fixed" | "reserved";
-        P25Params: Record<string, never>;
-        /** @enum {string} */
-        PagerPayload: "tone" | "numeric" | "alpha" | "binary";
         PairingOffer: {
             code: string;
             endpoint: components["schemas"]["PhoneEndpoint"];
@@ -7187,128 +5594,22 @@ export interface components {
             name: string;
             options: components["schemas"]["ParamOption"][];
         };
-        /** @description The range a numeric decoder setting is accepted in, named by its field in the params struct. */
-        ParamLimit: {
-            /** Format: double */
-            max: number;
-            /** Format: double */
-            min: number;
-            name: string;
-            /** Format: double */
-            step?: number | null;
-        };
         ParamOption: {
             label: string;
+            /**
+             * @description A status readout key whose text follows the label while the decoder runs, as an
+             *     `Auto` option shows what it found.
+             */
+            status?: string | null;
             title?: string | null;
             value: unknown;
         };
-        PassiveRadarNode: {
-            settings?: components["schemas"]["PassiveRadarParams"];
-        };
-        PassiveRadarParams: {
-            /** @default true */
-            aoa: boolean;
-            /**
-             * Format: float
-             * @default 8000
-             */
-            assumed_altitude_m: number;
-            /**
-             * @default {
-             *       "guard_doppler": 1,
-             *       "guard_range": 2,
-             *       "kind": {
-             *         "kind": "ca"
-             *       },
-             *       "min_doppler_hz": 5,
-             *       "min_range_km": 1,
-             *       "min_snr_db": 8,
-             *       "pfa": 0.00001,
-             *       "train_doppler": 4,
-             *       "train_range": 8,
-             *       "window": "range"
-             *     }
-             */
-            cfar: components["schemas"]["CfarParams"];
-            /**
-             * @default {
-             *       "batch_ms": 50,
-             *       "doppler_taps": 0,
-             *       "extension_ms": 25,
-             *       "lead": 2,
-             *       "loading": 0.00009999999747378752,
-             *       "method": "eca_batch",
-             *       "reach_km": 15,
-             *       "step": 0.05000000074505806,
-             *       "taper": true
-             *     }
-             */
-            clutter: components["schemas"]["ClutterParams"];
-            /**
-             * Format: int32
-             * @default 500
-             */
-            cpi_ms: number;
-            /** @default auto */
-            gpu: components["schemas"]["GpuUse"];
-            /**
-             * @default {
-             *       "kind": "fm"
-             *     }
-             */
-            illuminator: components["schemas"]["Illuminator"];
-            /**
-             * Format: float
-             * @default 80
-             */
-            max_range_km: number;
-            /**
-             * Format: float
-             * @default 400
-             */
-            max_speed_mps: number;
-            /**
-             * Format: double
-             * @default 0
-             */
-            offset_hz: number;
-            /**
-             * Format: float
-             * @default 0
-             */
-            overlap: number;
-            /**
-             * @default {
-             *       "kind": "cma",
-             *       "step": 0.0010000000474974513,
-             *       "taps": 16
-             *     }
-             */
-            reference: components["schemas"]["ReferenceCleaning"];
-            /**
-             * Format: int32
-             * @default 0
-             */
-            reference_element: number;
-            /**
-             * @default {
-             *       "kind": "all_others"
-             *     }
-             */
-            surveillance: components["schemas"]["SurveillanceSet"];
-            /**
-             * @default {
-             *       "coast_looks": 10,
-             *       "confirm_hits": 3,
-             *       "confirm_window": 5,
-             *       "gate": 11.800000190734863,
-             *       "jerk": 5,
-             *       "max_accel_mps2": 30
-             *     }
-             */
-            tracker: components["schemas"]["TrackerParams"];
-            /** @default hann */
-            window: components["schemas"]["DopplerWindow"];
+        /** @description A server part that panicked: how often, and what the last panic said. */
+        PartFault: {
+            /** Format: int64 */
+            count: number;
+            last: string;
+            part: string;
         };
         PassPoint: {
             /** Format: int64 */
@@ -7337,8 +5638,13 @@ export interface components {
         };
         PatchCatalog: {
             event_kinds: components["schemas"]["EventKindEntry"][];
+            /** @description Decoder groups in palette order, built in first. */
+            families?: components["schemas"]["FamilyEntry"][];
+            feeds?: components["schemas"]["FeedEntry"][];
             nodes: components["schemas"]["NodeTypeInfo"][];
             port_types: components["schemas"]["PortTypeInfo"][];
+            /** @description Array processors, built in and from plugins. */
+            processors?: components["schemas"]["ProcessorType"][];
         };
         PatchChannelRequest: {
             base?: components["schemas"]["ChannelSettings"] | null;
@@ -7362,14 +5668,24 @@ export interface components {
             node: string;
             reason: string;
         };
+        PatternView: {
+            nulls_deg: number[];
+            /** @description Levels round the circle from the array's forward direction, clockwise. */
+            pattern: number[];
+            /** Format: float */
+            steer_deg?: number | null;
+            weights: components["schemas"]["LaneWeight"][];
+        };
         Payload: {
             origins: components["schemas"]["IqOrigin"][];
             /** @enum {string} */
             type: "iq";
         } | {
+            origins: components["schemas"]["BasebandOrigin"][];
             /** @enum {string} */
             type: "baseband";
         } | {
+            origins: components["schemas"]["AudioOrigin"][];
             /** @enum {string} */
             type: "audio";
         } | {
@@ -7392,6 +5708,19 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "bearing";
+        } | {
+            /** @enum {string} */
+            type: "transmit";
+        };
+        /** @description A bell that lifts one tone, a CW note or a data carrier, out of the rest. */
+        PeakSettings: {
+            enabled?: boolean;
+            /** Format: double */
+            freq_hz?: number;
+            /** Format: double */
+            gain_db?: number;
+            /** Format: double */
+            width_hz?: number;
         };
         Peer: {
             /** Format: int32 */
@@ -7399,35 +5728,6 @@ export interface components {
             /** Format: int32 */
             id: number;
             name: string;
-        };
-        /** @enum {string} */
-        PerBaud: "baud1200" | "baud2400" | "baud4800" | "baud9600";
-        PerParams: {
-            baud?: components["schemas"]["PerBaud"];
-            /** Format: int32 */
-            payload_bytes?: number;
-        };
-        PerReport: {
-            /** Format: float */
-            ber?: number | null;
-            /** Format: int64 */
-            bit_errors: number;
-            /** Format: int64 */
-            bits: number;
-            /** Format: int64 */
-            errored: number;
-            /** Format: int64 */
-            expected: number;
-            /** Format: int32 */
-            last_sequence?: number | null;
-            /** Format: int64 */
-            missed: number;
-            /** Format: float */
-            per: number;
-            /** Format: int64 */
-            received: number;
-            /** Format: int32 */
-            restarts?: number;
         };
         Phone: {
             created_at: string;
@@ -7486,6 +5786,11 @@ export interface components {
             offer?: components["schemas"]["PairingOfferStatus"] | null;
             phones: components["schemas"]["Phone"][];
         };
+        /**
+         * @description The registry a node picks the type it runs from: decoders, encoders or plugin processors.
+         * @enum {string}
+         */
+        Picks: "decoder" | "encoder" | "processor";
         PipelineQueue: {
             /** Format: int32 */
             channel?: number | null;
@@ -7525,100 +5830,10 @@ export interface components {
             /** Format: int64 */
             total_samples: number;
         };
-        /** @enum {string} */
-        PocsagBaud: "auto" | "b512" | "b1200" | "b2400";
-        PocsagMessage: {
-            /** Format: int32 */
-            address: number;
-            /** Format: int32 */
-            baud: number;
-            /** Format: int32 */
-            errors_corrected: number;
-            /** Format: int32 */
-            function: number;
-            payload: components["schemas"]["PocsagPayload"];
-            text: string;
-        };
-        PocsagParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            baud?: components["schemas"]["PocsagBaud"];
-            invert?: boolean;
-        };
-        /** @enum {string} */
-        PocsagPayload: "tone" | "numeric" | "alpha";
         Pointer: {
             at?: components["schemas"]["Position"] | null;
             dragging?: components["schemas"]["DraggedNode"][];
             selected?: string[];
-        };
-        PolarimeterNode: {
-            settings?: components["schemas"]["PolarimeterParams"];
-        };
-        PolarimeterParams: {
-            /**
-             * Format: int32
-             * @default 500
-             */
-            average_ms: number;
-            /**
-             * Format: double
-             * @default 20000
-             */
-            bandwidth_hz: number;
-            /**
-             * Format: int32
-             * @default 20
-             */
-            crossfade_ms: number;
-            /** @default false */
-            flip_hand: boolean;
-            /**
-             * Format: int32
-             * @default 0
-             */
-            h_lane: number;
-            /** @default true */
-            matched: boolean;
-            /**
-             * Format: double
-             * @default 0
-             */
-            offset_hz: number;
-            /**
-             * Format: int32
-             * @default 250
-             */
-            report_ms: number;
-            /**
-             * Format: int32
-             * @default 1
-             */
-            v_lane: number;
-        };
-        PolarimeterReading: {
-            /** Format: float */
-            angle_deg: number;
-            at: string;
-            /** Format: float */
-            degree: number;
-            /** Format: float */
-            ellipticity_deg: number;
-            hand?: components["schemas"]["Hand"];
-            /** Format: float */
-            i_db: number;
-            /** Format: double */
-            out_center_hz?: number;
-            /** Format: double */
-            out_rate?: number;
-            /** Format: float */
-            q: number;
-            /** Format: float */
-            snr_db?: number | null;
-            /** Format: float */
-            u: number;
-            /** Format: float */
-            v: number;
         };
         PortActivity: {
             /** Format: int64 */
@@ -7660,9 +5875,11 @@ export interface components {
             /** Format: int32 */
             stream?: number | null;
             takes?: string | null;
+            /** @description The radio uses a Device offers this port in. Empty: every use. */
+            uses?: components["schemas"]["RadioUse"][];
         };
         /** @enum {string} */
-        PortType: "iq" | "baseband" | "audio" | "events" | "video" | "control" | "position" | "array" | "bearing";
+        PortType: "iq" | "baseband" | "audio" | "events" | "video" | "control" | "position" | "array" | "bearing" | "transmit";
         PortTypeInfo: {
             hue: components["schemas"]["Hue"];
             name: string;
@@ -7687,6 +5904,8 @@ export interface components {
             /** Format: double */
             speed_mps?: number | null;
             time: string;
+            /** @description `time` is on the server's clock, put there by a clock exchange. */
+            time_synced?: boolean;
             /** Format: double */
             track_deg?: number | null;
         };
@@ -7727,6 +5946,29 @@ export interface components {
         };
         /** @enum {string} */
         Power: "min" | "low" | "mid" | "high" | "max";
+        /**
+         * @description What a recorder holds in memory ahead of the record button, and what it has written since the
+         *     button went down.
+         */
+        PreRollStatus: {
+            /** Format: int64 */
+            capacity_samples: number;
+            capture?: components["schemas"]["RecordingStatus"] | null;
+            /** Format: int64 */
+            center_hz: number;
+            error?: string | null;
+            /** Format: int64 */
+            held_samples: number;
+            node: string;
+            /** Format: int64 */
+            overruns: number;
+            /** Format: int32 */
+            pre_roll_s: number;
+            /** Format: int64 */
+            sample_rate: number;
+            /** Format: int32 */
+            stream: number;
+        };
         Presentation: {
             audio_error?: string | null;
             bearing?: components["schemas"]["BearingRay"] | null;
@@ -7737,6 +5979,7 @@ export interface components {
             duration_ms?: number | null;
             entity?: string | null;
             fields?: components["schemas"]["Field"][];
+            file?: components["schemas"]["PresentedFile"] | null;
             gone?: boolean;
             headline?: string | null;
             label?: string | null;
@@ -7745,7 +5988,22 @@ export interface components {
             spot?: components["schemas"]["Spot"] | null;
             summary: string;
             text?: string | null;
+            track?: components["schemas"]["TrackFix"] | null;
+            /**
+             * @description Whether the payload passed its integrity check, when it carries one. `Some(false)` also
+             *     marks a payload that says nothing about the signal being decoded, such as a tone.
+             */
+            verified?: boolean | null;
             voice?: components["schemas"]["VoiceFacts"] | null;
+        };
+        /** @description A file an event carried, inlined as a data URL so any view can show or save it. */
+        PresentedFile: {
+            /** @description Whether a view may draw it as a picture. */
+            image?: boolean;
+            media_type: string;
+            /** @description A name safe to save under. */
+            name: string;
+            url: string;
         };
         PresetDevice: {
             channels: components["schemas"]["ChannelSettings"][];
@@ -7761,49 +6019,88 @@ export interface components {
             id: number;
             name: string;
         };
+        PresetOption: {
+            label: string;
+            title?: string | null;
+            /** @description Setting key to value, written together when chosen. */
+            values: {
+                [key: string]: unknown;
+            };
+        };
         PresetSnapshot: {
             devices?: components["schemas"]["PresetDevice"][];
             /** Format: int32 */
             version: number;
         };
         /** @enum {string} */
-        ProblemSource: "bind" | "position" | "monitor" | "apply" | "calls" | "recorder";
+        ProblemSource: "bind" | "position" | "monitor" | "apply" | "calls" | "recorder" | "encoder" | "transmit" | "speaker" | "voice_chat" | "sweep" | "array_recorder" | "placement" | "triangulation" | "audio_fx" | "survey";
+        /**
+         * @description Something an operator asks a running processor to do.
+         * @enum {string}
+         */
+        ProcessorAction: "clear_tracks";
+        /** @description What a processor declares about its face. */
+        ProcessorFacets: {
+            /** @default [] */
+            actions: components["schemas"]["ActionSpec"][];
+            /** @default null */
+            tuning: components["schemas"]["ArrayTuningMode"] | null;
+            /**
+             * @description Widgets in the order the face draws them.
+             * @default []
+             */
+            views: components["schemas"]["ViewSpec"][];
+        };
         /** @enum {string} */
         ProcessorGate: "sync" | "phase" | "gain" | "calibrating" | "retuning" | "tier" | "tuning_mode";
+        /** @description A patch node running an array processor. */
+        ProcessorNode: {
+            processor_type?: string;
+            settings?: unknown;
+        };
+        /** @description A port a processor declares, resolved against the event catalog each time it is read. */
+        ProcessorPort: {
+            note?: string | null;
+            /** @enum {string} */
+            port: "events";
+        } | {
+            note?: string | null;
+            /** @enum {string} */
+            port: "bearing";
+        } | {
+            note?: string | null;
+            /** @enum {string} */
+            port: "steer";
+        } | {
+            name: string;
+            note?: string | null;
+            /** @enum {string} */
+            port: "lane";
+        } | {
+            name: string;
+            note?: string | null;
+            /** @enum {string} */
+            port: "position";
+        } | {
+            name: string;
+            note?: string | null;
+            /** @enum {string} */
+            port: "tracks";
+        };
+        /** @description What a processor reported: its type id and its own reading. */
         ProcessorReading: {
-            reading: components["schemas"]["DfReading"];
-            /** @enum {string} */
-            type: "df";
-        } | {
-            reading: components["schemas"]["BeamformerReading"];
-            /** @enum {string} */
-            type: "beamformer";
-        } | {
-            reading: components["schemas"]["RadarUpdate"];
-            /** @enum {string} */
-            type: "passive_radar";
-        } | {
-            reading: components["schemas"]["StitchReading"];
-            /** @enum {string} */
-            type: "stitch";
-        } | {
-            reading: components["schemas"]["SpatialReading"];
-            /** @enum {string} */
-            type: "spatial_spectrum";
-        } | {
-            reading: components["schemas"]["CorrelatorReading"];
-            /** @enum {string} */
-            type: "correlator";
-        } | {
-            reading: components["schemas"]["PolarimeterReading"];
-            /** @enum {string} */
-            type: "polarimeter";
+            reading: {
+                [key: string]: unknown;
+            };
+            type: string;
         };
         ProcessorStatus: {
             /** Format: int64 */
             dropped_reports: number;
             /** Format: int64 */
             dropped_samples: number;
+            /** Format: int64 */
+            dropped_surfaces?: number;
             error?: string | null;
             gated?: components["schemas"]["ProcessorGate"] | null;
             /** Format: int64 */
@@ -7821,6 +6118,41 @@ export interface components {
             solver_failures: number;
             /** Format: int64 */
             truncated?: number;
+        };
+        /** @description An array processor a plugin declares, as the patch catalog lists it. */
+        ProcessorType: {
+            band?: components["schemas"]["BandKeys"] | null;
+            /** @description What a fresh node starts on. */
+            defaults?: unknown;
+            /** @description Kinds of the events it emits, each one the plugin declares. */
+            emits?: components["schemas"]["EventKind"][];
+            face?: components["schemas"]["Face"];
+            facets?: components["schemas"]["ProcessorFacets"];
+            /** Format: int32 */
+            max_lanes?: number;
+            /** Format: int32 */
+            min_lanes?: number;
+            name: string;
+            needs?: components["schemas"]["ArrayNeeds"];
+            /** @description Ports beside the array input, in the order its face shows them. */
+            ports?: components["schemas"]["ProcessorPort"][];
+            readouts?: components["schemas"]["ReadoutSpec"][];
+            /** @description Every port of a node of this type, resolved when the catalog is built. */
+            resolved_ports?: components["schemas"]["PortSpec"][];
+            /** @description The form a face renders for its settings. */
+            settings?: components["schemas"]["SettingField"][];
+            summary?: string;
+            type_id: string;
+        };
+        /** @description What one reading puts on its processor's face. */
+        ProcessorView: {
+            bearing?: components["schemas"]["BearingView"] | null;
+            ellipse?: components["schemas"]["EllipseView"] | null;
+            flags?: components["schemas"]["Flag"][];
+            headline?: components["schemas"]["Headline"] | null;
+            pattern?: components["schemas"]["PatternView"] | null;
+            surface?: components["schemas"]["SurfaceView"] | null;
+            table?: components["schemas"]["TableView"] | null;
         };
         PropagationCell: {
             /** Format: double */
@@ -7886,28 +6218,13 @@ export interface components {
             grids: number;
         };
         PropagationView: {
+            /** @description Estimated reflection points, one per square. They carry the measured MUF. */
             cells: components["schemas"]["PropagationCell"][];
             paths?: components["schemas"]["PropagationPath"][];
             receiver?: components["schemas"]["LatLon"] | null;
+            /** @description The squares the heard stations sent from. */
+            stations?: components["schemas"]["PropagationCell"][];
             summary: components["schemas"]["PropagationSummary"];
-        };
-        ProtocolMatch: {
-            confirmed?: boolean;
-            name: string;
-            /** Format: float */
-            score: number;
-            type_id?: string | null;
-            why: string;
-        };
-        /** @enum {string} */
-        PskBaud: "psk31" | "psk63" | "psk125" | "psk250";
-        PskParams: {
-            baud?: components["schemas"]["PskBaud"];
-            invert?: boolean;
-        };
-        PskText: {
-            baud: components["schemas"]["PskBaud"];
-            text: string;
         };
         QueueHealth: {
             /** Format: int64 */
@@ -7935,117 +6252,6 @@ export interface components {
         RackSlot: components["schemas"]["RackCell"] & {
             node: string;
         };
-        RadarAoa: {
-            /** Format: float */
-            azimuth_deg: number;
-            /** Format: float */
-            bearing_deg?: number | null;
-            /** Format: float */
-            mirror_deg?: number | null;
-            /** Format: float */
-            quality: number;
-            /** Format: float */
-            sigma_deg: number;
-        };
-        RadarAxes: {
-            /** Format: int32 */
-            batches: number;
-            /** Format: double */
-            carrier_hz: number;
-            /** Format: float */
-            cpi_ms: number;
-            /** Format: int32 */
-            doppler_rows: number;
-            /** Format: float */
-            doppler_step_hz: number;
-            /** Format: int32 */
-            gates: number;
-            /** Format: float */
-            hop_ms: number;
-            /** Format: int32 */
-            lanes: number;
-            /** Format: float */
-            range_step_m: number;
-            /** Format: double */
-            sample_rate_hz: number;
-        };
-        RadarDetection: {
-            aoa?: components["schemas"]["RadarAoa"] | null;
-            /** Format: int32 */
-            cells: number;
-            /** Format: float */
-            doppler_hz: number;
-            /** Format: float */
-            range_km: number;
-            /** Format: float */
-            range_rate_mps: number;
-            /** Format: float */
-            snr_db: number;
-            /** Format: int32 */
-            track_id?: number | null;
-        };
-        RadarFix: {
-            alt_from_adsb?: boolean;
-            /** Format: float */
-            alt_m: number;
-            /** Format: double */
-            lat: number;
-            /** Format: double */
-            lon: number;
-            /** Format: float */
-            major_m: number;
-            /** Format: float */
-            minor_m: number;
-            /** Format: float */
-            orientation_deg: number;
-        };
-        RadarGeometry: {
-            /** Format: float */
-            baseline_km: number;
-            /** Format: float */
-            heading_deg?: number | null;
-            receiver: components["schemas"]["RadarSite"];
-            transmitter: components["schemas"]["RadarSite"];
-        };
-        RadarHealth: {
-            aoa: components["schemas"]["AoaState"];
-            /** Format: int32 */
-            cfar_looks?: number;
-            /** Format: float */
-            compute_ms: number;
-            /** Format: int64 */
-            discarded_cpis: number;
-            /** Format: int64 */
-            dropped_cpis: number;
-            /** Format: int64 */
-            dropped_reports: number;
-            /** Format: int64 */
-            dropped_samples: number;
-            /** Format: int64 */
-            dropped_tracks: number;
-            /** Format: float */
-            front_load: number;
-            gpu: boolean;
-            /** Format: int64 */
-            gpu_failures: number;
-            /** Format: int64 */
-            lagged_updates: number;
-            /** Format: float */
-            load: number;
-            /** Format: float */
-            noise_floor_db: number;
-            /** Format: float */
-            range_correlation?: number;
-            reference: components["schemas"]["ReferenceHealth"];
-            suppression_db: number[];
-            table_out_of_range?: boolean;
-            /** Format: int32 */
-            threads: number;
-            /** Format: int64 */
-            truncated_detections: number;
-            /** Format: int64 */
-            unsuppressed_groups: number;
-        };
         RadarMission: {
             array?: string | null;
             /** Format: double */
@@ -8055,129 +6261,11 @@ export interface components {
             surface: boolean;
             transmitter?: components["schemas"]["PositionLink"] | null;
         };
-        RadarProblem: {
-            /** @enum {string} */
-            kind: "no_array";
-        } | {
-            /** @enum {string} */
-            kind: "no_transmitter";
-        } | {
-            /** @enum {string} */
-            kind: "no_receiver";
-        } | {
-            /** @enum {string} */
-            kind: "no_heading";
-        } | {
-            /** @enum {string} */
-            kind: "phase_unknown";
-        } | {
-            /** @enum {string} */
-            kind: "table_out_of_range";
-        } | {
-            /** @enum {string} */
-            kind: "overloaded";
-        } | {
-            /** @enum {string} */
-            kind: "reference_lost";
-        } | {
-            detail: string;
-            /** @enum {string} */
-            kind: "refused";
-        };
-        RadarSite: {
-            /** Format: double */
-            altitude_m: number;
-            /** Format: double */
-            lat: number;
-            /** Format: double */
-            lon: number;
-        };
-        RadarSites: {
-            geometry?: components["schemas"]["RadarGeometry"] | null;
-            ranges_km?: number[];
-        };
-        RadarTrack: {
-            /** Format: float */
-            accel_mps2: number;
-            adsb?: components["schemas"]["AdsbMatch"] | null;
-            aoa?: components["schemas"]["RadarAoa"] | null;
-            /** Format: float */
-            doppler_hz: number;
-            fix?: components["schemas"]["RadarFix"] | null;
-            /** Format: int32 */
-            id: number;
-            /** Format: int32 */
-            looks: number;
-            /** Format: int32 */
-            misses: number;
-            /** Format: float */
-            range_km: number;
-            /** Format: float */
-            range_rate_mps: number;
-            /** Format: float */
-            range_sigma_m: number;
-            /** Format: float */
-            rate_sigma_mps: number;
-            /** Format: float */
-            snr_db: number;
-            state: components["schemas"]["TrackState"];
-            trail: components["schemas"]["RadarTrailPoint"][];
-        };
-        RadarTrackEvent: {
-            /** Format: float */
-            bearing_deg?: number | null;
-            change: components["schemas"]["TrackChange"];
-            /** Format: float */
-            doppler_hz: number;
-            icao?: string | null;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            /** Format: float */
-            range_km: number;
-            /** Format: float */
-            range_rate_mps: number;
-            /** Format: float */
-            snr_db: number;
-            /** Format: int32 */
-            track_id: number;
-        };
-        RadarTrailPoint: {
-            /** Format: float */
-            doppler_hz: number;
-            /** Format: float */
-            range_km: number;
-        };
-        RadarUpdate: {
-            at: string;
-            axes: components["schemas"]["RadarAxes"];
-            detections: components["schemas"]["RadarDetection"][];
-            geometry?: components["schemas"]["RadarGeometry"] | null;
-            health: components["schemas"]["RadarHealth"];
-            problems?: components["schemas"]["RadarProblem"][];
-            /** Format: int64 */
-            seq: number;
-            tracks: components["schemas"]["RadarTrack"][];
-            truth: components["schemas"]["AdsbTruth"][];
-        };
-        RadioClockFrame: {
-            datetime: string;
-            dst?: boolean;
-            /** Format: float */
-            dut1_seconds?: number | null;
-            leap_warning?: boolean;
-            standard: components["schemas"]["RadioClockStandard"];
-            symbols: string;
-            /** Format: int32 */
-            utc_offset_minutes?: number | null;
-        };
-        RadioClockParams: {
-            invert?: boolean;
-            standard?: components["schemas"]["RadioClockStandard"];
-        };
-        /** @enum {string} */
-        RadioClockStandard: "dcf77" | "wwvb" | "msf" | "jjy";
+        /**
+         * @description What a radio does right now, for its node's header.
+         * @enum {string}
+         */
+        RadioActivity: "idle" | "receiving" | "sending" | "receive_paused";
         RadioFeatures: {
             dcs_tones: boolean;
             dual_zone_lists: boolean;
@@ -8251,45 +6339,12 @@ export interface components {
         RadioModelsResponse: {
             models: components["schemas"]["RadioModelDescriptor"][];
         };
-        RadiosondeFrame: {
-            /** Format: double */
-            altitude_m?: number | null;
-            /** Format: float */
-            battery_v?: number | null;
-            /** Format: double */
-            climb_ms?: number | null;
-            /** Format: int32 */
-            errors_corrected: number;
-            forecast?: components["schemas"]["SondeForecast"] | null;
-            /** Format: int32 */
-            frame?: number | null;
-            /** Format: double */
-            heading_deg?: number | null;
-            /** Format: float */
-            humidity_pct?: number | null;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            /** Format: float */
-            pressure_hpa?: number | null;
-            /** Format: int32 */
-            satellites?: number | null;
-            serial: string;
-            sonde: components["schemas"]["SondeType"];
-            /** Format: double */
-            speed_ms?: number | null;
-            /** Format: float */
-            temperature_c?: number | null;
-            time?: string | null;
-        };
-        RadiosondeParams: {
-            /** Format: int32 */
-            burst_m?: number | null;
-            /** Format: int32 */
-            ground_m?: number | null;
-            sonde?: components["schemas"]["SondeType"] | null;
-        };
+        /**
+         * @description What the operator uses a radio for. Receive keeps a transmitter off it; Send runs no
+         *     receive stream, so a half-duplex radio never has to stop listening for a burst.
+         * @enum {string}
+         */
+        RadioUse: "receive" | "send" | "both";
         Range: {
             /** Format: double */
             max: number;
@@ -8297,24 +6352,6 @@ export interface components {
             min: number;
             /** Format: double */
             step?: number | null;
-        };
-        RdsUpdate: {
-            alt_freqs_hz?: number[];
-            /** Format: int64 */
-            block_errors: number;
-            /** Format: int64 */
-            blocks: number;
-            /** Format: int64 */
-            groups: number;
-            music?: boolean | null;
-            pi?: string | null;
-            ps?: string | null;
-            /** Format: int32 */
-            pty?: number | null;
-            pty_name?: string | null;
-            radiotext?: string | null;
-            ta?: boolean | null;
-            tp?: boolean | null;
         };
         Reach: {
             kinds?: components["schemas"]["KindSet"];
@@ -8332,7 +6369,17 @@ export interface components {
             stream?: number | null;
             value: components["schemas"]["ReadoutValue"];
         };
+        /** @description One number a processor reports, in the order its values arrive. */
+        ReadoutSpec: {
+            /** Format: int32 */
+            digits?: number;
+            key: string;
+            label: string;
+            unit?: components["schemas"]["Unit"];
+        };
         ReadoutValue: {
+            /** Format: int32 */
+            decimals?: number;
             /** @enum {string} */
             kind: "number";
             unit: string;
@@ -8341,9 +6388,19 @@ export interface components {
         } | {
             /** @enum {string} */
             kind: "flag";
+            off_text?: string;
             on: boolean;
+            on_text?: string;
+            warn_when?: boolean | null;
         };
         RecorderNode: {
+            /**
+             * Format: int32
+             * @description Seconds of a radio's IQ kept in memory ahead of the record button, so a saved file starts
+             *     before the press. Zero records from the press on. Channels wired in record from the press.
+             * @default 0
+             */
+            pre_roll_s: number;
             /** @default false */
             recording: boolean;
         };
@@ -8377,9 +6434,6 @@ export interface components {
             samples: number;
             tags?: string[];
         };
-        RecordingNode: {
-            recording?: string | null;
-        };
         RecordingsResponse: {
             dir?: string | null;
             recordings: components["schemas"]["RecordingInfo"][];
@@ -8405,161 +6459,6 @@ export interface components {
             data?: string;
             /** Format: binary */
             meta?: string;
-        };
-        ReferenceCleaning: {
-            /** @enum {string} */
-            kind: "off";
-        } | {
-            /** @enum {string} */
-            kind: "cma";
-            /** Format: float */
-            step: number;
-            /** Format: int32 */
-            taps: number;
-        } | {
-            /** @enum {string} */
-            kind: "dab_remod";
-        };
-        ReferenceHealth: {
-            /** Format: int64 */
-            fallback_frames: number;
-            locked: boolean;
-            mode: components["schemas"]["ReferenceMode"];
-            /** Format: float */
-            quality_db: number;
-        };
-        /** @enum {string} */
-        ReferenceMode: "raw" | "cma" | "dab_remod";
-        RemoteIdFrame: {
-            address: string;
-            /** Format: int32 */
-            channel?: number | null;
-            /** Format: int32 */
-            counter?: number | null;
-            /** Format: float */
-            level_dbfs: number;
-            messages: components["schemas"]["RemoteIdMessage"][];
-            phy: components["schemas"]["RemoteIdPhy"];
-            ssid?: string | null;
-            transport: components["schemas"]["RemoteIdTransport"];
-            uas_id?: string | null;
-        };
-        /** @enum {string} */
-        RemoteIdLink: "bluetooth" | "bluetooth_band" | "wifi";
-        RemoteIdLocation: {
-            /** Format: float */
-            geodetic_altitude_m?: number | null;
-            /** Format: float */
-            height_m?: number | null;
-            height_reference: components["schemas"]["HeightReference"];
-            /** Format: float */
-            horizontal_accuracy_m?: number | null;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            /** Format: float */
-            pressure_accuracy_m?: number | null;
-            /** Format: float */
-            pressure_altitude_m?: number | null;
-            /** Format: float */
-            seconds_after_hour?: number | null;
-            /** Format: float */
-            speed_accuracy_mps?: number | null;
-            /** Format: float */
-            speed_mps?: number | null;
-            status: components["schemas"]["UaStatus"];
-            /** Format: float */
-            timestamp_accuracy_s?: number | null;
-            /** Format: float */
-            track_deg?: number | null;
-            /** Format: float */
-            vertical_accuracy_m?: number | null;
-            /** Format: float */
-            vertical_speed_mps?: number | null;
-        };
-        RemoteIdMessage: {
-            id_type: components["schemas"]["UasIdType"];
-            /** @enum {string} */
-            type: "basic_id";
-            ua_type: components["schemas"]["UaType"];
-            uas_id: string;
-        } | (components["schemas"]["RemoteIdLocation"] & {
-            /** @enum {string} */
-            type: "location";
-        }) | {
-            auth_type: components["schemas"]["AuthType"];
-            data: string;
-            /** Format: int32 */
-            last_page?: number | null;
-            /** Format: int32 */
-            length?: number | null;
-            /** Format: int32 */
-            page: number;
-            /** Format: int64 */
-            timestamp?: number | null;
-            /** @enum {string} */
-            type: "authentication";
-        } | {
-            /** Format: int32 */
-            description_type: number;
-            text: string;
-            /** @enum {string} */
-            type: "self_id";
-        } | (components["schemas"]["RemoteIdSystem"] & {
-            /** @enum {string} */
-            type: "system";
-        }) | {
-            /** Format: int32 */
-            id_type: number;
-            operator_id: string;
-            /** @enum {string} */
-            type: "operator_id";
-        } | {
-            data: string;
-            /** Format: int32 */
-            message_type: number;
-            /** @enum {string} */
-            type: "unknown";
-        };
-        RemoteIdParams: {
-            link?: components["schemas"]["RemoteIdLink"];
-        };
-        /** @enum {string} */
-        RemoteIdPhy: "le1m" | "le_coded_s8" | "le_coded_s2" | "dsss1m" | "dsss2m" | "cck5m5" | "cck11m" | "ofdm";
-        RemoteIdSystem: {
-            /** Format: float */
-            area_ceiling_m?: number | null;
-            /** Format: int32 */
-            area_count: number;
-            /** Format: float */
-            area_floor_m?: number | null;
-            /** Format: int32 */
-            area_radius_m: number;
-            classification?: components["schemas"]["EuClassification"] | null;
-            /** Format: float */
-            operator_altitude_m?: number | null;
-            /** Format: double */
-            operator_lat?: number | null;
-            operator_location_type: components["schemas"]["OperatorLocationType"];
-            /** Format: double */
-            operator_lon?: number | null;
-            /** Format: int64 */
-            timestamp?: number | null;
-        };
-        /** @enum {string} */
-        RemoteIdTransport: "bluetooth_legacy" | "bluetooth_extended" | "wifi_beacon" | "wifi_beacon_french" | "wifi_beacon_dji" | "wifi_nan";
-        /** @enum {string} */
-        RemoteState: "unpaired" | "pairing" | "connecting" | "online" | "retrying" | "rejected";
-        RemoteStatus: {
-            app_origin: string;
-            device_id?: string | null;
-            error?: string | null;
-            state: components["schemas"]["RemoteState"];
-            user_code?: string | null;
-            verification_uri?: string | null;
-            verification_uri_complete?: string | null;
-            via_relay: boolean;
         };
         RenamePhoneRequest: {
             name: string;
@@ -8614,6 +6513,12 @@ export interface components {
         };
         /** @enum {string} */
         RotatorAxes: "azimuth_elevation" | "azimuth";
+        /** @description The controller a rotator follows: the best pass in view, or else the first to rise. */
+        RotatorLead: {
+            name?: string | null;
+            next_pass?: components["schemas"]["SatellitePass"] | null;
+            node: string;
+        };
         RotatorLink: {
             /** Format: int32 */
             baud: number;
@@ -8624,6 +6529,15 @@ export interface components {
             address: string;
             /** @enum {string} */
             type: "rotctld";
+        } | {
+            /** Format: int32 */
+            baud: number;
+            device: string;
+            /** @enum {string} */
+            type: "winegard";
+        } | {
+            /** @enum {string} */
+            type: "virtual";
         };
         /** @enum {string} */
         RotatorMode: "track" | "manual" | "park" | "stop";
@@ -8632,6 +6546,11 @@ export interface components {
             /** Format: double */
             azimuth_max_deg?: number;
             flip?: boolean;
+            /**
+             * Format: double
+             * @description Compass bearing the mount's 0° azimuth faces.
+             */
+            heading_deg?: number;
             link?: components["schemas"]["RotatorLink"] | null;
             manual?: components["schemas"]["SkyPoint"];
             mode?: components["schemas"]["RotatorMode"];
@@ -8643,23 +6562,12 @@ export interface components {
             awaiting_pass?: boolean;
             error?: string | null;
             flipped?: boolean;
+            following?: components["schemas"]["RotatorLead"] | null;
             node: string;
             position?: components["schemas"]["SkyPoint"] | null;
             target?: components["schemas"]["SkyPoint"] | null;
-        };
-        RttyParams: {
-            /** Format: double */
-            baud?: number;
-            invert?: boolean;
-            /** Format: double */
-            shift_hz?: number;
-            stop_bits?: components["schemas"]["RttyStopBits"];
-            unshift_on_space?: boolean;
-        };
-        /** @enum {string} */
-        RttyStopBits: "one" | "one_and_half" | "two";
-        RttyText: {
-            text: string;
+            /** @description What the node waits for, never a fault: a wire, a setting or data still to come. */
+            waiting?: string | null;
         };
         Runs: {
             reason: components["schemas"]["UnboundReason"];
@@ -8691,49 +6599,11 @@ export interface components {
             /** @enum {string} */
             runs: "server";
         };
-        /** @enum {string} */
-        SarsatBeacon: "epirb" | "elt" | "plb" | "ship_security" | "test" | "other";
-        SarsatMessage: {
-            beacon: components["schemas"]["SarsatBeacon"];
-            /** Format: int32 */
-            country: number;
-            /** Format: int32 */
-            errors_corrected: number;
-            hex_id: string;
-            homing?: boolean | null;
-            identity?: string | null;
-            /** Format: double */
-            lat?: number | null;
-            /** Format: double */
-            lon?: number | null;
-            long: boolean;
-            message: string;
-            pdf2_ok?: boolean | null;
-            protocol: components["schemas"]["SarsatProtocol"];
-            self_test: boolean;
-        };
-        SarsatParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-        };
-        /** @enum {string} */
-        SarsatProtocol: "maritime_user" | "radio_call_sign_user" | "aviation_user" | "serial_user" | "national_user" | "test_user" | "orbitography" | "second_generation" | "standard_location" | "ship_security" | "national_location" | "rls_location" | "elt_dt_location" | "standard_test" | "national_test" | "spare";
         SatelliteCatalogResponse: {
             /** Format: int64 */
             fetched?: number;
             satellites: components["schemas"]["CatalogSatellite"][];
             source: string;
-        };
-        SatelliteFix: {
-            catalog?: string | null;
-            /** Format: double */
-            doppler_hz?: number | null;
-            ground?: components["schemas"]["SatelliteGround"] | null;
-            ground_track?: components["schemas"]["LatLon"][];
-            look?: components["schemas"]["SatelliteLook"] | null;
-            name?: string | null;
-            next_pass?: components["schemas"]["SatellitePass"] | null;
-            visible?: boolean;
         };
         SatelliteGround: {
             /** Format: double */
@@ -8793,6 +6663,8 @@ export interface components {
             /** Format: double */
             uplink_hz?: number | null;
             visible?: boolean;
+            /** @description What the node waits for, never a fault: a wire, a setting or data still to come. */
+            waiting?: string | null;
         };
         SavedRadio: {
             device_id: string;
@@ -8810,8 +6682,13 @@ export interface components {
             device_id: string;
             label: string;
         };
-        /** @enum {string} */
-        ScanAction: "start" | "stop" | "skip";
+        ScanAction: "start" | "stop" | "skip" | {
+            /** @description Holds `hz`, a frequency inside the scan, until it has been quiet a while. */
+            jump: {
+                /** Format: double */
+                hz: number;
+            };
+        };
         ScanList: {
             channels?: string[];
             /** Format: int32 */
@@ -8830,6 +6707,8 @@ export interface components {
          */
         ScanMode: "targets" | "close_call" | "all";
         ScannerNode: {
+            /** @description The operator started the scan; the server keeps it going across restarts and switches. */
+            running?: boolean;
             settings?: components["schemas"]["ScanSettings"];
         };
         ScannerStatus: {
@@ -8845,10 +6724,22 @@ export interface components {
              *     it says so here rather than looking like a firmware sweep that is merely slow.
              */
             hardware_sweep?: boolean;
+            /** @description The frequencies that went busy most recently, newest first. */
+            heard?: components["schemas"]["HeardSignal"][];
             /** Format: int64 */
             hits: number;
             /** Format: double */
             last_hz?: number;
+            /**
+             * @description Whether every target sits in the radio's window at once, so the scan watches them all on
+             *     every frame and moves only the decoder, never the radio.
+             */
+            live?: boolean;
+            /**
+             * Format: int32
+             * @description How long the last round over every target took.
+             */
+            round_ms?: number | null;
             settings: components["schemas"]["ScanSettings"];
             state: components["schemas"]["ScanState"];
             /** Format: int64 */
@@ -8867,8 +6758,6 @@ export interface components {
         /** @enum {string} */
         ScanRevert: "selected" | "last_called" | "last_used" | "primary" | "secondary";
         ScanSettings: {
-            /** Format: int32 */
-            dwell_ms?: number;
             frequencies?: number[];
             /**
              * @description Whether to let a radio that sweeps in its own firmware do the sweeping. Radios without one
@@ -8906,34 +6795,81 @@ export interface components {
             /** @enum {string} */
             target: "channel";
         };
-        ScramblerStatus: {
-            /** Format: double */
-            confidence: number;
-            /** Format: double */
-            inversion_hz?: number | null;
+        ScheduleNode: {
+            windows?: components["schemas"]["ScheduleWindow"][];
+            /** @description An IANA zone such as `Europe/Berlin`. None keeps the server's own clock. */
+            zone?: string | null;
         };
-        SelcallParams: {
-            system?: components["schemas"]["SelcallSystem"];
+        ScheduleStatus: {
+            driving?: string[];
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description When it next turns on or off, in Unix seconds.
+             */
+            next_change?: number | null;
+            node: string;
+            on: boolean;
+            zone?: string | null;
         };
-        SelcallSequence: {
-            code: string;
-            system: components["schemas"]["SelcallSystem"];
+        /**
+         * @description On from `start_min` to `stop_min`, in minutes past midnight. A stop before the start runs past
+         *     midnight, and a stop equal to the start keeps it on for a whole day. Days name the day a window
+         *     opens; none means every day.
+         */
+        ScheduleWindow: {
+            days?: components["schemas"]["Weekday"][];
             /** Format: int32 */
-            tone_ms: number;
+            start_min: number;
+            /** Format: int32 */
+            stop_min: number;
         };
-        /** @enum {string} */
-        SelcallSystem: "ccir1" | "zvei1";
+        /**
+         * @description A credential an account holds. The server keeps the value in its own store and the account
+         *     names it by id, so a listing never carries it.
+         */
+        Secret: {
+            secret: string;
+        } | string;
+        /**
+         * @description How a voice source decides when it is sending.
+         * @enum {string}
+         */
+        SendMode: "push_to_talk" | "voice_activity" | "continuous";
+        SerialDeviceInfo: {
+            manufacturer?: string | null;
+            path: string;
+            product?: string | null;
+            serial?: string | null;
+            /** Format: int32 */
+            usb_pid?: number | null;
+            /** Format: int32 */
+            usb_vid?: number | null;
+        };
+        SerialDevicesResponse: {
+            devices: components["schemas"]["SerialDeviceInfo"][];
+        };
         ServerEvent: {
-            data: components["schemas"]["BeastExportStatus"];
+            data: components["schemas"]["FeedStatus"];
             /** @enum {string} */
-            type: "BeastExportStatus";
+            type: "FeedStatus";
+        } | {
+            data: components["schemas"]["VoiceChatStatus"];
+            /** @enum {string} */
+            type: "VoiceChatStatus";
         } | {
             data: components["schemas"]["EventOutputStatus"];
             /** @enum {string} */
             type: "EventOutputStatus";
         } | {
+            data: components["schemas"]["StreamOutStatus"];
+            /** @enum {string} */
+            type: "StreamOutStatus";
+        } | {
             data: {
+                link?: components["schemas"]["LinkHealth"] | null;
                 queues: components["schemas"]["PipelineQueue"][];
+                threads?: components["schemas"]["ThreadFault"][];
                 websocket: components["schemas"]["QueueHealth"];
             };
             /** @enum {string} */
@@ -8946,6 +6882,11 @@ export interface components {
             };
             /** @enum {string} */
             type: "DeviceReadouts";
+        } | {
+            /** @description Answers a `SyncClock`. */
+            data: components["schemas"]["ClockReply"];
+            /** @enum {string} */
+            type: "ClockSync";
         } | {
             data: {
                 phone?: string | null;
@@ -9043,10 +6984,10 @@ export interface components {
         } | {
             data: {
                 node: string;
-                status: components["schemas"]["BroadcastStatus"];
+                status: components["schemas"]["ChannelStatus"];
             };
             /** @enum {string} */
-            type: "ChannelBroadcast";
+            type: "ChannelStatus";
         } | {
             data: {
                 status: components["schemas"]["SatelliteStatus"];
@@ -9061,9 +7002,35 @@ export interface components {
             type: "RotatorUpdate";
         } | {
             data: {
+                status: components["schemas"]["AimStatus"];
+            };
+            /** @enum {string} */
+            type: "AimUpdate";
+        } | {
+            data: {
+                status: components["schemas"]["TranscriberStatus"];
+            };
+            /** @enum {string} */
+            type: "TranscriberUpdate";
+        } | {
+            data: {
+                status: components["schemas"]["SkyScanStatus"];
+            };
+            /** @enum {string} */
+            type: "SkyScanUpdate";
+        } | {
+            data: {
+                status: components["schemas"]["ScheduleStatus"];
+            };
+            /** @enum {string} */
+            type: "ScheduleUpdate";
+        } | {
+            data: {
                 error?: string | null;
                 fix?: components["schemas"]["PositionFix"] | null;
                 node: string;
+                /** @description What the node waits for, never a fault: a wire, a setting or data still to come. */
+                waiting?: string | null;
             };
             /** @enum {string} */
             type: "PositionChanged";
@@ -9077,6 +7044,10 @@ export interface components {
             data: {
                 node: string;
                 reading: components["schemas"]["ProcessorReading"];
+                /** @description Readouts and health the processor derives from `reading`, for any face to show. */
+                status?: components["schemas"]["ChannelStatus"];
+                /** @description What the processor puts on the face from `reading`. */
+                view?: components["schemas"]["ProcessorView"];
             };
             /** @enum {string} */
             type: "ProcessorUpdate";
@@ -9084,6 +7055,8 @@ export interface components {
             data: {
                 node: string;
                 state: components["schemas"]["DfFusionState"];
+                /** @description Readouts derived from `state`. */
+                status?: components["schemas"]["ChannelStatus"];
             };
             /** @enum {string} */
             type: "DfFusionUpdate";
@@ -9156,11 +7129,35 @@ export interface components {
             /** @enum {string} */
             type: "Error";
         };
+        /** @description The sound cards a speaker can play on at the server, by the names their system gives them. */
+        ServerOutputsResponse: {
+            outputs: string[];
+        };
         ServerStatus: {
             platform: string;
             /** Format: int64 */
             uptime_secs: number;
             version: string;
+        };
+        /**
+         * @description One setting on a decoder's form, keyed by its field in the decoder's settings object. A
+         *     dotted key (`header.length`) names a field of a nested object.
+         */
+        SettingField: {
+            /** @description Never above the setting at this key; lowering that one pulls this one down with it. */
+            at_most?: string | null;
+            control: components["schemas"]["Control"];
+            /** @description What the control shows and commits first while the setting is unset. */
+            fallback?: unknown;
+            key: string;
+            label: string;
+            /** @description Values that mean the setting is off, so the control renders muted. */
+            quiet?: unknown[];
+            /** @description The fold a face groups this field under; unset sits with the main controls. */
+            section?: string | null;
+            title?: string | null;
+            /** @description Shown only while every one of these holds. */
+            when?: components["schemas"]["Condition"][];
         };
         SettingsRefused: {
             error: string;
@@ -9204,37 +7201,10 @@ export interface components {
             /** @enum {string} */
             shape: "pin";
             symbol: components["schemas"]["Symbol"];
-        };
-        /** @enum {string} */
-        Sideband: "usb" | "lsb";
-        SidParams: {
-            /** Format: int32 */
-            report_s?: number;
-            /** Format: float */
-            threshold_db?: number;
-        };
-        SidReport: {
-            /** Format: float */
-            floor_dbfs_hz: number;
-            stations: components["schemas"]["SidStationLevel"][];
-            /** Format: int32 */
-            window_ms: number;
-        };
-        SidStationLevel: {
-            /** Format: float */
-            baseline_dbfs?: number | null;
-            call: string;
-            disturbed?: boolean;
-            /** Format: double */
-            frequency_hz: number;
-            /** Format: float */
-            level_dbfs: number;
-            /** Format: float */
-            snr_db: number;
-        };
-        SignalGenNode: {
-            /** @default true */
-            running: boolean;
+        } | {
+            points: components["schemas"]["LatLon"][];
+            /** @enum {string} */
+            shape: "polygon";
         };
         SignalMapNode: {
             /**
@@ -9247,6 +7217,42 @@ export interface components {
              * @default 0
              */
             offset_hz: number;
+            /**
+             * @description The operator started the survey; the server records again after a restart or switch.
+             * @default false
+             */
+            recording: boolean;
+        };
+        /** @description One way a decoder's signal shows on the air. */
+        SignalSignature: {
+            bandwidth_hz: components["schemas"]["HzRange"];
+            burst_hint_ms?: components["schemas"]["HzRange"] | null;
+            burst_ms?: components["schemas"]["HzRange"] | null;
+            chirp?: components["schemas"]["ChirpSweep"] | null;
+            deviation_hz?: components["schemas"]["HzRange"] | null;
+            /** @description Where the service is allocated; empty for anywhere. */
+            frequencies?: components["schemas"]["HzRange"][];
+            modulations: components["schemas"]["Modulation"][];
+            name: string;
+            /** Format: float */
+            prior?: number;
+            symbol_rate_hz?: components["schemas"]["HzRange"] | null;
+            symbol_us?: components["schemas"]["HzRange"] | null;
+            sync?: components["schemas"]["FrameSync"] | null;
+            why: string;
+        };
+        /**
+         * @description How Signal ID proves a signal is a decoder's: it runs the decoder on the signal and waits for
+         *     an event of a `proof` kind whose payload does not fail its own integrity check.
+         */
+        SignalTrial: {
+            proof: components["schemas"]["EventKind"][];
+            /** @description Settings tried side by side; empty tries the decoder's defaults. */
+            settings?: components["schemas"]["ChannelParams"][];
+        };
+        /** @description Where the browser goes after signing out: the identity provider's logout page, if it has one. */
+        SignedOut: {
+            redirect?: string | null;
         };
         SinkFeed: {
             entities: components["schemas"]["Entity"][];
@@ -9275,94 +7281,110 @@ export interface components {
             /** Format: float */
             w: number;
         };
+        SkyCell: {
+            /** Format: double */
+            azimuth_deg: number;
+            /** Format: double */
+            elevation_deg: number;
+            /** Format: float */
+            level_dbfs: number;
+        };
         SkyPoint: {
             /** Format: double */
             azimuth_deg: number;
             /** Format: double */
             elevation_deg: number;
         };
-        SondeForecast: {
-            burst: components["schemas"]["LatLon"];
-            /** Format: double */
-            burst_altitude_m: number;
-            burst_seen: boolean;
-            landing: components["schemas"]["LatLon"];
-            /** Format: double */
-            landing_in_s: number;
-            path?: components["schemas"]["LatLon"][];
+        SkyScanNode: {
+            settings?: components["schemas"]["SkyScanParams"];
         };
-        /** @enum {string} */
-        SondeType: "rs41" | "dfm" | "m10" | "m20" | "imet4";
-        /** @enum {string} */
-        SourceRule: "dominance" | "mdl";
-        /** @enum {string} */
-        SpatialMethod: "bartlett" | "capon" | "music";
-        SpatialPeak: {
-            /** Format: float */
-            bearing_deg: number;
-            /** Format: float */
-            db: number;
-            /** Format: double */
-            freq_hz: number;
-            /** Format: float */
-            true_deg?: number | null;
-        };
-        SpatialReading: {
-            at: string;
-            /** Format: double */
-            azimuth_deg?: number | null;
-            /** Format: int64 */
-            dropped_frames?: number;
-            /** Format: int64 */
-            frames?: number;
-            peaks: components["schemas"]["SpatialPeak"][];
-        };
-        SpatialSpectrumNode: {
-            settings?: components["schemas"]["SpatialSpectrumParams"];
-        };
-        SpatialSpectrumParams: {
-            /**
-             * Format: int32
-             * @default 300
-             */
-            average_ms: number;
+        SkyScanParams: {
             /**
              * Format: double
-             * @default 2
+             * @description Compass bearing the sweep starts at.
+             * @default 0
              */
-            azimuth_step_deg: number;
+            azimuth_from_deg: number;
             /**
              * Format: double
-             * @default null
+             * @description How far clockwise it sweeps; 360 goes all the way round.
+             * @default 360
              */
-            bandwidth_hz: number | null;
+            azimuth_span_deg: number;
+            /**
+             * Format: int64
+             * @default 12500
+             */
+            bandwidth_hz: number;
             /**
              * Format: int32
-             * @default 1024
+             * @default 1000
              */
-            bins: number;
-            /**
-             * Format: int32
-             * @default 256
-             */
-            columns: number;
-            /** @default bartlett */
-            method: components["schemas"]["SpatialMethod"];
+            dwell_ms: number;
             /**
              * Format: double
              * @default 0
              */
+            elevation_from_deg: number;
+            /**
+             * Format: double
+             * @default 0
+             */
+            elevation_to_deg: number;
+            /**
+             * Format: int64
+             * @default 0
+             */
             offset_hz: number;
             /**
-             * Format: int32
-             * @default 100
+             * Format: double
+             * @default 10
              */
-            report_ms: number;
+            step_deg: number;
+        };
+        SkyScanStatus: {
+            cells?: components["schemas"]["SkyCell"][];
             /**
-             * Format: float
-             * @default 30
+             * Format: int32
+             * @description Bearings in each row of the grid.
              */
-            span_db: number;
+            columns: number;
+            error?: string | null;
+            /** Format: double */
+            frequency_hz?: number | null;
+            node: string;
+            readouts?: components["schemas"]["Field"][];
+            /**
+             * Format: int32
+             * @description Elevations the grid climbs through.
+             */
+            rows: number;
+            running: boolean;
+            /** @description What the node waits for, never a fault: a wire, a setting or data still to come. */
+            waiting?: string | null;
+        };
+        SortKey: {
+            descending?: boolean;
+            field: string;
+        };
+        /** @description Where a speaker plays and how loud each wire is. */
+        SpeakerNode: {
+            /** @default null */
+            output: components["schemas"]["SpeakerOutput"] | null;
+            /**
+             * @description Fader position per wired source node, 0 silent to 1 full. A source not listed plays full.
+             * @default {}
+             */
+            volumes: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * @description A bare name is a device of the listener's own machine, as a speaker always stored it.
+         *     Unknown fields are refused, so a stray object never falls back to the server's card.
+         */
+        SpeakerOutput: string | {
+            server?: string | null;
         };
         SpectrumMonitorNode: {
             disabled_protocols?: string[];
@@ -9373,6 +7395,22 @@ export interface components {
             start_hz?: number | null;
             /** Format: double */
             stop_hz?: number | null;
+        };
+        /**
+         * @description How far a Scope overlaps the transforms it averages. A lane runs the most any open Scope
+         *     asks for.
+         * @enum {string}
+         */
+        SpectrumOverlap: "off" | "auto" | "full";
+        /** @enum {string} */
+        SpeechModel: "parakeet-tdt-0.6b-v3" | "parakeet-tdt-0.6b-v3-atc";
+        SpeechModelsResponse: {
+            models: components["schemas"]["SpeechModelStatus"][];
+        };
+        SpeechModelStatus: components["schemas"]["ModelState"] & {
+            /** Format: int64 */
+            bytes: number;
+            model: components["schemas"]["SpeechModel"];
         };
         Spot: {
             at: components["schemas"]["LatLon"];
@@ -9398,61 +7436,6 @@ export interface components {
             margin_db: number;
             /** @enum {string} */
             mode: "auto";
-        };
-        SsbParams: {
-            /** Format: double */
-            bandwidth_hz?: number;
-            sideband?: components["schemas"]["Sideband"];
-        };
-        /** @enum {string} */
-        SstvMode: "robot36" | "robot72" | "martin_m1" | "martin_m2" | "scottie_s1" | "scottie_s2" | "scottie_dx" | "pd50" | "pd90" | "pd120" | "pd180" | "sc2180";
-        /** @enum {string} */
-        SstvModulation: "usb" | "lsb" | "fm" | "am";
-        SstvParams: {
-            keep_partial?: boolean;
-            mode?: components["schemas"]["SstvMode"] | null;
-            modulation?: components["schemas"]["SstvModulation"];
-            slant_correction?: boolean;
-        };
-        SstvPicture: {
-            complete: boolean;
-            /** Format: int32 */
-            duration_ms: number;
-            /** Format: int32 */
-            height: number;
-            /** Format: int32 */
-            lines: number;
-            mode: components["schemas"]["SstvMode"];
-            /** Format: int32 */
-            seq: number;
-            /** Format: int32 */
-            width: number;
-        };
-        /** @enum {string} */
-        StanagInterleave: "zero" | "short" | "long";
-        /** @enum {string} */
-        StanagModem: "stanag_4285" | "stanag_4529" | "mil_std_188_110a" | "stanag_4539" | "thirty_nine_tone" | "sixteen_tone" | "ale_2g";
-        StanagParams: {
-            /** Format: int32 */
-            window_s?: number;
-        };
-        StanagRate: {
-            /** Format: int32 */
-            bps: number;
-            interleave: components["schemas"]["StanagInterleave"];
-            voice?: boolean;
-        };
-        StanagReport: {
-            /** Format: float */
-            audio_hz: number;
-            /** Format: float */
-            bandwidth_hz: number;
-            /** Format: float */
-            confidence: number;
-            /** Format: double */
-            frequency_hz?: number | null;
-            modem?: components["schemas"]["StanagModem"] | null;
-            rate?: components["schemas"]["StanagRate"] | null;
         };
         StateScope: {
             /** @enum {string} */
@@ -9503,74 +7486,56 @@ export interface components {
         } | {
             /** @enum {string} */
             scope: "missions";
+        } | {
+            /** @enum {string} */
+            scope: "decoders";
         };
         StateSnapshot: {
             arrays?: components["schemas"]["ArrayStatus"][];
             device_sets: components["schemas"]["DeviceSet"][];
+            node_streams?: components["schemas"]["NodeStream"][];
             /** Format: int64 */
             revision: number;
             trunk_systems?: components["schemas"]["TrunkSystemStatus"][];
         };
-        SteerSource: {
-            /** @enum {string} */
-            kind: "wired";
-        } | {
-            /** Format: double */
-            azimuth_deg: number;
-            /** Format: double */
-            elevation_deg?: number;
-            /** @enum {string} */
-            kind: "fixed";
-        };
-        /** @enum {string} */
-        StitchBlend: "snr" | "equal";
-        StitchLane: {
-            /** Format: double */
-            center_hz: number;
-            /** Format: float */
-            coherence?: number | null;
-            /** Format: int32 */
-            lane: number;
-            /** Format: float */
-            noise_eq_db: number;
-            /** Format: float */
-            phase_deg?: number;
-            /** Format: int32 */
-            spur_bins?: number;
-        };
-        StitchNode: {
-            settings?: components["schemas"]["StitchParams"];
-        };
-        StitchParams: {
-            /** @default snr */
-            blend: components["schemas"]["StitchBlend"];
-            /** @default true */
-            flatten: boolean;
-            /** @default true */
-            match_phase: boolean;
-            /** @default true */
-            noise_equalise: boolean;
-            /** @default true */
-            spur_reject: boolean;
-        };
-        StitchReading: {
-            at: string;
-            /** Format: double */
-            center_hz: number;
-            /** Format: int64 */
-            dropped_blocks?: number;
-            lanes: components["schemas"]["StitchLane"][];
-            no_overlap?: boolean;
-            /** Format: double */
-            span_hz: number;
-        };
         /** @enum {string} */
         StreamKind: "spectrum" | "audio" | "video" | "iq" | "symbols" | "range_doppler" | "spatial_spectrum" | "visibility" | "fusion_grid";
+        StreamOutNode: {
+            /**
+             * @description Where UDP and RTP go, as `host:port`.
+             * @default 127.0.0.1:5004
+             */
+            address: string;
+            /** @default http */
+            transport: components["schemas"]["StreamTransport"];
+        };
+        StreamOutStatus: {
+            /** Format: int64 */
+            bytes: number;
+            /** Format: int32 */
+            clients: number;
+            /**
+             * Format: int64
+             * @description Pictures and sound the encoder fell too far behind to take.
+             */
+            dropped: number;
+            error?: string | null;
+            /** Format: int32 */
+            height: number;
+            node: string;
+            /** @description The path players open, while the node serves over HTTP. */
+            path?: string | null;
+            /** Format: int64 */
+            pictures: number;
+            /** Format: int32 */
+            width: number;
+        };
         StreamParams: {
             /** Format: int32 */
             bins?: number;
             /** Format: int32 */
             fps?: number;
+            overlap?: components["schemas"]["SpectrumOverlap"];
             /**
              * @description Also send the spectrum this port can derive from its own signal, for ports that carry
              *     something else as well.
@@ -9593,20 +7558,11 @@ export interface components {
             stream: number;
             tuning?: components["schemas"]["Tuning"] | null;
         };
-        SuperframeStatus: {
-            /** Format: int32 */
-            format: number;
-            /** Format: int32 */
-            payload: number;
-            /** Format: int32 */
-            pilot?: number | null;
-            /** Format: int32 */
-            reference: number;
-            /** Format: int32 */
-            sosf: number;
-            /** Format: int32 */
-            trailer?: number | null;
-        };
+        /**
+         * @description How the stream leaves: served to players that ask, or sent to one address.
+         * @enum {string}
+         */
+        StreamTransport: "http" | "udp" | "rtp";
         SurfaceFit: {
             /** Format: int32 */
             cols: number;
@@ -9619,14 +7575,11 @@ export interface components {
         };
         /** @enum {string} */
         SurfaceRefusal: "no_surface" | "fit_not_positive" | "no_stream_ids";
-        SurveillanceSet: {
-            /** @enum {string} */
-            kind: "all_others";
-        } | {
-            /** @enum {string} */
-            kind: "mask";
-            /** Format: int32 */
-            mask: number;
+        SurfaceView: {
+            /** Format: double */
+            heading_deg?: number | null;
+            layers?: components["schemas"]["Layer"][];
+            marks?: components["schemas"]["Mark"][];
         };
         /** @enum {string} */
         SurveyAction: "start" | "stop" | "clear";
@@ -9707,10 +7660,50 @@ export interface components {
             /** Format: int64 */
             workspace: number;
         };
-        /** @enum {string} */
-        Symbol: "plane" | "ship" | "station" | "balloon" | "drone" | "beacon" | "node" | "person" | "vehicle" | "satellite" | "antenna" | "fix" | "target" | "echo" | "dot";
+        /** @description The icon an entity of a kind wears on the map. */
+        Symbol: string;
+        /** @description The frequency pulse a keyed FSK signal is shaped with. */
+        SyncPulse: {
+            /** Format: double */
+            alpha: number;
+            /** @enum {string} */
+            shape: "c4fm";
+        } | {
+            /** Format: double */
+            bt: number;
+            matched_span: number;
+            pulse_span: number;
+            /** @enum {string} */
+            shape: "gaussian";
+        };
         /** @enum {string} */
         SyncState: "idle" | "searching" | "locked" | "drifting" | "lost";
+        TableRow: {
+            cells: components["schemas"]["Cell"][];
+            dim?: boolean;
+            /**
+             * Format: int32
+             * @description Ties the row to the surface mark with the same key.
+             */
+            key: number;
+            /** @description The row can be picked to pick its mark. */
+            pick?: boolean;
+            title?: string | null;
+        };
+        TableView: {
+            heads: string[];
+            rows: components["schemas"]["TableRow"][];
+        };
+        /** @description A name the operator gave a talkgroup. */
+        TalkgroupName: {
+            /** Format: int32 */
+            id: number;
+            name: string;
+        };
+        /**
+         * @description The stream a wire carries, as the resolver found it. Only the resolver makes one: every
+         *     variant is `non_exhaustive`, so no crate beside this one can name a stream no wire carries.
+         */
         Tap: {
             /** Format: int32 */
             device_set: number;
@@ -9729,6 +7722,10 @@ export interface components {
             channels: components["schemas"]["ChannelAddr"][];
             /** @enum {string} */
             tap: "channels";
+        } | {
+            node: string;
+            /** @enum {string} */
+            tap: "node";
         };
         TemplateInfo: {
             /** Format: double */
@@ -9742,8 +7739,6 @@ export interface components {
             max_freq_hz: number;
             /** Format: double */
             min_freq_hz: number;
-            /** Format: int32 */
-            min_lanes?: number;
             name: string;
             patch?: components["schemas"]["PatchGraph"] | null;
             /** Format: double */
@@ -9753,146 +7748,13 @@ export interface components {
         TemplatesResponse: {
             templates: components["schemas"]["TemplateInfo"][];
         };
-        TetraParams: Record<string, never>;
-        TetrapolAddress: {
-            /** Format: int32 */
-            id: number;
-            kind: components["schemas"]["TetrapolAddressKind"];
-        };
-        /** @enum {string} */
-        TetrapolAddressKind: "terminal" | "random" | "group" | "object" | "all_stations";
-        /** @enum {string} */
-        TetrapolBand: "uhf" | "vhf";
-        /** @enum {string} */
-        TetrapolCallType: "open_channel" | "internal" | "broadcast" | "external";
-        TetrapolCell: {
-            /** Format: int32 */
-            bn: number;
-            /** Format: int32 */
-            bs: number;
-            /** Format: int32 */
-            rsw: number;
-        };
-        TetrapolGroupCall: {
-            call_type: components["schemas"]["TetrapolCallType"];
-            /** Format: int32 */
-            channel?: number | null;
-            /** Format: int32 */
-            coverage: number;
-            /** Format: int32 */
-            downlink_scrambling?: number | null;
-            /** Format: int32 */
-            group: number;
-            key: components["schemas"]["TetrapolKey"];
-            /** Format: int32 */
-            uplink_scrambling?: number | null;
-        };
-        TetrapolKey: {
-            /** Format: int32 */
-            index: number;
-            /** Format: int32 */
-            kind: number;
-        };
-        /** @enum {string} */
-        TetrapolLogicalChannel: "broadcast" | "paging" | "signalling" | "traffic" | "unknown";
-        TetrapolMessage: {
-            address?: components["schemas"]["TetrapolAddress"] | null;
-            channel: components["schemas"]["TetrapolLogicalChannel"];
-            data: string;
-            /** Format: int32 */
-            frame?: number | null;
-            payload: components["schemas"]["TetrapolPayload"];
-            /** Format: int32 */
-            rejected: number;
-            /** Format: int32 */
-            scrambling: number;
-        };
-        TetrapolParams: {
-            band?: components["schemas"]["TetrapolBand"];
-            /** Format: int32 */
-            scrambling?: number | null;
-        };
-        TetrapolPayload: (components["schemas"]["TetrapolSystemInfo"] & {
-            /** @enum {string} */
-            message: "system_info";
-        }) | (components["schemas"]["TetrapolGroupCall"] & {
-            /** @enum {string} */
-            message: "group_activation";
-        }) | (components["schemas"]["TetrapolGroupCall"] & {
-            /** @enum {string} */
-            message: "group_paging";
-        }) | {
-            /** Format: int32 */
-            cause: number;
-            /** @enum {string} */
-            message: "group_idle";
-        } | {
-            /** Format: int32 */
-            cause: number;
-            /** @enum {string} */
-            message: "group_end";
-        } | {
-            /** @enum {string} */
-            message: "paging";
-            terminals: components["schemas"]["TetrapolAddress"][];
-        } | {
-            /** @enum {string} */
-            message: "voice";
-            /** Format: float */
-            seconds: number;
-        } | {
-            /** Format: int32 */
-            codop: number;
-            /** @enum {string} */
-            message: "other";
-            name: string;
-        };
-        TetrapolSystemInfo: {
-            cell: components["schemas"]["TetrapolCell"];
-            ciphered: boolean;
-            /** Format: int32 */
-            control_channel?: number | null;
-            /** Format: int32 */
-            country?: number | null;
-            home_only: boolean;
-            /** Format: int32 */
-            location_area?: number | null;
-            /** Format: int32 */
-            mode: number;
-            /** Format: int32 */
-            network?: number | null;
-            /** Format: int32 */
-            superframe?: number | null;
-            /** Format: int32 */
-            uplink_scrambling: number;
-        };
-        /** @enum {string} */
-        TimeMachineAction: "arm" | "capture" | "stop" | "disarm";
-        TimeMachineNode: {
-            /**
-             * Format: int32
-             * @default 10
-             */
-            history_seconds: number;
-        };
-        TimeMachineStatus: {
+        /** @description An engine thread that panicked: which, the node it ran for, how often, and what it said last. */
+        ThreadFault: {
+            error: string;
+            node?: string | null;
             /** Format: int64 */
-            capacity_samples: number;
-            capture?: components["schemas"]["RecordingStatus"] | null;
-            /** Format: int64 */
-            center_hz: number;
-            error?: string | null;
-            /** Format: int64 */
-            held_samples: number;
-            /** Format: int32 */
-            history_seconds: number;
-            node: string;
-            /** Format: int64 */
-            overruns: number;
-            /** Format: int64 */
-            sample_rate: number;
-            /** Format: int32 */
-            stream: number;
+            panics: number;
+            thread: string;
         };
         /** @enum {string} */
         TimeSlot: "one" | "two";
@@ -9907,13 +7769,6 @@ export interface components {
             inverted: boolean;
             /** @enum {string} */
             kind: "dcs";
-        };
-        ToneSquelchStatus: {
-            /** Format: double */
-            ctcss_hz?: number | null;
-            /** Format: int32 */
-            dcs_code?: number | null;
-            open: boolean;
         };
         /** @enum {string} */
         ToolCategory: "calculator" | "instrument" | "reference";
@@ -9945,64 +7800,113 @@ export interface components {
         ToolsResponse: {
             tools: components["schemas"]["ToolDescriptor"][];
         };
-        /** @enum {string} */
-        TrackChange: "confirmed" | "update" | "lost";
-        TrackerParams: {
-            /**
-             * Format: int32
-             * @default 10
-             */
-            coast_looks: number;
-            /**
-             * Format: int32
-             * @default 3
-             */
-            confirm_hits: number;
-            /**
-             * Format: int32
-             * @default 5
-             */
-            confirm_window: number;
-            /**
-             * Format: float
-             * @default 11.800000190734863
-             */
-            gate: number;
-            /**
-             * Format: float
-             * @default 5
-             */
-            jerk: number;
-            /**
-             * Format: float
-             * @default 30
-             */
-            max_accel_mps2: number;
-        };
-        /** @enum {string} */
-        TrackState: "confirmed" | "coasting";
-        Transmission: {
-            audio?: components["schemas"]["EventAudio"] | null;
-            decoder?: string | null;
-            decoder_confirmed?: boolean;
-            /** Format: int64 */
-            duration_ms: number;
-            /** Format: int64 */
-            end_sample: number;
-            ended_at?: string | null;
-            error?: string | null;
-            /** Format: int64 */
-            id: number;
+        /** @description A moving target as a passive radar checks it: where it is and how it moves. */
+        TrackFix: {
             /** Format: double */
-            sample_rate_hz: number;
-            signal: components["schemas"]["IdentSignal"];
-            /** Format: int64 */
-            start_sample: number;
-            started_at?: string | null;
-            state: components["schemas"]["TransmissionState"];
+            altitude_m?: number | null;
+            /** Format: double */
+            climb_mps?: number | null;
+            /** Format: double */
+            course_deg?: number | null;
+            id: string;
+            label?: string | null;
+            /** Format: double */
+            lat?: number | null;
+            /** Format: double */
+            lon?: number | null;
+            /** Format: double */
+            speed_mps?: number | null;
         };
+        TranscriberNode: {
+            settings?: components["schemas"]["TranscriberParams"];
+        };
+        TranscriberParams: {
+            /** @default parakeet-tdt-0.6b-v3 */
+            model: components["schemas"]["SpeechModel"];
+        };
+        /** @description A transcriber's work so far, with the readouts its face shows. */
+        TranscriberStatus: {
+            /** Format: int64 */
+            done: number;
+            /** Format: int64 */
+            dropped: number;
+            error?: string | null;
+            model: components["schemas"]["SpeechModel"];
+            node: string;
+            /** Format: int64 */
+            queued: number;
+            readouts?: components["schemas"]["Field"][];
+            /** Format: int64 */
+            took_ms?: number | null;
+        };
+        TransmitAction: {
+            /** @enum {string} */
+            do: "arm";
+        } | {
+            /** @enum {string} */
+            do: "disarm";
+        };
+        TransmitNode: components["schemas"]["TransmitSettings"];
         /** @enum {string} */
-        TransmissionState: "started" | "completed" | "continued" | "interrupted" | "problem";
+        TransmitPhase: "idle" | "on_air";
+        TransmitSettings: {
+            /**
+             * Format: double
+             * @description Where the signal lands on the air. Unset, an encoder sits on the radio's centre and a
+             *     lane where it was received.
+             * @default null
+             */
+            frequency_hz: number | null;
+            /**
+             * Format: double
+             * @description Digital drive below full scale.
+             * @default -3
+             */
+            level_db: number;
+            /**
+             * Format: int32
+             * @description The longest one transmission may last before the transmitter disarms itself.
+             * @default 180
+             */
+            timeout_s: number;
+        };
+        TransmitStatus: {
+            /** Format: int64 */
+            bursts: number;
+            /**
+             * Format: double
+             * @description The width the encoder's mode is meant to stay inside.
+             */
+            channel_hz?: number | null;
+            error?: string | null;
+            /** Format: double */
+            frequency_hz: number;
+            node: string;
+            /**
+             * Format: double
+             * @description The width that holds 99 % of the latest transmission's power.
+             */
+            occupied_hz?: number | null;
+            /**
+             * Format: float
+             * @description Peak drive of the latest transmission, in dB below full scale.
+             */
+            peak_db?: number | null;
+            phase: components["schemas"]["TransmitPhase"];
+            /** Format: double */
+            sample_rate: number;
+            /**
+             * Format: int64
+             * @description Samples handed to the radio since arming.
+             */
+            samples: number;
+            settings: components["schemas"]["TransmitSettings"];
+            /**
+             * Format: int64
+             * @description Times the source ran dry in the middle of a transmission.
+             */
+            underruns: number;
+        };
         Transmitter: {
             alive: boolean;
             description: string;
@@ -10018,6 +7922,14 @@ export interface components {
             fetched?: number;
             source: string;
             transmitters: components["schemas"]["Transmitter"][];
+        };
+        TransportInfo: {
+            /**
+             * @description A short-lived, single-use key a signed-in browser puts in the WebTransport URL, which
+             *     carries no cookie.
+             */
+            ticket?: string | null;
+            webtransport?: components["schemas"]["WebTransportInfo"] | null;
         };
         TriangulationMission: {
             position?: components["schemas"]["PositionLink"] | null;
@@ -10046,6 +7958,8 @@ export interface components {
              * @default 3
              */
             max_emitters: number;
+            /** @default grid */
+            method: components["schemas"]["FixMethod"];
             /**
              * Format: float
              * @default 0.05000000074505806
@@ -10059,6 +7973,16 @@ export interface components {
              */
             probe_km: number;
         };
+        /**
+         * @description Channel numbers counted up from a base frequency, as a site's channel plan numbers them:
+         *     channel N transmits on `base_hz + N * spacing_hz`.
+         */
+        TrunkBand: {
+            /** Format: int64 */
+            base_hz: number;
+            /** Format: int64 */
+            spacing_hz: number;
+        };
         TrunkChannel: {
             /** Format: int32 */
             confidence: number;
@@ -10067,6 +7991,12 @@ export interface components {
             /** Format: int32 */
             logical_channel: number;
             source: components["schemas"]["TrunkChannelSource"];
+        };
+        TrunkChannelEntry: {
+            /** Format: int64 */
+            freq_hz: number;
+            /** Format: int32 */
+            lcn: number;
         };
         /** @enum {string} */
         TrunkChannelSource: "announced" | "manual" | "learned" | "predicted";
@@ -10078,17 +8008,67 @@ export interface components {
             /** Format: int64 */
             freq_hz: number;
         };
+        TrunkDiscovery: {
+            enabled?: boolean;
+            /** Format: int32 */
+            max_probes?: number;
+            ranges?: components["schemas"]["TrunkSearchRange"][];
+        };
         TrunkFollower: {
+            /** @description The control channel still grants this call, or its bursts still decode. */
+            active?: boolean;
             /** Format: int32 */
             channel: number;
+            /**
+             * Format: int32
+             * @description The talkgroup or radio the control channel last granted this channel to.
+             */
+            destination?: number | null;
             /** Format: int32 */
             device_set: number;
             /** Format: int64 */
             freq_hz: number;
+            group_call?: boolean | null;
             /** Format: int32 */
             logical_channel?: number | null;
+            /**
+             * Format: int32
+             * @description The timeslot, on a protocol that shares a carrier between calls.
+             */
+            slot?: number | null;
             /** Format: int32 */
-            slot: number;
+            source?: number | null;
+        };
+        /**
+         * @description How a trunked protocol places its calls.
+         * @enum {string}
+         */
+        TrunkKind: "grants" | "distributed";
+        TrunkNode: {
+            audio?: components["schemas"]["AudioProcessing"];
+            band?: components["schemas"]["TrunkBand"] | null;
+            channel_map?: components["schemas"]["TrunkChannelEntry"][];
+            /** Format: int64 */
+            control_hz?: number | null;
+            /**
+             * @description The decoder the system's control and traffic channels run; empty picks the first
+             *     registered decoder that can trunk.
+             */
+            decoder?: string;
+            discovery?: components["schemas"]["TrunkDiscovery"];
+            /**
+             * Format: int32
+             * @description Seconds a followed call's channel stays open after the call ends.
+             */
+            hang_s?: number;
+            ignore_crc?: boolean;
+            /** @description Voice privacy keys the followed calls are deciphered with. */
+            keys?: components["schemas"]["VoiceKey"][];
+            /** @description A protocol id the decoder declares, or [`crate::AUTO_TRUNK_PROTOCOL`]. */
+            protocol?: string;
+            talkgroups?: components["schemas"]["TrunkTalkgroups"];
+            /** @description The serial port of a DVSI vocoder chip the followed calls play through; unset is blip25. */
+            vocoder?: string | null;
         };
         TrunkProbe: {
             /** Format: int32 */
@@ -10108,7 +8088,51 @@ export interface components {
             reason: string;
             since: string;
             /** Format: int32 */
-            slot: number;
+            slot?: number | null;
+        };
+        TrunkScheme: {
+            id: string;
+            kind: components["schemas"]["TrunkKind"];
+            label: string;
+        };
+        TrunkSearchRange: {
+            /** Format: int64 */
+            end_hz: number;
+            /** Format: int64 */
+            start_hz: number;
+            /** Format: int64 */
+            step_hz: number;
+        };
+        /**
+         * @description The identity a site broadcasts on its control channel, each part as wide as the protocol
+         *     numbers it.
+         */
+        TrunkSite: {
+            /** Format: int32 */
+            network_id?: number | null;
+            /** Format: int32 */
+            site_id?: number | null;
+            /** Format: int32 */
+            system_id?: number | null;
+        };
+        /**
+         * @description How a decoder trunks: the protocols it recognises, how many calls share a carrier and how
+         *     far its logical channels are numbered.
+         */
+        TrunkSpec: {
+            /**
+             * Format: int32
+             * @description The highest logical channel number the protocol can name.
+             */
+            max_channel?: number;
+            schemes: components["schemas"]["TrunkScheme"][];
+            /**
+             * Format: int32
+             * @description Timeslots per carrier; one on a protocol that gives every call a carrier of its own.
+             */
+            slots: number;
+            /** @description Followed calls can play through a vocoder chip. */
+            vocoder?: boolean;
         };
         TrunkSystemStatus: {
             /**
@@ -10120,11 +8144,21 @@ export interface components {
             /** Format: int32 */
             carriers: number;
             channel_map?: components["schemas"]["TrunkChannel"][];
-            /** Format: int32 */
+            /**
+             * Format: int32
+             * @description The code the site keys its bursts with: a colour code, NAC or RAN, as the protocol names it.
+             */
             color_code?: number | null;
             control?: components["schemas"]["TrunkControl"] | null;
-            detected?: components["schemas"]["DvTrunkProtocol"] | null;
+            detected?: string | null;
+            /**
+             * Format: int64
+             * @description Decoded frames the trunk follower fell too far behind to read.
+             */
+            dropped?: number;
             followers: components["schemas"]["TrunkFollower"][];
+            /** @description The talkgroups heard calling; the least recently heard drop out first. */
+            heard?: components["schemas"]["HeardTalkgroup"][];
             node: string;
             /** @description Other frequencies the site runs a control channel on, found while searching. */
             other_control_hz?: number[];
@@ -10132,21 +8166,37 @@ export interface components {
             problems: components["schemas"]["TrunkProblem"][];
             /** Format: int32 */
             searching?: number;
+            site?: components["schemas"]["TrunkSite"];
+        };
+        /**
+         * @description Which talkgroups a trunk node follows, which win a traffic channel when all are busy, and
+         *     what the operator calls them.
+         */
+        TrunkTalkgroups: {
+            /**
+             * @description Follow only the priority talkgroups.
+             * @default false
+             */
+            listed_only: boolean;
+            /** @default [] */
+            lockout: number[];
+            /** @default [] */
+            names: components["schemas"]["TalkgroupName"][];
+            /** @default [] */
+            priority: number[];
         };
         /** @enum {string} */
         Tuning: "auto" | "manual";
         /** @enum {string} */
-        UasIdType: "none" | "serial_number" | "caa_registration" | "utm_assigned" | "specific_session" | "french_identifier" | "reserved";
-        /** @enum {string} */
-        UaStatus: "undeclared" | "ground" | "airborne" | "emergency" | "system_failure" | "reserved";
-        /** @enum {string} */
-        UaType: "none" | "aeroplane" | "rotorcraft" | "gyroplane" | "hybrid_lift" | "ornithopter" | "glider" | "kite" | "free_balloon" | "captive_balloon" | "airship" | "parachute" | "rocket" | "tethered_aircraft" | "ground_obstacle" | "other";
-        /** @enum {string} */
-        UlaSide: "both" | "front" | "back";
-        /** @enum {string} */
-        UnboundReason: "not_wired" | "no_radio" | "radio_absent" | "radio_closed" | "not_placed" | "not_running";
+        UnboundReason: "not_wired" | "no_radio" | "radio_absent" | "radio_closed" | "not_placed" | "not_running" | "stopped" | "waiting" | "send_only";
         /** @enum {string} */
         Unit: "none" | "hz" | "db" | "dbfs" | "degrees" | "feet" | "metres" | "kilometres" | "knots" | "metres_per_second" | "feet_per_minute" | "celsius" | "percent" | "hectopascal" | "seconds" | "baud" | "millimetres" | "volts" | "db_hz" | "kilometres_per_hour" | "watts_per_square_metre" | "chips" | "wpm" | "dbm" | "psi" | "lux" | "kelvin";
+        /** @description A USB radio on the bus whose driver cannot reach it, with the failing check that says why. */
+        UnreachedRadio: {
+            backend: components["schemas"]["DeviceBackend"];
+            check: components["schemas"]["DoctorCheck"];
+            name: string;
+        };
         UpdateNanoVnaMeasurementRequest: {
             label: string;
             note?: string;
@@ -10157,15 +8207,54 @@ export interface components {
             revision: number;
             snapshot?: components["schemas"]["WorkspaceSnapshot"] | null;
         };
+        /**
+         * @description A USB device a driver speaks to, by the identity it announces on the bus. A product of
+         *     `None` claims the whole vendor, which is only right for a vendor that makes nothing else.
+         */
+        UsbIdentity: {
+            name: string;
+            /** Format: int32 */
+            product?: number | null;
+            /** Format: int32 */
+            vendor: number;
+        };
         UsbMatch: {
             /** Format: int32 */
             pid: number;
             /** Format: int32 */
             vid: number;
         };
-        Vdl2Params: Record<string, never>;
-        /** @enum {string} */
-        Vendor: "standard" | "etsi" | "motorola" | "hytera" | "harris" | "tait" | "jvc_kenwood" | "emc" | "radio_activity" | "flyde_micro" | "prod_el" | "unknown";
+        /**
+         * @description What a caller may do. Each role holds every right of the roles before it.
+         * @enum {string}
+         */
+        UserRole: "viewer" | "operator" | "admin";
+        /**
+         * @description How far a decoder is proven. The catalogs in the docs and on the site are built from it.
+         *
+         *     A decoder that does not say, such as a plugin built before the field, is `Unverified`: no
+         *     claim is made for it.
+         * @enum {string}
+         */
+        Verification: "on_air" | "reference_fixture" | "own_modulator" | "experimental" | "unverified";
+        /** @description A widget on a processor face. */
+        ViewSpec: {
+            /** @enum {string} */
+            view: "bearing";
+        } | {
+            /** @enum {string} */
+            view: "pattern";
+        } | {
+            /** @enum {string} */
+            view: "ellipse";
+        } | {
+            stream: components["schemas"]["StreamKind"];
+            /** @enum {string} */
+            view: "surface";
+        } | {
+            /** @enum {string} */
+            view: "table";
+        };
         VirtualLane: {
             /** Format: double */
             center_hz: number;
@@ -10176,34 +8265,83 @@ export interface components {
             /** Format: int32 */
             stream: number;
         };
-        VoiceCall: {
-            audio?: components["schemas"]["EventAudio"] | null;
-            audio_error?: string | null;
-            /** Format: int32 */
-            channel: number;
-            /** Format: int32 */
-            color_code?: number | null;
-            /** Format: int32 */
-            destination?: number | null;
-            /** Format: int32 */
-            device_set: number;
-            /** Format: int64 */
-            duration_ms: number;
-            emergency: boolean;
-            encrypted: boolean;
-            ended_at: string;
-            /** Format: double */
-            freq_hz: number;
-            group_call?: boolean | null;
-            /** Format: int64 */
-            id: number;
-            mode: string;
+        /**
+         * @description Voice chat joins one channel of a chat account and trades audio with the patch both ways.
+         *     Push to talk needs a key a server cannot hold, so neither direction accepts it.
+         */
+        VoiceChatNode: {
+            /** @default  */
+            account: string;
+            /**
+             * @description Chat users whose voice goes to the air. Empty lets anyone through.
+             * @default []
+             */
+            allowed: string[];
+            /**
+             * @default {
+             *       "agc": "off",
+             *       "auto_notch": false,
+             *       "click_removal": {
+             *         "enabled": false,
+             *         "threshold": 6
+             *       },
+             *       "denoise": {
+             *         "enabled": false,
+             *         "mode": "spectral",
+             *         "model": "dpdfnet2_8khz",
+             *         "strength": 0.5
+             *       },
+             *       "filter": {
+             *         "enabled": false,
+             *         "high_hz": 3000,
+             *         "low_hz": 300
+             *       },
+             *       "notches": [],
+             *       "peak": {
+             *         "enabled": false,
+             *         "freq_hz": 700,
+             *         "gain_db": 12,
+             *         "width_hz": 100
+             *       }
+             *     }
+             */
+            audio: components["schemas"]["AudioProcessing"];
+            /** @default  */
+            channel: string;
+            /**
+             * @description Read from `to_air` too, its name in workspaces saved before.
+             * @default {
+             *       "hang_ms": 600,
+             *       "mode": "voice_activity",
+             *       "threshold_db": -35,
+             *       "volume": 1
+             *     }
+             */
+            from_channel: components["schemas"]["VoiceGateSettings"];
+            /**
+             * @description Read from `to_chat` too, its name in workspaces saved before.
+             * @default {
+             *       "hang_ms": 600,
+             *       "mode": "voice_activity",
+             *       "threshold_db": -35,
+             *       "volume": 1
+             *     }
+             */
+            to_channel: components["schemas"]["VoiceGateSettings"];
+        };
+        /** @enum {string} */
+        VoiceChatState: "idle" | "connecting" | "joined";
+        VoiceChatStatus: {
+            error?: string | null;
+            /** Format: float */
+            from_channel_db?: number | null;
+            from_channel_open?: boolean;
             node: string;
-            /** Format: int32 */
-            slot?: number | null;
-            /** Format: int32 */
-            source?: number | null;
-            started_at: string;
+            state: components["schemas"]["VoiceChatState"];
+            talking?: components["schemas"]["ChatTalker"][];
+            /** Format: float */
+            to_channel_db?: number | null;
+            to_channel_open?: boolean;
         };
         VoiceFacts: {
             /** Format: int32 */
@@ -10213,94 +8351,52 @@ export interface components {
             /** Format: int32 */
             source?: number | null;
         };
-        VorParams: {
-            /** Format: double */
-            magnetic_declination_deg?: number;
-            /** Format: int32 */
-            report_ms?: number;
-            station?: string | null;
-            /** Format: double */
-            station_lat?: number | null;
-            /** Format: double */
-            station_lon?: number | null;
+        /**
+         * @description The voice gate of one direction: the mode, the level that opens it, how long it holds and
+         *     the linear gain applied to what it lets through.
+         */
+        VoiceGateSettings: {
+            /**
+             * Format: int32
+             * @default 600
+             */
+            hang_ms: number;
+            /** @default voice_activity */
+            mode: components["schemas"]["SendMode"];
+            /**
+             * Format: double
+             * @default -35
+             */
+            threshold_db: number;
+            /**
+             * Format: double
+             * @default 1
+             */
+            volume: number;
         };
-        VorReading: {
-            /** Format: float */
-            confidence: number;
-            /** Format: double */
-            magnetic_declination_deg: number;
-            /** Format: double */
-            radial_deg: number;
-            /** Format: double */
-            reference_phase_deg: number;
-            /** Format: float */
-            signal_db: number;
-            station?: string | null;
-            /** Format: double */
-            station_lat?: number | null;
-            /** Format: double */
-            station_lon?: number | null;
-            /** Format: double */
-            variable_phase_deg: number;
+        /**
+         * @description A voice privacy key as the radios are programmed with it: the key ID a call names and the key
+         *     in hex. The decoder reads the algorithm off its length.
+         */
+        VoiceKey: {
+            key: string;
+            /** Format: int32 */
+            key_id: number;
         };
         /** @enum {string} */
         WebhookFormat: "json" | "discord";
-        /** @enum {string} */
-        WefaxIoc: "ioc576" | "ioc288";
-        /** @enum {string} */
-        WefaxLpm: "lpm60" | "lpm90" | "lpm120" | "lpm240";
-        WefaxParams: {
-            ioc?: components["schemas"]["WefaxIoc"];
-            keep_partial?: boolean;
-            lpm?: components["schemas"]["WefaxLpm"];
-        };
-        WefaxPicture: {
-            complete: boolean;
+        WebTransportInfo: {
+            /**
+             * @description Hex SHA-256 of the session certificate, which a browser pins in
+             *     `serverCertificateHashes`. It changes as the certificate rotates, so read it before
+             *     every connection.
+             */
+            certificate_sha256: string;
             /** Format: int32 */
-            duration_ms: number;
-            ioc: components["schemas"]["WefaxIoc"];
-            /** Format: int32 */
-            lines: number;
-            lpm: components["schemas"]["WefaxLpm"];
-            /** Format: int32 */
-            seq: number;
-            /** Format: int32 */
-            width: number;
-        };
-        WfmParams: {
-            /** Format: float */
-            deemphasis_us?: number;
-            stereo?: boolean;
+            port: number;
         };
         /** @enum {string} */
-        WifiBand: "ghz2_4" | "ghz5" | "ghz6";
-        WifiChannelLoad: {
-            band: components["schemas"]["WifiBand"];
-            /** Format: float */
-            busy: number;
-            /** Format: double */
-            centre_hz: number;
-            /** Format: float */
-            floor_dbfs?: number | null;
-            /** Format: float */
-            level_dbfs?: number | null;
-            /** Format: int32 */
-            number: number;
-            /** Format: float */
-            peak_dbfs?: number | null;
-        };
-        WifiOccupancyParams: {
-            /** Format: float */
-            margin_db?: number;
-            span?: components["schemas"]["AirtimeSpan"];
-        };
-        WifiOccupancyReport: {
-            channels: components["schemas"]["WifiChannelLoad"][];
-            /** Format: float */
-            measured: number;
-            /** Format: int32 */
-            window_ms: number;
-        };
+        Weekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
         /** @enum {string} */
         Winding: "clockwise" | "counter_clockwise";
         WireVerdict: {
@@ -10311,60 +8407,6 @@ export interface components {
             from: components["schemas"]["PortRef"];
             graph: components["schemas"]["PatchGraph"];
         };
-        /** @enum {string} */
-        WmbusFormat: "a" | "b";
-        /** @enum {string} */
-        WmbusFunction: "instantaneous" | "maximum" | "minimum" | "error";
-        WmbusKey: {
-            key: string;
-            meter: string;
-        };
-        WmbusMessage: {
-            /** Format: int32 */
-            access?: number | null;
-            /** Format: int32 */
-            ci?: number | null;
-            /** Format: int32 */
-            control: number;
-            /** Format: int32 */
-            corrected?: number;
-            /** Format: int32 */
-            device_type: number;
-            format: components["schemas"]["WmbusFormat"];
-            frame: string;
-            id: string;
-            manufacturer: string;
-            mode: components["schemas"]["WmbusMode"];
-            records?: components["schemas"]["WmbusRecord"][];
-            security?: components["schemas"]["WmbusSecurity"];
-            /** Format: float */
-            snr_db: number;
-            /** Format: int32 */
-            status?: number | null;
-            /** Format: int32 */
-            version: number;
-            via?: string | null;
-        };
-        /** @enum {string} */
-        WmbusMode: "s" | "t" | "c";
-        WmbusParams: {
-            keys?: components["schemas"]["WmbusKey"][];
-        };
-        /** @enum {string} */
-        WmbusQuantity: "energy" | "volume" | "mass" | "on_time" | "operating_time" | "power" | "volume_flow" | "mass_flow" | "flow_temperature" | "return_temperature" | "temperature_difference" | "external_temperature" | "pressure" | "date" | "date_time" | "heat_cost_units" | "averaging_duration" | "actuality_duration" | "fabrication_number" | "identification" | "humidity" | "error_flags" | "dimensionless" | "battery_days" | "other";
-        WmbusRecord: {
-            function?: components["schemas"]["WmbusFunction"];
-            quantity: components["schemas"]["WmbusQuantity"];
-            /** Format: int32 */
-            storage?: number;
-            /** Format: int32 */
-            tariff?: number;
-            text?: string | null;
-            /** Format: double */
-            value?: number | null;
-        };
-        /** @enum {string} */
-        WmbusSecurity: "none" | "decrypted" | "no_key" | "wrong_key" | "unsupported";
         WorkspaceArray: {
             node: string;
             tune: components["schemas"]["ArrayTune"];
@@ -10424,6 +8466,12 @@ export interface components {
             kind: "cleared_gps";
         } | {
             data: {
+                nodes: string[];
+            };
+            /** @enum {string} */
+            kind: "cleared_devices";
+        } | {
+            data: {
                 kinds: string[];
                 node: string;
             };
@@ -10447,6 +8495,14 @@ export interface components {
             };
             /** @enum {string} */
             kind: "added_nodes";
+        } | {
+            /** @description Stored choices of `node` its form no longer offers, moved onto ones it does. */
+            data: {
+                fields: string[];
+                node: string;
+            };
+            /** @enum {string} */
+            kind: "moved_choices";
         };
         WorkspaceSettings: {
             band_region?: string | null;
@@ -10468,6 +8524,11 @@ export interface components {
             arrays?: components["schemas"]["WorkspaceArray"][];
             channels?: components["schemas"]["WorkspaceChannel"][];
             devices?: components["schemas"]["WorkspaceDevice"][];
+            /**
+             * @description Array nodes the operator set recording, kept out of the patch so the flag never reshapes
+             *     the array itself.
+             */
+            recording_arrays?: string[];
             trunks?: components["schemas"]["WorkspaceTrunk"][];
             /** Format: int32 */
             version: number;
@@ -10477,7 +8538,7 @@ export interface components {
          *     frequency the search confirmed is not an edit to what the operator drew.
          */
         WorkspaceTrunk: {
-            channels?: components["schemas"]["DmrChannelEntry"][];
+            channels?: components["schemas"]["TrunkChannelEntry"][];
             /**
              * Format: int32
              * @description Which site the plan belongs to. Neighbouring sites of one system repeat logical channel
@@ -10493,55 +8554,12 @@ export interface components {
         WrittenSerial: {
             serial: string;
         };
-        WsjtMessage: {
-            /** Format: float */
-            audio_hz: number;
-            /** Format: int32 */
-            hard_errors: number;
-            /** Format: float */
-            snr_db: number;
-            text: string;
-            /** Format: float */
-            time_offset_s: number;
-        };
-        WsjtParams: {
-            /** Format: float */
-            audio_high_hz?: number;
-            /** Format: float */
-            audio_low_hz?: number;
-            /** Format: int32 */
-            max_candidates?: number;
-        };
-        WsprParams: {
-            /** Format: float */
-            audio_high_hz?: number;
-            /** Format: float */
-            audio_low_hz?: number;
-            /** Format: int32 */
-            max_candidates?: number;
-        };
-        WsprSpot: {
-            /** Format: float */
-            audio_hz: number;
-            callsign: string;
-            /** Format: float */
-            drift_hz: number;
-            grid?: string | null;
-            /** Format: int32 */
-            power_dbm: number;
-            /** Format: float */
-            snr_db: number;
-            text: string;
-            /** Format: float */
-            time_offset_s: number;
-        };
         YagiParams: {
             /** Format: int32 */
             directors?: number;
             /** Format: double */
             spacing_wavelengths?: number;
         };
-        YsfParams: Record<string, never>;
         Zone: {
             channels_a?: string[];
             channels_b?: string[];
@@ -10599,6 +8617,234 @@ export interface operations {
             };
             /** @description No component ships a text with that id */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_accounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Service logins. Credentials answer as ids, never as values */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountsResponse"];
+                };
+            };
+        };
+    };
+    create_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Account"];
+            };
+        };
+        responses: {
+            /** @description Kept under a fresh id, the id in the request is ignored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Account"];
+                };
+            };
+            /** @description Unusable name, address or credential */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Malformed request body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    update_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Account"];
+            };
+        };
+        responses: {
+            /** @description Replaced. A credential left stored or empty is kept */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Account"];
+                };
+            };
+            /** @description Unusable name, address or credential */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Account not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Malformed request body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed with its credentials */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Account not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    sign_in_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Where the sign-in stands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatrixSignInState"];
+                };
+            };
+            /** @description Account not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    start_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Open the link and enter the code */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatrixSignInPrompt"];
+                };
+            };
+            /** @description Account not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not a Matrix OAuth account */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The homeserver refused */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10821,6 +9067,35 @@ export interface operations {
             };
         };
     };
+    get_server_outputs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sound cards a speaker can play on at the server */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerOutputsResponse"];
+                };
+            };
+            /** @description The server could not list its sound cards */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     list_audio_recordings: {
         parameters: {
             query?: never;
@@ -10973,15 +9248,6 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Asked through remote access */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
             /** @description Audio recording not found, or this server has no file manager */
             404: {
                 headers: {
@@ -11002,13 +9268,95 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Whether this server requires the shared token. Answered without authentication so a client can prompt before its first real request */
+            /** @description Whether this server takes the shared token and offers sign-in. Answered without authentication so a client can prompt before its first real request */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["AuthInfo"];
+                };
+            };
+        };
+    };
+    sign_in_callback: {
+        parameters: {
+            query?: {
+                code?: string | null;
+                error?: string | null;
+                error_description?: string | null;
+                state?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed in, back to the page that asked */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Sign-in is off */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    sign_in: {
+        parameters: {
+            query?: {
+                /** @description The path to return to once signed in. */
+                next?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description To the identity provider */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Sign-in is off */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    sign_out: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed out */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedOut"];
                 };
             };
         };
@@ -11238,6 +9586,37 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ChannelTypesResponse"];
                 };
+            };
+        };
+    };
+    post_channel_band: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelParams"];
+            };
+        };
+        responses: {
+            /** @description Where these settings put a channel around its frequency */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelBand"];
+                };
+            };
+            /** @description Settings the decoder refuses */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -12097,6 +10476,7 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DecoderLogEntry"][];
                     "text/csv": string;
+                    "text/plain": string;
                 };
             };
             /** @description Unknown format or malformed filter */
@@ -12313,6 +10693,55 @@ export interface operations {
             };
         };
     };
+    forget_network_radio: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NetworkRadioRequest"];
+            };
+        };
+        responses: {
+            /** @description The network radio is removed from the device list */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No radio was added at that device id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The radio is open */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Malformed request body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     write_serial: {
         parameters: {
             query?: never;
@@ -12413,6 +10842,96 @@ export interface operations {
             };
         };
     };
+    get_encoder_types: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Available encoder types */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EncoderTypesResponse"];
+                };
+            };
+        };
+    };
+    list_examples: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Built-in example workspaces, importable as new workspaces */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExamplesResponse"];
+                };
+            };
+            /** @description A shipped example is malformed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    import_example: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Example id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Example imported as a new workspace */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedRowId"];
+                };
+            };
+            /** @description No such example */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description A shipped example is malformed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_fusion: {
         parameters: {
             query?: never;
@@ -12431,7 +10950,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DfFusionState"];
+                    "application/json": components["schemas"]["DfFusionView"];
                 };
             };
             /** @description No triangulation with that id */
@@ -12545,6 +11064,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IonosondeReport"];
+                };
+            };
+        };
+    };
+    get_me: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Who the caller is and what they may do */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Me"];
+                };
+            };
+            /** @description A phone has no role */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };
@@ -12981,29 +11529,6 @@ export interface operations {
             };
         };
     };
-    get_occupancy: {
-        parameters: {
-            query?: {
-                /** @description Drop buckets observed fewer times than this. A duty cycle from three sightings is not a measurement; the default keeps that out of the report */
-                min_samples?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description How much of the time each slice of spectrum has carried a signal, busiest first. Accumulated from the spectrum tap of every running receiver against absolute frequency, so a scan and a retune both add to the same picture */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OccupancyReport"];
-                };
-            };
-        };
-    };
     get_patch_catalog: {
         parameters: {
             query?: never;
@@ -13044,6 +11569,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WireVerdict"][];
+                };
+            };
+            /** @description The graph is larger than a workspace may hold */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Malformed request body */
@@ -13502,7 +12036,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["NmeaDevicesResponse"];
+                    "application/json": components["schemas"]["SerialDevicesResponse"];
                 };
             };
             /** @description Serial device discovery failed */
@@ -13656,68 +12190,29 @@ export interface operations {
             };
         };
     };
-    get_radar: {
+    get_processor: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                /** @description Passive radar node id */
+                /** @description Array processor node id */
                 node: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description The latest radar picture */
+            /** @description The reading the processor shows now */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["RadarUpdate"];
+                    "application/json": components["schemas"]["ProcessorReading"];
                 };
             };
-            /** @description No radar with that id */
+            /** @description No reading from that node */
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
-    clear_radar_tracks: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Passive radar node id */
-                node: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Every track dropped */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description No radar with that id */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description The radar cannot drop its tracks now */
-            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13954,15 +12449,6 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Asked through remote access */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
             /** @description Recording not found, or this server has no file manager */
             404: {
                 headers: {
@@ -13990,111 +12476,8 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Asked through remote access */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
             /** @description Nothing is recorded to disk, or this server has no file manager */
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
-    get_remote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Remote access through the app */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RemoteStatus"];
-                };
-            };
-        };
-    };
-    unpair_remote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Remote access is off and the pairing forgotten */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Asked through remote access */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
-    pair_remote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description A code to approve in the app */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RemoteStatus"];
-                };
-            };
-            /** @description Asked through remote access */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Already paired */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description The app refused or could not be reached */
-            502: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14286,6 +12669,35 @@ export interface operations {
             };
         };
     };
+    get_serial_ports: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every serial port a node can open */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SerialDevicesResponse"];
+                };
+            };
+            /** @description Serial device discovery failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     clear_sink: {
         parameters: {
             query?: never;
@@ -14307,6 +12719,199 @@ export interface operations {
             };
             /** @description The node keeps no sink feed */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_sky_scan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Sky scan node id */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every measured point */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkyScanStatus"];
+                };
+            };
+            /** @description No sky scan with that id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    control_sky_scan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Sky scan node id */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SurveyRequest"];
+            };
+        };
+        responses: {
+            /** @description The scan after the action */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkyScanStatus"];
+                };
+            };
+            /** @description No sky scan with that id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The scan cannot do that now */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Malformed request body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_speech_models: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every speech model and whether it is here */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpeechModelsResponse"];
+                };
+            };
+        };
+    };
+    download_speech_model: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Model name */
+                model: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Download started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such model */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Already downloading */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description No data directory to keep models in */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_speech_model: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Model name */
+                model: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Model removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such model */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Still downloading */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14352,6 +12957,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ServerStatus"];
+                };
+            };
+        };
+    };
+    serve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stream out node id */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The node's live MPEG transport stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "video/mp2t": unknown;
+                };
+            };
+            /** @description The node serves no stream over HTTP */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };
@@ -14581,6 +13218,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_transport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What a browser can connect over besides the WebSocket. Read it before every WebTransport connection: the certificate to pin rotates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransportInfo"];
                 };
             };
         };
@@ -14872,6 +13529,15 @@ export interface operations {
             };
             /** @description Workspace not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not the active workspace */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15283,6 +13949,48 @@ export interface operations {
             };
             /** @description Malformed request body */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    create_test_workspaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTestWorkspacesRequest"];
+            };
+        };
+        responses: {
+            /** @description Development-only: generates workspaces holding every node kind, decoder, encoder and processor in unwired, stopped and running states and returns the first workspace id */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedRowId"];
+                };
+            };
+            /** @description Disabled outside development builds */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Failed to build or store the test workspaces */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -1,10 +1,7 @@
 use num_complex::Complex;
 
-use super::grid::SlotGrid;
-use crate::{
-    constellation::demap::energy_llrs,
-    soft::{Llr, SoftBit, argmax},
-};
+use super::{MAX_SLOTS, grid::SlotGrid};
+use crate::soft::argmax;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotDetector {
@@ -30,10 +27,7 @@ impl PpmDemod {
         phase: f64,
         detector: SlotDetector,
     ) -> Self {
-        assert!(
-            m >= 2 && m.is_power_of_two(),
-            "M must be a power of two of at least 2, got {m}"
-        );
+        assert_slots(m);
         assert!(symbols > 0, "a receiver needs at least one symbol to read");
         Self::over(
             m,
@@ -44,10 +38,7 @@ impl PpmDemod {
 
     #[must_use]
     pub fn over(m: usize, grid: SlotGrid, detector: SlotDetector) -> Self {
-        assert!(
-            m >= 2 && m.is_power_of_two(),
-            "M must be a power of two of at least 2, got {m}"
-        );
+        assert_slots(m);
         let norm = match detector {
             SlotDetector::MatchedFilter => (0..grid.slots())
                 .map(|slot| grid.weight_energy(slot).sqrt().recip())
@@ -191,31 +182,20 @@ impl PpmDemod {
     }
 }
 
-pub const MAX_SLOTS: usize = 256;
-
-pub const MAX_SLOT_BITS: usize = MAX_SLOTS.trailing_zeros() as usize;
-
-pub fn llrs(statistics: &[f32], noise_var: f64, out: &mut [Llr]) {
-    energy_llrs(statistics, noise_var, out);
+pub fn magnitudes(iq: &[Complex<f32>], out: &mut Vec<f32>) {
+    sdrmm_dsp::math::complex::magnitudes_into(iq, out);
 }
 
-pub fn soft_bits(statistics: &[f32], out: &mut [SoftBit]) {
-    let peak = statistics.iter().copied().fold(0.0f32, f32::max);
-    let scale = if peak > 0.0 { f64::from(peak) } else { 1.0 };
-    let mut llrs = [Llr(0.0); MAX_SLOT_BITS];
-    let llrs = &mut llrs[..out.len()];
-    energy_llrs(statistics, scale, llrs);
-    for (slot, &llr) in out.iter_mut().zip(llrs.iter()) {
-        *slot = SoftBit(llr.0.clamp(-1.0, 1.0));
-    }
+fn assert_slots(m: usize) {
+    assert!(
+        (2..=MAX_SLOTS).contains(&m) && m.is_power_of_two(),
+        "M must be a power of two from 2 to {MAX_SLOTS}, got {m}"
+    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        super::{grid::magnitudes, modulator::PpmMod},
-        *,
-    };
+    use super::{super::modulator::PpmMod, *};
 
     fn modulated(m: usize, sps: f64, symbols: &[u8]) -> Vec<Complex<f32>> {
         let mut modulator = PpmMod::new(m, sps, 0.0, 1.0);
@@ -226,6 +206,18 @@ mod tests {
 
     fn demod(m: usize, sps: f64, symbols: usize, detector: SlotDetector) -> PpmDemod {
         PpmDemod::new(m, sps, 0, symbols, 0.0, detector)
+    }
+
+    #[test]
+    #[should_panic(expected = "from 2 to 256")]
+    fn more_slots_than_the_scratch_holds_is_refused() {
+        let _ = demod(512, 4.0, 4, SlotDetector::MatchedFilter);
+    }
+
+    #[test]
+    #[should_panic(expected = "from 2 to 256")]
+    fn more_slots_than_the_scratch_holds_is_refused_over_a_grid() {
+        let _ = PpmDemod::over(512, SlotGrid::new(4.0, 2_048, 0.0), SlotDetector::Envelope);
     }
 
     #[test]
@@ -286,28 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn soft_bits_agree_with_the_hard_decision_and_abstain_on_silence() {
-        let stats = [0.1f32, 4.0, 0.2, 0.05];
-        let mut soft = [SoftBit(0.0); 2];
-        soft_bits(&stats, &mut soft);
-        assert!(soft[0].0 > 0.0 && soft[1].0 < 0.0, "{soft:?}");
-        assert!(soft.iter().all(|s| s.0.abs() <= 1.0), "{soft:?}");
-
-        let mut soft = [SoftBit(0.0); 2];
-        soft_bits(&[0.0; 4], &mut soft);
-        assert!(soft.iter().all(|s| s.is_erasure()), "{soft:?}");
-    }
-
-    #[test]
-    fn llr_magnitude_grows_with_slot_separation() {
-        let mut weak = [Llr(0.0); 1];
-        let mut strong = [Llr(0.0); 1];
-        llrs(&[1.0, 1.2], 1.0, &mut weak);
-        llrs(&[1.0, 9.0], 1.0, &mut strong);
-        assert!(strong[0].0 > weak[0].0 && weak[0].0 > 0.0);
-    }
-
-    #[test]
     fn the_timing_estimate_and_the_known_word_find_the_frame() {
         let word = [1u8, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 0];
         let payload: Vec<u8> = (0..64).map(|i| (i * 7 % 2) as u8).collect();
@@ -315,9 +285,7 @@ mod tests {
         sent.extend_from_slice(&payload);
         for lead_samples in [0usize, 3, 8, 11, 16, 27] {
             let mut wave = vec![Complex::new(0.0, 0.0); lead_samples];
-            modulated(2, 8.0, &sent)
-                .into_iter()
-                .for_each(|s| wave.push(s));
+            wave.extend(modulated(2, 8.0, &sent));
             let receiver = demod(2, 8.0, sent.len() + 4, SlotDetector::MatchedFilter);
             let offset = receiver.estimate_offset(&wave, 0, 16);
             assert_eq!(offset, lead_samples % 8, "lead {lead_samples}");
@@ -351,5 +319,13 @@ mod tests {
             receiver.demodulate(&wave, 0, symbols.len(), &mut decoded);
             assert_eq!(decoded, symbols, "phase {phase}");
         }
+    }
+
+    #[test]
+    fn magnitudes_are_the_envelope() {
+        let iq = [Complex::new(3.0f32, 4.0), Complex::new(0.0, -2.0)];
+        let mut mag = Vec::new();
+        magnitudes(&iq, &mut mag);
+        assert_eq!(mag, vec![5.0, 2.0]);
     }
 }

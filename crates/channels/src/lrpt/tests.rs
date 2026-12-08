@@ -1,21 +1,22 @@
+use crate::lrpt::LrptImage;
+use crate::lrpt::LrptMode;
+use crate::lrpt::LrptParams;
 use num_complex::Complex;
-use sdrmm_wire::{ChannelParams, LrptImage, LrptMode, LrptParams, NfmParams};
+use sdrmm_wire::ChannelParams;
 
 use super::{
-    frame::Deframer,
     image::{BLUE_APID, Imagery, Placement, RED_APID, WIDTH},
     jpeg::{Block, MCU_PIXELS, MCUS_PER_PACKET, McuDecoder},
-    link::{PairMap, VCDU_BYTES, VcduHeader, conv_code},
+    link::{IMAGE_VCID, deframer, depacketizer},
     *,
 };
-use crate::{
-    VideoPicture,
-    synth::{
-        self,
-        lrpt::{Cadu, DEFAULT_APIDS, QUALITY, Scene, cadus, encode_mcus, modulate, packets},
-    },
-    testutil::{at_snr, complex_noise, settings},
+use crate::synth::{
+    self,
+    lrpt::{Cadu, DEFAULT_APIDS, QUALITY, Scene, cadus, encode_mcus, modulate, packets},
 };
+use sdrmm_decoder::VideoPicture;
+use sdrmm_decoder_test_support::{at_snr, complex_noise, settings};
+use sdrmm_modem::ccsds::{CODED_BITS, PairMap, VCDU_BYTES, VcduHeader, conv_code};
 
 const RATE: f64 = INPUT_RATE_HZ;
 const BLOCKS: [usize; 5] = [4_096, 1, 997, 65_536, 12_288];
@@ -23,8 +24,8 @@ const ROWS: u16 = 3;
 
 fn channel(mode: LrptMode) -> LrptChannel {
     LrptChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Lrpt(LrptParams { mode })),
+        ChannelCtx::at(RATE),
+        settings(ChannelParams::new("lrpt", &LrptParams { mode }).expect("lrpt settings")),
     )
     .expect("builds")
 }
@@ -36,7 +37,7 @@ struct Received {
     progress: usize,
 }
 
-fn run(chan: &mut LrptChannel, iq: &[Complex<f32>], lens: &[usize], received: &mut Received) {
+fn run(chan: &mut impl Channel, iq: &[Complex<f32>], lens: &[usize], received: &mut Received) {
     let mut out = ChannelOutputs::default();
     let mut at = 0;
     for len in lens.iter().cycle() {
@@ -46,20 +47,27 @@ fn run(chan: &mut LrptChannel, iq: &[Complex<f32>], lens: &[usize], received: &m
         let end = (at + len).min(iq.len());
         out.reset();
         chan.process(&iq[at..end], &mut out);
-        received.progress += out.video.len();
-        received.images.append(&mut out.images);
-        for event in out.events.drain(..) {
-            match event {
-                DecoderEvent::Lrpt(image) => received.events.push(image),
-                other => panic!("unexpected event {other:?}"),
-            }
-        }
+        received.take(&mut out);
         at = end;
     }
 }
 
+impl Received {
+    fn take(&mut self, out: &mut ChannelOutputs) {
+        out.drain_live(|_| self.progress += 1);
+        self.images.extend(out.drain_images());
+        for event in out.events.drain(..) {
+            self.events.push(
+                event
+                    .read::<LrptImage>()
+                    .unwrap_or_else(|| panic!("unexpected event {event:?}")),
+            );
+        }
+    }
+}
+
 fn with_tail(mut iq: Vec<Complex<f32>>) -> Vec<Complex<f32>> {
-    iq.extend(synth::silence((2.5 * RATE) as usize));
+    iq.extend(sdrmm_modem::synth::silence((2.5 * RATE) as usize));
     iq
 }
 
@@ -137,7 +145,7 @@ fn noise_and_doppler_still_decode() {
     ] {
         let (scene, frames) = scene_cadus(&DEFAULT_APIDS, 2);
         let mut iq = modulate(mode, &frames, RATE);
-        synth::shift(&mut iq, doppler, RATE);
+        sdrmm_modem::synth::shift(&mut iq, doppler, RATE);
         let iq = with_tail(at_snr(&iq, 3.0, 9));
         let (image, event) = single(decode(mode, &iq, &BLOCKS));
         assert_eq!(image.lines, 16, "{mode:?}");
@@ -166,6 +174,23 @@ fn damaged_frames_are_counted_and_leave_gaps_in_place() {
     let last_row = composite_error(&scene, &image.picture, 3..4);
     assert!(first_row < 3.0, "first row error {first_row}");
     assert!(last_row < 3.0, "last row error {last_row}");
+}
+
+#[test]
+fn a_failed_frame_is_rejected_beyond_the_picture() {
+    let (_, mut frames) = scene_cadus(&DEFAULT_APIDS, 4);
+    for byte in &mut frames[8][200..600] {
+        *byte ^= 0xC3;
+    }
+    let iq = with_tail(modulate(LrptMode::Qpsk72, &frames, RATE));
+    let mut chan = sdrmm_decoder_test_support::Tallied::new(channel(LrptMode::Qpsk72));
+    assert_eq!(chan.losses().rejected(), 0);
+    run(&mut chan, &iq, &BLOCKS, &mut Received::default());
+    assert!(
+        chan.losses().rejected() >= 1,
+        "rejected {}",
+        chan.losses().rejected()
+    );
 }
 
 #[test]
@@ -201,8 +226,15 @@ fn a_retune_closes_the_picture_as_partial() {
     let mut received = Received::default();
     run(&mut chan, &iq[..iq.len() * 3 / 5], &BLOCKS, &mut received);
     assert!(received.images.is_empty());
-    chan.retuned();
-    run(&mut chan, &synth::silence(4_096), &BLOCKS, &mut received);
+    let mut out = ChannelOutputs::default();
+    chan.retuned(&mut out);
+    received.take(&mut out);
+    run(
+        &mut chan,
+        &sdrmm_modem::synth::silence(4_096),
+        &BLOCKS,
+        &mut received,
+    );
     let (image, _) = single(received);
     assert!(!image.complete);
     assert!(image.lines > 0 && image.lines < 32);
@@ -210,26 +242,21 @@ fn a_retune_closes_the_picture_as_partial() {
 
 #[test]
 fn wrong_params_and_rates_are_rejected() {
+    assert!(LrptChannel::new(ChannelCtx::at(RATE), settings(ChannelParams::bare("nfm")),).is_err());
     assert!(
         LrptChannel::new(
-            ChannelCtx { input_rate: RATE },
-            settings(ChannelParams::Nfm(NfmParams::default())),
-        )
-        .is_err()
-    );
-    assert!(
-        LrptChannel::new(
-            ChannelCtx {
-                input_rate: 48_000.0
-            },
-            settings(ChannelParams::Lrpt(LrptParams::default())),
+            ChannelCtx::at(48_000.0),
+            settings(ChannelParams::new("lrpt", &LrptParams::default()).expect("lrpt settings")),
         )
         .is_err()
     );
     let mut chan = channel(LrptMode::Qpsk72);
     assert!(
-        chan.apply(settings(ChannelParams::Nfm(NfmParams::default())))
-            .is_err()
+        chan.apply(
+            settings(ChannelParams::bare("nfm")),
+            &mut ChannelOutputs::default()
+        )
+        .is_err()
     );
 }
 
@@ -259,21 +286,17 @@ fn the_deframer_resolves_every_rotation_and_offset() {
                 received.push(a);
                 received.push(b);
             }
-            let mut deframer = Deframer::new();
+            let mut deframer = deframer();
             let mut decoded = Vec::new();
             for chunk in received.chunks(3_000) {
                 deframer.push(chunk);
                 while let Some(outcome) = deframer.next_frame() {
-                    decoded.push((outcome, VcduHeader::parse(deframer.vcdu())));
+                    decoded.push((outcome, VcduHeader::parse(deframer.vcdu()).expect("VCDU")));
                 }
             }
             assert_eq!(decoded.len(), frames.len() - 1, "{map:?} skew {skew}");
             assert!(decoded.iter().all(|(outcome, _)| !outcome.failed));
-            assert!(
-                decoded
-                    .iter()
-                    .any(|(_, header)| header.vcid == link::IMAGE_VCID)
-            );
+            assert!(decoded.iter().any(|(_, header)| header.vcid == IMAGE_VCID));
             assert_eq!(deframer.vcdu().len(), VCDU_BYTES);
         }
     }
@@ -295,8 +318,8 @@ fn recorded_soft() -> Vec<i16> {
 
 #[test]
 fn a_recorded_meteor_m2_row_decodes_cleanly() {
-    let mut deframer = Deframer::new();
-    let mut depacketizer = Depacketizer::new();
+    let mut deframer = deframer();
+    let mut depacketizer = depacketizer();
     let mut imagery = Imagery::new();
     let mut counters = Vec::new();
     let mut placed = Vec::new();
@@ -304,12 +327,12 @@ fn a_recorded_meteor_m2_row_decodes_cleanly() {
         deframer.push(chunk);
         while let Some(outcome) = deframer.next_frame() {
             assert!(!outcome.failed, "frame {}", counters.len());
-            let header = VcduHeader::parse(deframer.vcdu());
-            assert_eq!(header.vcid, link::IMAGE_VCID);
+            let header = VcduHeader::parse(deframer.vcdu()).expect("VCDU");
+            assert_eq!(header.vcid, IMAGE_VCID);
             counters.push(header.counter);
             depacketizer.load(deframer.vcdu());
             while let Some(packet) = depacketizer.next_packet() {
-                let header = PacketHeader::parse(packet);
+                let header = PacketHeader::parse(packet).expect("packet");
                 let placement = imagery.place(packet, header.apid, header.sequence);
                 if placement != Placement::Ignored {
                     placed.push((header.apid, placement));
@@ -329,7 +352,8 @@ fn a_recorded_meteor_m2_row_decodes_cleanly() {
     );
     assert_eq!(imagery.apids(), vec![64, 65, 68]);
     assert_eq!(imagery.packets_lost(), 0);
-    let row = &imagery.snapshot().luma[..8 * WIDTH];
+    let drawn = VideoPicture::drawn(|picture| imagery.draw(imagery.look(), 0, picture));
+    let row = &drawn.luma[..8 * WIDTH];
     let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / row.len() as f64;
     let spread = row
         .iter()
@@ -344,7 +368,7 @@ fn a_recorded_meteor_m2_row_decodes_cleanly() {
 fn a_quarter_turn_phase_slip_costs_one_frame() {
     let (_, frames) = scene_cadus(&DEFAULT_APIDS, 1);
     let soft = coded_soft(&frames);
-    let slip = link::CODED_BITS * 5 + link::CODED_BITS / 3;
+    let slip = CODED_BITS * 5 + CODED_BITS / 3;
     let turned = PairMap {
         swap: true,
         negate_first: true,
@@ -361,7 +385,7 @@ fn a_quarter_turn_phase_slip_costs_one_frame() {
         received.push(a);
         received.push(b);
     }
-    let mut deframer = Deframer::new();
+    let mut deframer = deframer();
     let mut outcomes = Vec::new();
     for chunk in received.chunks(3_000) {
         deframer.push(chunk);
@@ -396,4 +420,99 @@ fn mcus_survive_the_jpeg_round_trip() {
             .sum();
         assert!(error / MCU_PIXELS as u32 <= 3, "mean error {error}");
     }
+}
+
+#[test]
+fn the_scope_sees_four_tight_qpsk_clusters() {
+    let iq = synth::lrpt::transmission(LrptMode::Oqpsk72, 2, RATE);
+    let mut chan = channel(LrptMode::Oqpsk72);
+    let mut out = ChannelOutputs::default();
+    out.symbols.set_wanted(true);
+    let mut tap = sdrmm_decoder::SymbolTap::default();
+    for block in iq.as_chunks::<CHUNK>().0 {
+        out.reset();
+        chan.process(block, &mut out);
+        if out.symbols.plane.is_some() {
+            tap = std::mem::take(&mut out.symbols);
+            out.symbols.set_wanted(true);
+        }
+    }
+    assert_eq!(tap.plane, Some(sdrmm_wire::SymbolPlane::Complex));
+    assert_eq!(tap.reference.len(), 8);
+    assert!(tap.symbols.len() >= 2 * 100, "{} values", tap.symbols.len());
+    assert_eq!(tap.symbol_rate, 72_000.0);
+    assert!(tap.evm < 0.05, "EVM {}", tap.evm);
+}
+
+const PASS_ROWS: u16 = 96;
+
+/// Takes a pass of `rows` rows of blocks into a watched picture, a packet a block, and hands
+/// `seen` what each block put out.
+fn watch_pass(apids: &[u16], rows: u16, mut seen: impl FnMut(&Picture, &mut ChannelOutputs)) {
+    let scene = Scene::new(apids, rows);
+    let mut picture = Picture::new();
+    let mut out = ChannelOutputs::default();
+    for (at, packet) in packets(&scene, QUALITY, 0).iter().enumerate() {
+        picture.place(packet, at as u64, LrptMode::Oqpsk72, &mut out);
+        picture.progress(&mut out);
+        seen(&picture, &mut out);
+        out.reset();
+    }
+}
+
+#[test]
+fn a_redraw_of_a_long_pass_draws_only_the_rows_still_filling() {
+    for apids in [&DEFAULT_APIDS[..], &[66, 67, 68]] {
+        let mut viewer = sdrmm_decoder_test_support::Viewer::default();
+        watch_pass(apids, PASS_ROWS, |_, out| viewer.watch(out));
+        let lines = usize::from(PASS_ROWS) * super::jpeg::MCU_SIDE;
+        assert_eq!(viewer.redraws, usize::from(PASS_ROWS), "{apids:?}");
+        assert!(
+            viewer.shown > 40 * lines,
+            "{apids:?} showed {}",
+            viewer.shown
+        );
+        assert!(viewer.drawn <= 3 * lines, "{apids:?} drew {}", viewer.drawn);
+    }
+}
+
+#[test]
+fn the_live_view_shows_the_pass_as_the_held_channels_draw_it() {
+    let mut redraws = 0;
+    watch_pass(&DEFAULT_APIDS, 24, |picture, out| {
+        let Some(live) = out.video().last() else {
+            return;
+        };
+        let shown = picture.look.held().expect("a look once it draws");
+        let whole = VideoPicture::drawn(|drawn| picture.imagery.draw(shown, 0, drawn));
+        assert!(*live == whole, "redraw {redraws} at {} lines", live.height);
+        redraws += 1;
+    });
+    assert!(redraws >= 24, "{redraws} redraws");
+}
+
+#[test]
+fn a_packet_for_a_row_taken_for_settled_draws_the_pass_whole_again() {
+    let scene = Scene::new(&DEFAULT_APIDS, 4);
+    let packets = packets(&scene, QUALITY, 0);
+    let mut picture = Picture::new();
+    let mut out = ChannelOutputs::default();
+    let mut from = Vec::new();
+    for packet in packets.iter().chain(&packets[..1]).chain(packets.last()) {
+        picture.place(packet, 0, LrptMode::Oqpsk72, &mut out);
+        let rows = picture.imagery.rows();
+        let shown = picture
+            .look
+            .at(rows, &mut picture.feed, || picture.imagery.look());
+        if let Some(redraw) = picture
+            .feed
+            .extend(&mut out, rows, picture.imagery.settled())
+        {
+            from.push(redraw.from);
+            picture.imagery.draw(shown, redraw.from, redraw.picture);
+        }
+        out.reset();
+    }
+    assert_eq!(from.last(), Some(&0), "drew from {from:?}");
+    assert!(from[..from.len() - 1].iter().any(|&line| line > 0));
 }

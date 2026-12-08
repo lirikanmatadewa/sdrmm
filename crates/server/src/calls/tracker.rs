@@ -4,11 +4,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sdrmm_dsp::{decim::RealDecimator, fir::design_lowpass};
+use sdrmm_dsp::{filter::decim::RealDecimator, filter::fir::design_lowpass};
 use sdrmm_engine::{Engine, PcmBlock, PcmPayload};
-use sdrmm_wire::{DecodedRecord, DecoderEvent, DvFrame, DvFrameKind, EventOrigin};
+use sdrmm_wire::{
+    DecodedRecord, DecoderEvent, DvFrame, DvFrameKind, EventOrigin, StateSnapshot,
+    TrunkSystemStatus,
+};
 
-use super::CallBinding;
+use super::{CallBinding, bindings::TalkgroupNames};
 use super::{Calls, DECIMATION, MAX_CALL_SAMPLES, NewCall, RETENTION, wav};
 use sdrmm_wire::CallGate;
 
@@ -116,6 +119,7 @@ impl ActiveCall {
             mode: self.mode,
             frame: self.frame,
             audio_error: self.audio_error,
+            talkgroup_name: None,
         };
         (call, audio)
     }
@@ -181,6 +185,8 @@ pub(super) struct Tracker {
     engine: Weak<Engine>,
     taps: Vec<f32>,
     bindings: Bindings,
+    names: TalkgroupNames,
+    tunings: HashMap<(u32, u32), f64>,
     active: HashMap<CallKey, ActiveCall>,
 }
 
@@ -191,6 +197,8 @@ impl Tracker {
             engine,
             taps: design_lowpass(ANTIALIAS_TAPS, 0.5 / DECIMATION as f64),
             bindings: HashMap::new(),
+            names: HashMap::new(),
+            tunings: HashMap::new(),
             active: HashMap::new(),
         }
     }
@@ -201,6 +209,20 @@ impl Tracker {
             .filter(|(_, bound)| bound.iter().any(hears_audio))
             .map(|(source, _)| *source)
             .collect()
+    }
+
+    pub(super) fn rename(&mut self, names: TalkgroupNames) {
+        self.names = names;
+    }
+
+    /// The name the call's trunk node gives the talkgroup it went to.
+    fn talkgroup_name(&self, call: &NewCall) -> Option<String> {
+        let frame = call.frame.as_ref()?;
+        if frame.group_call == Some(false) {
+            return None;
+        }
+        let talkgroup = frame.destination?;
+        Some(self.names.get(&call.node)?.name_of(talkgroup)?.to_owned())
     }
 
     pub(super) fn rebind(&mut self, bindings: Bindings) {
@@ -221,10 +243,42 @@ impl Tracker {
         }
     }
 
+    /// Ends every open call on a channel that moved. A call is one frequency, and a scanner goes
+    /// from one busy frequency straight to the next without the squelch closing between them.
+    pub(super) fn follow_tuning(&mut self, live: &StateSnapshot) {
+        let tuned: HashMap<(u32, u32), f64> = live
+            .device_sets
+            .iter()
+            .flat_map(|set| {
+                set.channels
+                    .iter()
+                    .map(move |info| ((set.id, info.id), info.settings.frequency_hz))
+            })
+            .filter(|(source, _)| self.bindings.contains_key(source))
+            .collect();
+        let moved: Vec<CallKey> = self
+            .active
+            .keys()
+            .filter(|key| {
+                let source = (key.device_set, key.channel);
+                matches!(
+                    (self.tunings.get(&source), tuned.get(&source)),
+                    (Some(before), Some(now)) if before != now
+                )
+            })
+            .cloned()
+            .collect();
+        self.tunings = tuned;
+        for key in moved {
+            self.finish(&key);
+        }
+    }
+
     pub(super) fn record(&mut self, record: &DecodedRecord) {
-        let DecoderEvent::Dv(frame) = &record.event else {
+        let Some(frame) = record.event.read::<DvFrame>() else {
             return;
         };
+        let frame = &frame;
         let Some(origin) = &record.origin else {
             return;
         };
@@ -236,6 +290,8 @@ impl Tracker {
             .filter(|binding| binding.gate == CallGate::Frames && binding.node == origin.node)
             .map(|binding| CallKey::of(binding, frame.slot))
             .collect();
+        let named = self.named_by_grant(&keys, &origin.node, record, frame);
+        let frame = named.as_ref().unwrap_or(frame);
         for key in keys {
             match frame.kind {
                 DvFrameKind::Header | DvFrameKind::Voice
@@ -249,6 +305,23 @@ impl Tracker {
         }
     }
 
+    fn named_by_grant(
+        &self,
+        keys: &[CallKey],
+        node: &str,
+        record: &DecodedRecord,
+        frame: &DvFrame,
+    ) -> Option<DvFrame> {
+        let opening = keys.iter().any(|key| !self.active.contains_key(key));
+        let speaking = matches!(frame.kind, DvFrameKind::Header | DvFrameKind::Voice);
+        let anonymous = frame.source.is_none() && frame.destination.is_none();
+        if !(opening && speaking && anonymous) {
+            return None;
+        }
+        let engine = self.engine.upgrade()?;
+        granted(&engine.trunk_systems(), node, record, frame)
+    }
+
     fn frame(&mut self, key: CallKey, record: &DecodedRecord, frame: &DvFrame) {
         if self.active.get(&key).is_some_and(|call| {
             call.frame
@@ -260,7 +333,7 @@ impl Tracker {
         let taps = &self.taps;
         let call = self.active.entry(key).or_insert_with(|| {
             ActiveCall::new(
-                frame.mode.type_id().to_owned(),
+                frame.mode.clone(),
                 record.freq_hz,
                 Some(frame.clone()),
                 record.at.parse().unwrap_or_else(|_| jiff::Timestamp::now()),
@@ -286,7 +359,7 @@ impl Tracker {
             .map(|binding| CallKey::of(binding, None))
             .collect();
         let framed = bound.iter().any(|binding| binding.gate == CallGate::Frames);
-        for key in squelched {
+        for key in &squelched {
             self.squelched_pcm(key, block);
         }
         if framed {
@@ -314,10 +387,10 @@ impl Tracker {
         }
     }
 
-    fn squelched_pcm(&mut self, key: CallKey, block: &PcmBlock) {
+    fn squelched_pcm(&mut self, key: &CallKey, block: &PcmBlock) {
         match &block.payload {
             PcmPayload::Samples(samples) => {
-                if !self.active.contains_key(&key) {
+                if !self.active.contains_key(key) {
                     let Some((mode, freq_hz)) = self.tuning(key.device_set, key.channel) else {
                         return;
                     };
@@ -325,7 +398,7 @@ impl Tracker {
                         ActiveCall::new(mode, freq_hz, None, jiff::Timestamp::now(), &self.taps);
                     self.active.insert(key.clone(), call);
                 }
-                let Some(call) = self.active.get_mut(&key) else {
+                let Some(call) = self.active.get_mut(key) else {
                     return;
                 };
                 call.audio
@@ -333,17 +406,17 @@ impl Tracker {
                 call.audio.push_samples(block.channels, samples);
                 call.heard();
                 if call.audio.full() {
-                    self.roll_over(&key);
+                    self.roll_over(key);
                 }
             }
             PcmPayload::Silence(frames) => {
-                let Some(call) = self.active.get_mut(&key) else {
+                let Some(call) = self.active.get_mut(key) else {
                     return;
                 };
                 call.last_activity = Instant::now();
                 call.quiet_frames += frames;
                 if call.quiet_frames >= SQUELCH_HOLD_FRAMES {
-                    self.finish(&key);
+                    self.finish(key);
                 }
             }
         }
@@ -414,7 +487,8 @@ impl Tracker {
         let Some(engine) = self.engine.upgrade() else {
             return;
         };
-        let (new, audio) = call.into_new_call(key);
+        let (mut new, audio) = call.into_new_call(key);
+        new.talkgroup_name = self.talkgroup_name(&new);
         let (call, _) = self.calls.push(new, audio, RETENTION);
         engine.publish_decoded(DecodedRecord {
             origin: Some(EventOrigin {
@@ -427,7 +501,7 @@ impl Tracker {
             channel: key.channel,
             at: call.ended_at.clone(),
             freq_hz: call.freq_hz,
-            event: DecoderEvent::Call(call),
+            event: DecoderEvent::of(&call),
             view: None,
         });
     }
@@ -462,6 +536,41 @@ fn merge_frame(current: &mut DvFrame, incoming: &DvFrame) {
     current.group_call = incoming.group_call.or(current.group_call);
     current.encrypted = incoming.encrypted.or(current.encrypted);
     current.emergency = incoming.emergency.or(current.emergency);
+    current.algorithm_id = incoming.algorithm_id.or(current.algorithm_id);
+    current.key_id = incoming.key_id.or(current.key_id);
+    if incoming.talker_alias.is_some() {
+        current.talker_alias.clone_from(&incoming.talker_alias);
+    }
+}
+
+/// `frame` named after the call the trunk granted its traffic channel to, when the frame
+/// carries no identity of its own: a late entry whose link control never decoded.
+pub(super) fn granted(
+    systems: &[TrunkSystemStatus],
+    node: &str,
+    record: &DecodedRecord,
+    frame: &DvFrame,
+) -> Option<DvFrame> {
+    if frame.source.is_some() || frame.destination.is_some() {
+        return None;
+    }
+    let follower = systems
+        .iter()
+        .find(|system| system.node == node)?
+        .followers
+        .iter()
+        .find(|follower| {
+            follower.device_set == record.device_set
+                && follower.channel == record.channel
+                && frame.slot.is_none_or(|slot| Some(slot) == follower.slot)
+        })?;
+    Some(DvFrame {
+        slot: frame.slot.or(follower.slot),
+        destination: Some(follower.destination?),
+        source: follower.source,
+        group_call: follower.group_call.or(frame.group_call),
+        ..frame.clone()
+    })
 }
 
 #[cfg(test)]

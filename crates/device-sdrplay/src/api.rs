@@ -19,6 +19,12 @@ pub enum InitOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UninitOutcome {
+    Stopped,
+    SlavePending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DevHandle(pub ffi::Handle);
 
 unsafe impl Send for DevHandle {}
@@ -37,7 +43,7 @@ pub trait Sdrplay: Send + Sync {
         callbacks: &ffi::CallbackFnsT,
         context: *mut c_void,
     ) -> Result<InitOutcome, DeviceError>;
-    fn uninit(&self, dev: DevHandle) -> Result<(), DeviceError>;
+    fn uninit(&self, dev: DevHandle) -> Result<UninitOutcome, DeviceError>;
     fn update(
         &self,
         dev: DevHandle,
@@ -67,7 +73,7 @@ pub fn error_message(code: ffi::ErrT) -> &'static str {
             "the SDRplay API service is not running: start sdrplay_apiService and retry"
         }
         ffi::START_PENDING => "waiting for the RSPduo master application to start",
-        16 => "stop pending",
+        ffi::STOP_PENDING => "waiting for the RSPduo slave application to stop",
         ffi::INVALID_MODE => "invalid mode for this device",
         18..=23 => "the API failed to verify the device",
         ffi::INVALID_SERVICE_VERSION => {
@@ -86,6 +92,20 @@ pub fn check(code: ffi::ErrT, action: &str) -> Result<(), DeviceError> {
         ffi::HW_VER_ERROR | ffi::INVALID_MODE => Err(DeviceError::Unsupported(message)),
         ffi::ALREADY_INITIALISED => Err(DeviceError::InUse(message)),
         _ => Err(DeviceError::Io(message)),
+    }
+}
+
+enum Claim {
+    Held,
+    Refused(DeviceError),
+    Locked(DeviceError),
+}
+
+fn claimed(selected: Result<(), DeviceError>, unlocked: Result<(), DeviceError>) -> Claim {
+    match (selected, unlocked) {
+        (Err(refused), _) => Claim::Refused(refused),
+        (Ok(()), Err(locked)) => Claim::Locked(locked),
+        (Ok(()), Ok(())) => Claim::Held,
     }
 }
 
@@ -268,9 +288,21 @@ impl Sdrplay for LoadedApi {
         self.describe(unsafe { (self.entries.lock)() }, "locking the SDRplay API")?;
         let code = unsafe { (self.entries.select_device)(&raw mut *device) };
         let unlocked = unsafe { (self.entries.unlock)() };
-        self.describe(code, "opening the SDRplay device")
-            .map_err(claim_error)?;
-        self.describe(unlocked, "unlocking the SDRplay API")
+        let claim = claimed(
+            self.describe(code, "opening the SDRplay device")
+                .map_err(claim_error),
+            self.describe(unlocked, "unlocking the SDRplay API"),
+        );
+        match claim {
+            Claim::Held => Ok(()),
+            Claim::Refused(error) => Err(error),
+            Claim::Locked(error) => {
+                if let Err(release) = self.release_device(device) {
+                    tracing::error!(%release, "the SDRplay receiver stays claimed by this process");
+                }
+                Err(error)
+            }
+        }
     }
 
     fn release_device(&self, device: &mut ffi::DeviceT) -> Result<(), DeviceError> {
@@ -309,11 +341,13 @@ impl Sdrplay for LoadedApi {
         Ok(InitOutcome::Started)
     }
 
-    fn uninit(&self, dev: DevHandle) -> Result<(), DeviceError> {
-        self.describe(
-            unsafe { (self.entries.uninit)(dev.0) },
-            "stopping the SDRplay stream",
-        )
+    fn uninit(&self, dev: DevHandle) -> Result<UninitOutcome, DeviceError> {
+        let code = unsafe { (self.entries.uninit)(dev.0) };
+        if code == ffi::STOP_PENDING {
+            return Ok(UninitOutcome::SlavePending);
+        }
+        self.describe(code, "stopping the SDRplay stream")?;
+        Ok(UninitOutcome::Stopped)
     }
 
     fn update(
@@ -551,6 +585,17 @@ mod tests {
             2,
             "the window expiring allows another attempt"
         );
+    }
+
+    #[test]
+    fn a_receiver_selected_behind_a_stuck_lock_is_released_again() {
+        let stuck = || Err(DeviceError::Io("unlocking the SDRplay API".to_string()));
+        assert!(matches!(claimed(Ok(()), stuck()), Claim::Locked(_)));
+        assert!(matches!(claimed(Ok(()), Ok(())), Claim::Held));
+        assert!(matches!(
+            claimed(Err(DeviceError::InUse("taken".to_string())), stuck()),
+            Claim::Refused(_),
+        ));
     }
 
     #[test]

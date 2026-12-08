@@ -1,10 +1,12 @@
-import { catalogType } from "../lib/catalog";
+import { catalogProcessor, catalogType } from "../lib/catalog";
+import { deepEqual } from "../lib/deepEqual";
 import { randomHex } from "../lib/hex";
 import { MAX_STREAMS } from "../lib/limits";
 import type {
   Capabilities,
   ChannelDescriptor,
   DeviceSet,
+  EncoderDescriptor,
   Face,
   NodeKind,
   NodeTypeInfo,
@@ -23,6 +25,7 @@ import type {
 export interface GraphContext {
   catalog: PatchCatalog;
   channelTypes: readonly ChannelDescriptor[];
+  encoderTypes?: readonly EncoderDescriptor[];
   resolved?: ResolvedPatch | null;
   bound?: ReadonlyMap<string, DeviceSet>;
 }
@@ -98,10 +101,25 @@ function specOf({
 }
 
 export function catalogPorts(context: GraphContext, node: PatchNode): PortSpec[] {
+  return declaredPorts(context, node).map((port) => ({ ...port, repeat: "once" as const }));
+}
+
+/** The ports a node's kind, or the type it picks, declares, each repeat still unexpanded. */
+export function declaredPorts(context: GraphContext, node: PatchNode): PortSpec[] {
   const entry = context.catalog.nodes.find((type) => type.kind === node.kind);
-  const declared =
-    entry?.needs_channel_type === true ? (descriptorOf(context, node)?.ports ?? []) : entry?.ports;
-  return (declared ?? []).map((port) => ({ ...port, repeat: "once" as const }));
+  return pickedPorts(context, node) ?? entry?.ports ?? [];
+}
+
+/** The ports of the decoder or processor a node runs, when it picks one. */
+function pickedPorts(context: GraphContext, node: PatchNode): PortSpec[] | undefined {
+  if (node.kind === "channel") {
+    return descriptorOf(context, node)?.ports ?? [];
+  }
+  if (node.kind === "processor") {
+    const typeId = node.data?.processor_type ?? "";
+    return context.catalog.processors?.find((type) => type.type_id === typeId)?.resolved_ports;
+  }
+  return undefined;
 }
 
 export function portOf(
@@ -134,7 +152,7 @@ export interface NodeSize {
 
 export const FIT_MIN_W = 280;
 
-const DIAL_MIN_W = 420;
+const DIAL_MIN_W = 320;
 
 export function nodeType(kind: NodeKind): NodeTypeInfo | undefined {
   return catalogType(kind);
@@ -144,12 +162,21 @@ export function opensDevice(kind: NodeKind): boolean {
   return nodeType(kind)?.role.role === "opens_radio";
 }
 
-export function faceOf(kind: NodeKind): Face {
-  return nodeType(kind)?.face ?? { width: FIT_MIN_W };
+/** A node kind, or a node whose picked processor may bring a face of its own. */
+export type Faced = NodeKind | PatchNode;
+
+export function faceOf(of: Faced): Face {
+  if (typeof of !== "string" && of.kind === "processor") {
+    const face = catalogProcessor(of.data?.processor_type ?? "")?.face;
+    if (face !== undefined) {
+      return face;
+    }
+  }
+  return nodeType(typeof of === "string" ? of : of.kind)?.face ?? { width: FIT_MIN_W };
 }
 
-export function nodeSize(kind: NodeKind): NodeSize {
-  const face = faceOf(kind);
+export function nodeSize(of: Faced): NodeSize {
+  const face = faceOf(of);
   return face.height == null ? { w: fixedWidth(face) } : { w: face.width, h: face.height };
 }
 
@@ -157,18 +184,26 @@ function fixedWidth(face: Face): number {
   return Math.max(face.dial === true ? DIAL_MIN_W : FIT_MIN_W, face.width);
 }
 
-export function isResizable(kind: NodeKind): boolean {
-  return faceOf(kind).height != null;
+/** A face's size on screen while nobody resized it: its design size grown with the font size. */
+export function naturalSize(of: Faced, scale: number): NodeSize {
+  const { w, h } = nodeSize(of);
+  return h === undefined
+    ? { w: Math.round(w * scale) }
+    : { w: Math.round(w * scale), h: Math.round(h * scale) };
+}
+
+export function isResizable(of: Faced): boolean {
+  return faceOf(of).height != null;
 }
 
 export const HEADER_PX = 26;
 export const PORT_STEP_PX = 22;
 export const PORT_TOP_PX = HEADER_PX + PORT_STEP_PX / 2;
 
-export function nodeMinSize(kind: NodeKind, ports: readonly PortSpec[]): { w: number; h: number } {
-  const face = faceOf(kind);
+export function nodeMinSize(of: Faced, ports: readonly PortSpec[]): { w: number; h: number } {
+  const face = faceOf(of);
   const base =
-    face.min == null ? { w: nodeSize(kind).w, h: 0 } : { w: face.min.width, h: face.min.height };
+    face.min == null ? { w: nodeSize(of).w, h: 0 } : { w: face.min.width, h: face.min.height };
   const deepest = Math.max(
     ports.filter((port) => port.direction === "in").length,
     ports.filter((port) => port.direction === "out").length,
@@ -195,10 +230,11 @@ export function addEdge(graph: PatchGraph, edge: PatchEdge): PatchGraph {
 }
 
 export function removeEdge(graph: PatchGraph, key: string): PatchGraph {
-  return {
-    ...graph,
-    edges: (graph.edges ?? []).filter((edge) => edgeKey(edge) !== key),
-  };
+  return dropEdges(graph, (edge) => edgeKey(edge) === key);
+}
+
+export function dropEdges(graph: PatchGraph, drop: (edge: PatchEdge) => boolean): PatchGraph {
+  return { ...graph, edges: (graph.edges ?? []).filter((edge) => !drop(edge)) };
 }
 
 export function patchNode(
@@ -213,7 +249,7 @@ export function patchNode(
 }
 
 export function sameGraph(a: PatchGraph, b: PatchGraph): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return deepEqual(a, b);
 }
 
 export const RACK_COLS = 12;
@@ -348,6 +384,52 @@ function noNegativeZero(value: number): number {
 
 export function clampCells(room: { min: number; max: number }, cells: number): number {
   return Math.min(Math.max(cells, room.min), Math.max(room.max, room.min));
+}
+
+/// Moves an edge as far toward `cells` as the grid and the pushed neighbours allow, so a drag
+/// past a blocker stops at it instead of snapping back.
+export function dragEdge(
+  rack: RackLayout,
+  node: string,
+  edge: RackEdge,
+  cells: number,
+): RackLayout {
+  for (
+    let step = clampCells(slotRoom(rack, node, edge), cells);
+    step !== 0;
+    step -= Math.sign(step)
+  ) {
+    const next = resizeSlot(rack, node, edge, step);
+    if (next !== rack) {
+      return next;
+    }
+  }
+  return rack;
+}
+
+/// Resizes from the bottom right corner to the legal size nearest the one asked for.
+export function dragCorner(
+  rack: RackLayout,
+  node: string,
+  size: { w: number; h: number },
+): RackLayout {
+  const slot = (rack.slots ?? []).find((candidate) => candidate.node === node);
+  if (slot === undefined) {
+    return rack;
+  }
+  let best = rack;
+  let bestMiss = Number.POSITIVE_INFINITY;
+  for (let w = size.w; w >= 1; w--) {
+    for (let h = size.h; h >= 1; h--) {
+      const miss = size.w - w + (size.h - h);
+      const next = miss < bestMiss ? placeSlot(rack, node, { x: slot.x, y: slot.y, w, h }) : rack;
+      if (next !== rack) {
+        best = next;
+        bestMiss = miss;
+      }
+    }
+  }
+  return best;
 }
 
 export function pruneRack(rack: RackLayout, graph: PatchGraph): RackLayout {

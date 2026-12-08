@@ -2,28 +2,19 @@ use serde_json::Value;
 
 use super::*;
 use crate::{
-    ArrayCal, ArrayCalSource, ArrayGain, ArrayNode, CfarKind, FusionDecay, Illuminator,
-    PassiveRadarParams, ReferenceCleaning, TriangulationParams,
+    ArrayCal, ArrayCalSource, ArrayGain, ArrayNode, FusionDecay, TriangulationParams,
+    event_output::valid_sql_identifier,
     hunt::HuntSweepParams,
-    processor::{
-        beamformer::{BeamformerParams, SteerSource},
-        correlator::CorrelatorParams,
-        df::DfParams,
-        polarimeter::PolarimeterParams,
-        spatial::SpatialSpectrumParams,
-    },
+    patch::{TrunkBand, TrunkSearchRange},
+    preroll::pre_roll_valid,
+    rest::{AnnotationError, RecordingAnnotation},
+    transmit::TransmitSettings,
 };
 
 const WRITTEN: &str = include_str!("../../../../web/src/generated/limits.json");
 
 fn parsed(text: &str) -> Value {
     serde_json::from_str(text).expect("limits json parses")
-}
-
-fn radar(edit: impl FnOnce(&mut PassiveRadarParams)) -> Option<&'static str> {
-    let mut params = PassiveRadarParams::default();
-    edit(&mut params);
-    params.problem()
 }
 
 fn fusion(edit: impl FnOnce(&mut TriangulationParams)) -> Option<&'static str> {
@@ -41,28 +32,35 @@ fn checked<T: Default>(
     problem(&params)
 }
 
-fn df(edit: impl FnOnce(&mut DfParams)) -> Option<&'static str> {
-    checked(edit, DfParams::problem)
-}
-
-fn beam(edit: impl FnOnce(&mut BeamformerParams)) -> Option<&'static str> {
-    checked(edit, BeamformerParams::problem)
-}
-
-fn spatial(edit: impl FnOnce(&mut SpatialSpectrumParams)) -> Option<&'static str> {
-    checked(edit, SpatialSpectrumParams::problem)
-}
-
-fn correlator(edit: impl FnOnce(&mut CorrelatorParams)) -> Option<&'static str> {
-    checked(edit, CorrelatorParams::problem)
-}
-
-fn polarimeter(edit: impl FnOnce(&mut PolarimeterParams)) -> Option<&'static str> {
-    checked(edit, PolarimeterParams::problem)
-}
-
 fn hunt(edit: impl FnOnce(&mut HuntSweepParams)) -> Option<&'static str> {
     checked(edit, HuntSweepParams::problem)
+}
+
+fn spaced(spacing_hz: u64) -> bool {
+    TrunkBand {
+        base_hz: 450_000_000,
+        spacing_hz,
+    }
+    .valid()
+}
+
+fn stepped(step_hz: u64) -> bool {
+    TrunkSearchRange {
+        start_hz: 450_000_000,
+        end_hz: 450_000_000,
+        step_hz,
+    }
+    .valid()
+}
+
+fn transmit(edit: impl FnOnce(&mut TransmitSettings)) -> Option<String> {
+    let mut settings = TransmitSettings::default();
+    edit(&mut settings);
+    settings.problem()
+}
+
+fn annotated(annotation: &RecordingAnnotation) -> Result<RecordingAnnotation, AnnotationError> {
+    annotation.normalized()
 }
 
 fn pilot(offset_hz: f64, bandwidth_hz: f64) -> bool {
@@ -90,24 +88,123 @@ fn limits_json_matches_the_wire_constants() {
 
 #[test]
 fn only_an_open_bound_names_itself() {
+    let closed = serde_json::to_value(Bounds::new(50, 2_000)).expect("bounds serialize");
+    assert_eq!(closed, serde_json::json!({"min": 50, "max": 2000}));
+    let open = serde_json::to_value(Bounds::above(0.0, 1.0)).expect("bounds serialize");
+    assert_eq!(open["above"], true);
     let json = parsed(&generated().expect("limits serialize"));
-    assert_eq!(
-        json["radar"]["cpi_ms"],
-        serde_json::json!({"min": 50, "max": 2000})
-    );
-    assert_eq!(json["radar"]["jerk"]["above"], true);
     assert_eq!(json["fusion"]["fixed_half_life_s"], 60);
     assert_eq!(json["light_speed_m_s"], 299_792_458.0);
-    assert_eq!(json["radar"]["cma_step"]["max"], 0.1);
     assert_eq!(
-        json["df"]["report_ms"],
-        serde_json::json!({"min": 100, "max": 10000})
+        json["range_doppler_db"],
+        serde_json::json!({"min": -3.0, "max": 30.0})
     );
-    assert_eq!(json["df"]["band"]["bandwidth_hz"]["min"], 100.0);
-    assert_eq!(json["spatial"]["band"]["bandwidth_hz"]["min"], 1000.0);
-    assert_eq!(json["beamformer"]["nulls"], 3);
     assert_eq!(json["band_seed_hz"], 200_000.0);
     assert_eq!(json["spectrum_signal_margin_db"], 10.0);
+    assert_eq!(json["scan"]["targets"], crate::MAX_SCAN_TARGETS);
+}
+
+#[test]
+fn the_published_limits_name_their_wire_constants() {
+    let json = parsed(&generated().expect("limits serialize"));
+    assert_eq!(json["filter"]["kinds"], crate::filter::MAX_FILTER_KINDS);
+    assert_eq!(
+        json["filter"]["text_len"],
+        crate::filter::MAX_FILTER_TEXT_LEN
+    );
+    assert_eq!(json["patch"]["coord"], f64::from(crate::patch::MAX_COORD));
+    assert_eq!(
+        json["patch"]["channels_per_radio"],
+        crate::patch::MAX_CHANNELS_PER_RADIO
+    );
+    assert_eq!(
+        json["patch"]["monitors_per_radio"],
+        crate::patch::MAX_MONITORS_PER_RADIO
+    );
+    assert_eq!(json["audio"]["rate_hz"], crate::audio::AUDIO_RATE_HZ);
+    assert_eq!(json["audio"]["notches"], crate::audio::MAX_AUDIO_NOTCHES);
+    assert_eq!(
+        json["audio"]["blanker_threshold_seed"],
+        crate::audio::DEFAULT_BLANKER_THRESHOLD
+    );
+    assert_eq!(
+        json["audio"]["click_threshold_seed"],
+        crate::audio::DEFAULT_CLICK_THRESHOLD
+    );
+    assert_eq!(
+        json["audio"]["squelch_auto_margin_seed_db"],
+        crate::channel::DEFAULT_SQUELCH_AUTO_MARGIN_DB
+    );
+    assert_eq!(
+        json["audio"]["denoise_strength_seed"],
+        crate::audio::DEFAULT_DENOISE_STRENGTH
+    );
+    assert_eq!(
+        json["audio"]["filter_low_seed_hz"],
+        crate::audio::DEFAULT_FILTER_LOW_HZ
+    );
+    assert_eq!(
+        json["audio"]["filter_high_seed_hz"],
+        crate::audio::DEFAULT_FILTER_HIGH_HZ
+    );
+    assert_eq!(
+        json["audio"]["notch_freq_seed_hz"],
+        crate::audio::DEFAULT_NOTCH_FREQ_HZ
+    );
+    assert_eq!(
+        json["audio"]["notch_width_seed_hz"],
+        crate::audio::DEFAULT_NOTCH_WIDTH_HZ
+    );
+    assert_eq!(
+        json["audio"]["peak_gain_seed_db"],
+        crate::audio::DEFAULT_PEAK_GAIN_DB
+    );
+    assert_eq!(
+        json["channel_frequency_seed_hz"],
+        crate::channel::DEFAULT_FREQUENCY_HZ
+    );
+    assert_eq!(json["survey"]["cell_m"], crate::survey::SURVEY_CELL_M);
+    assert_eq!(
+        json["survey"]["metres_per_degree_lon"],
+        crate::survey::METRES_PER_DEGREE_LON
+    );
+    assert_eq!(
+        json["survey"]["metres_per_degree_lat"],
+        crate::survey::METRES_PER_DEGREE_LAT
+    );
+    assert_eq!(json["survey"]["min_cos_lat"], crate::survey::MIN_COS_LAT);
+    assert_eq!(json["survey"]["cells"], crate::survey::MAX_SURVEY_CELLS);
+    assert_eq!(
+        json["workspace_state_version"],
+        crate::workspace_state::WORKSPACE_STATE_VERSION
+    );
+    assert_eq!(
+        json["workspace_snapshot_version"],
+        crate::workspace::WORKSPACE_SNAPSHOT_VERSION
+    );
+}
+
+#[test]
+fn the_audio_seeds_sit_inside_the_published_bounds() {
+    let limits = AUDIO_LIMITS;
+    assert!(
+        limits
+            .blanker_threshold
+            .contains(limits.blanker_threshold_seed)
+    );
+    assert!(limits.click_threshold.contains(limits.click_threshold_seed));
+    assert!(
+        limits
+            .squelch_auto_margin_db
+            .contains(limits.squelch_auto_margin_seed_db)
+    );
+    assert!(limits.notch_width_hz.contains(limits.notch_width_seed_hz));
+    assert!(limits.tone_hz.contains(limits.notch_freq_seed_hz));
+    assert!(limits.tone_hz.contains(limits.filter_low_seed_hz));
+    assert!(limits.tone_hz.contains(limits.filter_high_seed_hz));
+    assert!(limits.tone_hz.contains(limits.peak_freq_seed_hz));
+    assert!(limits.notch_width_hz.contains(limits.peak_width_seed_hz));
+    assert!(limits.peak_gain_db.contains(limits.peak_gain_seed_db));
 }
 
 #[test]
@@ -117,72 +214,6 @@ fn bounds_hold_their_edges() {
     assert!(!closed.contains(0.99) && !closed.contains(2.01) && !closed.contains(f32::NAN));
     let open = Bounds::above(0.0_f32, 1.0);
     assert!(!open.contains(0.0) && open.contains(f32::MIN_POSITIVE) && open.contains(1.0));
-}
-
-#[test]
-fn radar_validation_follows_the_limits() {
-    let limits = RADAR_LIMITS;
-    assert_eq!(radar(|p| p.cpi_ms = limits.cpi_ms.max), None);
-    assert!(radar(|p| p.cpi_ms = limits.cpi_ms.max + 1).is_some());
-    assert!(radar(|p| p.cpi_ms = limits.cpi_ms.min - 1).is_some());
-    assert_eq!(radar(|p| p.overlap = limits.overlap.max), None);
-    assert!(radar(|p| p.max_range_km = limits.max_range_km.min).is_some());
-    assert_eq!(radar(|p| p.max_range_km = limits.max_range_km.max), None);
-    assert_eq!(radar(|p| p.offset_hz = limits.offset_hz.min), None);
-    assert!(radar(|p| p.clutter.step = limits.clutter_step.min).is_some());
-    assert_eq!(radar(|p| p.clutter.reach_km = limits.reach_km.min), None);
-    assert!(radar(|p| p.clutter.lead = limits.lead.max + 1).is_some());
-    assert_eq!(radar(|p| p.cfar.train_range = limits.train_range.max), None);
-    assert!(radar(|p| p.cfar.guard_doppler = limits.guard.max + 1).is_some());
-    assert!(radar(|p| p.tracker.jerk = limits.jerk.min).is_some());
-    assert_eq!(radar(|p| p.tracker.gate = limits.gate.max), None);
-    assert!(radar(|p| p.tracker.coast_looks = limits.coast_looks.max + 1).is_some());
-    assert!(
-        radar(|p| {
-            p.tracker.confirm_hits = limits.track_window.max;
-            p.tracker.confirm_window = limits.track_window.max + 1;
-        })
-        .is_some()
-    );
-    assert!(radar(|p| p.assumed_altitude_m = limits.altitude_m.max + 1.0).is_some());
-}
-
-#[test]
-fn radar_seeds_are_valid_settings() {
-    let seed = RADAR_LIMITS.seed;
-    assert_eq!(
-        radar(|p| {
-            p.illuminator = Illuminator::DvbtPartial {
-                bandwidth_hz: seed.dvbt_bandwidth_hz,
-            };
-            p.reference = ReferenceCleaning::Off;
-        }),
-        None
-    );
-    assert_eq!(
-        radar(|p| p.illuminator = Illuminator::Custom {
-            bandwidth_hz: seed.custom_bandwidth_hz
-        }),
-        None
-    );
-    assert_eq!(
-        radar(|p| p.reference = ReferenceCleaning::Cma {
-            taps: seed.cma_taps,
-            step: seed.cma_step
-        }),
-        None
-    );
-    assert_eq!(
-        radar(|p| p.cfar.kind = CfarKind::Os { rank: seed.os_rank }),
-        None
-    );
-    assert_eq!(
-        PassiveRadarParams::default().reference,
-        ReferenceCleaning::Cma {
-            taps: seed.cma_taps,
-            step: seed.cma_step
-        }
-    );
 }
 
 #[test]
@@ -233,139 +264,6 @@ fn array_limits_follow_the_validation() {
 }
 
 #[test]
-fn df_validation_follows_the_limits() {
-    let limits = DF_LIMITS;
-    assert_eq!(df(|p| p.sources = Some(limits.sources.max)), None);
-    assert!(df(|p| p.sources = Some(limits.sources.max + 1)).is_some());
-    assert!(df(|p| p.max_peaks = limits.peaks.min - 1).is_some());
-    assert_eq!(df(|p| p.max_peaks = limits.peaks.max), None);
-    assert_eq!(df(|p| p.smoothing = limits.smoothing.max), None);
-    assert!(df(|p| p.smoothing = limits.smoothing.max + 1).is_some());
-    assert_eq!(df(|p| p.offset_hz = limits.band.offset_hz.min), None);
-    assert!(df(|p| p.offset_hz = limits.band.offset_hz.max * 2.0).is_some());
-    assert_eq!(df(|p| p.bandwidth_hz = limits.band.bandwidth_hz.min), None);
-    assert!(df(|p| p.bandwidth_hz = limits.band.bandwidth_hz.min - 1.0).is_some());
-    assert_eq!(df(|p| p.report_ms = limits.report_ms.min), None);
-    assert!(df(|p| p.report_ms = limits.report_ms.max + 1).is_some());
-    assert_eq!(df(|p| p.carry_over = limits.carry_over.max), None);
-    assert!(df(|p| p.squelch_db = limits.squelch_db.max + 0.5).is_some());
-    assert_eq!(df(|p| p.loading = limits.loading.max), None);
-    assert!(df(|p| p.azimuth_step_deg = limits.azimuth_step_deg.min / 2.0).is_some());
-    assert_eq!(df(|p| p.yaw_gate_dps = limits.yaw_gate_dps.max), None);
-    assert!(df(|p| p.yaw_gate_dps = limits.yaw_gate_dps.min - 0.5).is_some());
-    assert_eq!(
-        df(|p| p.station_id = Some("s".repeat(limits.station_len))),
-        None
-    );
-    assert!(df(|p| p.station_id = Some("s".repeat(limits.station_len + 1))).is_some());
-}
-
-#[test]
-fn beamformer_validation_follows_the_limits() {
-    let limits = BEAMFORMER_LIMITS;
-    assert_eq!(beam(|p| p.nulls_deg = vec![10.0; limits.nulls]), None);
-    assert!(beam(|p| p.nulls_deg = vec![10.0; limits.nulls + 1]).is_some());
-    assert_eq!(beam(|p| p.taps = limits.taps.max), None);
-    assert!(beam(|p| p.taps = limits.taps.max + 1).is_some());
-    assert_eq!(beam(|p| p.step = limits.step.min), None);
-    assert!(beam(|p| p.step = limits.step.max + 0.1).is_some());
-    assert_eq!(beam(|p| p.forget = limits.forget.max), None);
-    assert!(beam(|p| p.crossfade_ms = limits.crossfade_ms.max + 1).is_some());
-    assert!(beam(|p| p.update_ms = limits.update_ms.min - 1).is_some());
-    assert_eq!(beam(|p| p.carry_over = limits.carry_over.max), None);
-    assert_eq!(beam(|p| p.loading = limits.loading.max), None);
-    assert!(beam(|p| p.steer_timeout_ms = limits.steer_timeout_ms.max + 1).is_some());
-    assert_eq!(
-        beam(|p| p.bandwidth_hz = Some(limits.band.bandwidth_hz.min)),
-        None
-    );
-    assert!(beam(|p| p.bandwidth_hz = Some(limits.band.bandwidth_hz.min - 1.0)).is_some());
-    assert_eq!(beam(|p| p.bandwidth_hz = Some(LIMITS.band_seed_hz)), None);
-    assert_eq!(
-        BeamformerParams::default().bandwidth_hz,
-        Some(LIMITS.band_seed_hz)
-    );
-    let steer = |elevation_deg| SteerSource::Fixed {
-        azimuth_deg: 0.0,
-        elevation_deg,
-    };
-    assert_eq!(beam(|p| p.steer = steer(limits.elevation_deg.max)), None);
-    assert!(beam(|p| p.steer = steer(limits.elevation_deg.max + 1.0)).is_some());
-}
-
-#[test]
-fn spatial_validation_follows_the_limits() {
-    let limits = SPATIAL_LIMITS;
-    for bins in [limits.bins.min, limits.bins.max] {
-        assert_eq!(spatial(|p| p.bins = bins), None);
-    }
-    assert!(spatial(|p| p.bins = limits.bins.max * 2).is_some());
-    assert_eq!(spatial(|p| p.columns = limits.columns.min), None);
-    assert!(spatial(|p| p.columns = limits.columns.min / 2).is_some());
-    assert_eq!(
-        spatial(|p| {
-            p.bins = limits.bins.max;
-            p.columns = limits.columns.max;
-        }),
-        None
-    );
-    assert!(spatial(|p| p.average_ms = limits.average_ms.max + 1).is_some());
-    assert_eq!(spatial(|p| p.report_ms = limits.report_ms.max), None);
-    assert!(spatial(|p| p.report_ms = limits.report_ms.max + 1).is_some());
-    for step in [limits.azimuth_step_deg.min, limits.azimuth_step_deg.max] {
-        assert_eq!(spatial(|p| p.azimuth_step_deg = step), None);
-    }
-    assert!(spatial(|p| p.azimuth_step_deg = limits.azimuth_step_deg.max + 2.0).is_some());
-    assert!(spatial(|p| p.span_db = limits.span_db.min - 1.0).is_some());
-    assert_eq!(
-        spatial(|p| p.bandwidth_hz = Some(LIMITS.band_seed_hz)),
-        None
-    );
-    assert!(spatial(|p| p.offset_hz = limits.band.offset_hz.min - 1.0).is_some());
-}
-
-#[test]
-fn correlator_validation_follows_the_limits() {
-    let limits = CORRELATOR_LIMITS;
-    for bins in [limits.bins.min, limits.bins.max] {
-        assert_eq!(
-            correlator(|p| {
-                p.bins = bins;
-                p.channels = limits.channels.min;
-            }),
-            None
-        );
-    }
-    assert!(correlator(|p| p.bins = limits.bins.min / 2).is_some());
-    assert_eq!(correlator(|p| p.channels = limits.channels.max), None);
-    assert!(correlator(|p| p.channels = limits.channels.min / 2).is_some());
-    assert_eq!(correlator(|p| p.integrate_s = limits.integrate_s.min), None);
-    assert!(correlator(|p| p.integrate_s = limits.integrate_s.max + 1.0).is_some());
-    assert_eq!(
-        correlator(|p| p.bandwidth_hz = Some(LIMITS.band_seed_hz)),
-        None
-    );
-    assert!(correlator(|p| p.bandwidth_hz = Some(limits.band.bandwidth_hz.max + 1.0)).is_some());
-}
-
-#[test]
-fn polarimeter_validation_follows_the_limits() {
-    let limits = POLARIMETER_LIMITS;
-    assert_eq!(
-        polarimeter(|p| p.bandwidth_hz = limits.band.bandwidth_hz.min),
-        None
-    );
-    assert!(polarimeter(|p| p.bandwidth_hz = limits.band.bandwidth_hz.min - 1.0).is_some());
-    assert_eq!(
-        polarimeter(|p| p.offset_hz = limits.band.offset_hz.max),
-        None
-    );
-    assert!(polarimeter(|p| p.report_ms = limits.report_ms.min - 1).is_some());
-    assert_eq!(polarimeter(|p| p.average_ms = limits.average_ms.max), None);
-    assert!(polarimeter(|p| p.crossfade_ms = limits.crossfade_ms.max + 1).is_some());
-}
-
-#[test]
 fn hunt_sweep_validation_follows_the_limits() {
     let limits = HUNT_LIMITS;
     assert_eq!(hunt(|p| p.beamwidth_deg = limits.beamwidth_deg.min), None);
@@ -381,4 +279,117 @@ fn hunt_sweep_validation_follows_the_limits() {
         hunt(|p| p.mount_offset_deg = limits.mount_offset_deg.min),
         None
     );
+}
+
+#[test]
+fn the_operator_limits_name_their_wire_constants() {
+    let json = parsed(&generated().expect("limits serialize"));
+    assert_eq!(
+        json["trunk"]["channel_map"],
+        crate::patch::MAX_TRUNK_CHANNEL_MAP
+    );
+    assert_eq!(
+        json["trunk"]["talkgroup_name_len"],
+        crate::trunk::MAX_TALKGROUP_NAME_LEN
+    );
+    assert_eq!(
+        json["trunk"]["auto_protocol"],
+        crate::trunk::AUTO_TRUNK_PROTOCOL
+    );
+    assert_eq!(
+        json["pre_roll"]["seed_s"],
+        crate::preroll::DEFAULT_PRE_ROLL_S
+    );
+    assert_eq!(
+        json["pre_roll"]["sample_bytes"],
+        crate::preroll::IQ_SAMPLE_BYTES
+    );
+    assert_eq!(
+        json["transmit"]["microphone_frame"],
+        crate::transmit::MAX_MICROPHONE_FRAME
+    );
+    assert_eq!(
+        json["recording"]["note_len"],
+        crate::rest::MAX_RECORDING_NOTE_LEN
+    );
+    assert_eq!(
+        json["position"]["nmea_baud"],
+        crate::position::DEFAULT_NMEA_BAUD
+    );
+    assert_eq!(
+        json["event_output"]["postgres_table"],
+        crate::event_output::DEFAULT_POSTGRES_TABLE
+    );
+}
+
+#[test]
+fn trunk_limits_follow_the_validation() {
+    let limits = TRUNK_LIMITS;
+    assert!(spaced(limits.band_spacing_hz.min));
+    assert!(spaced(limits.band_spacing_hz.max));
+    assert!(!spaced(limits.band_spacing_hz.min - 1));
+    assert!(!spaced(limits.band_spacing_hz.max + 1));
+    assert!(limits.band_spacing_hz.contains(limits.band_spacing_seed_hz));
+    assert!(stepped(limits.min_search_step_hz));
+    assert!(!stepped(limits.min_search_step_hz - 1));
+    assert!(limits.hang_s.contains(limits.hang_seed_s));
+    let hung = |hang_s| crate::TrunkNode {
+        hang_s,
+        ..crate::TrunkNode::default()
+    };
+    assert!(hung(limits.hang_s.min).valid());
+    assert!(hung(limits.hang_s.max).valid());
+    assert!(!hung(limits.hang_s.max + 1).valid());
+}
+
+#[test]
+fn pre_roll_and_transmit_limits_follow_the_validation() {
+    let pre_roll = PRE_ROLL_LIMITS;
+    assert!(pre_roll_valid(pre_roll.seconds.min));
+    assert!(pre_roll_valid(pre_roll.seconds.max));
+    assert!(!pre_roll_valid(pre_roll.seconds.max + 1));
+    assert!(pre_roll.seconds.contains(pre_roll.seed_s));
+    let limits = TRANSMIT_LIMITS;
+    for level_db in [limits.level_db.min, limits.level_db.max] {
+        assert_eq!(transmit(|s| s.level_db = level_db), None);
+    }
+    assert!(transmit(|s| s.level_db = limits.level_db.min - 1.0).is_some());
+    assert!(transmit(|s| s.level_db = limits.level_db.max + 0.5).is_some());
+    for timeout_s in [limits.timeout_s.min, limits.timeout_s.max] {
+        assert_eq!(transmit(|s| s.timeout_s = timeout_s), None);
+    }
+    assert!(transmit(|s| s.timeout_s = limits.timeout_s.min - 1).is_some());
+    assert!(transmit(|s| s.timeout_s = limits.timeout_s.max + 1).is_some());
+}
+
+#[test]
+fn recording_limits_follow_the_validation() {
+    let limits = RECORDING_LIMITS;
+    let note = |len: usize| RecordingAnnotation {
+        note: Some("n".repeat(len)),
+        ..RecordingAnnotation::default()
+    };
+    assert!(annotated(&note(limits.note_len)).is_ok());
+    assert_eq!(
+        annotated(&note(limits.note_len + 1)),
+        Err(AnnotationError::NoteLen(limits.note_len + 1))
+    );
+    let name = |len: usize| RecordingAnnotation {
+        name: Some("n".repeat(len)),
+        ..RecordingAnnotation::default()
+    };
+    assert!(annotated(&name(limits.name_len)).is_ok());
+    assert!(annotated(&name(limits.name_len + 1)).is_err());
+    let tags = |count: usize, len: usize| RecordingAnnotation {
+        tags: (0..count).map(|i| format!("{i:0>len$}")).collect(),
+        ..RecordingAnnotation::default()
+    };
+    assert!(annotated(&tags(limits.tags, limits.tag_len)).is_ok());
+    assert!(annotated(&tags(limits.tags + 1, limits.tag_len)).is_err());
+    assert!(annotated(&tags(1, limits.tag_len + 1)).is_err());
+}
+
+#[test]
+fn the_postgres_table_seed_is_a_table_the_output_accepts() {
+    assert!(valid_sql_identifier(EVENT_OUTPUT_LIMITS.postgres_table));
 }

@@ -2,14 +2,18 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../components/BaseControls";
 import { BTN_QUIET } from "../components/controls";
 import { dismissNotice, WORKSPACES_KEY } from "../lib/api";
-import { toastError } from "../lib/toasts";
 import type { WorkspaceNotice } from "../lib/types";
 
-const RETIRED_NAMES: Readonly<Record<string, string>> = { df: "DF" };
+const RETIRED_NAMES: Readonly<Record<string, string>> = {
+  df: "DF",
+  baseband_scope: "Baseband scope",
+};
 
 const SHOWN_KINDS = 4;
 
 const CLEARED_GPS_TITLE = "This device is gone. Pick a phone.";
+const CLEARED_DEVICE_TITLE = "This build no longer has that backend. Pick a radio.";
+const MOVED_CHOICE_TITLE = "The stored value is no longer offered. The nearest took its place.";
 
 export interface KindNames {
   nodes: readonly { kind: string; name: string }[];
@@ -40,6 +44,13 @@ export function noticeLine(notice: WorkspaceNotice, catalog: KindNames): NoticeL
       title: CLEARED_GPS_TITLE,
     };
   }
+  if (notice.kind === "cleared_devices") {
+    return {
+      id: notice.id,
+      text: `Radio cleared: ${notice.data.nodes.join(", ")}`,
+      title: CLEARED_DEVICE_TITLE,
+    };
+  }
   if (notice.kind === "dropped_wires" || notice.kind === "added_wires") {
     const count = notice.data.wires.length;
     const wires = count === 1 ? "wire" : "wires";
@@ -59,6 +70,13 @@ export function noticeLine(notice: WorkspaceNotice, catalog: KindNames): NoticeL
       id: notice.id,
       text: `Unknown filter kinds removed: ${notice.data.kinds.join(", ")}`,
       title: notice.data.node,
+    };
+  }
+  if (notice.kind === "moved_choices") {
+    return {
+      id: notice.id,
+      text: `Setting moved: ${notice.data.node} ${notice.data.fields.join(", ")}`,
+      title: MOVED_CHOICE_TITLE,
     };
   }
   const names = [...new Set(notice.data.nodes.map((node) => kindName(node.kind, catalog)))];
@@ -116,7 +134,6 @@ export function WorkspaceNotices({
   const queryClient = useQueryClient();
   const dismiss = useMutation({
     mutationFn: (notice: number) => dismissNotice(workspace, notice),
-    onError: (error: Error) => toastError(error),
     onSettled: () => queryClient.invalidateQueries({ queryKey: [...WORKSPACES_KEY, workspace] }),
   });
   return (

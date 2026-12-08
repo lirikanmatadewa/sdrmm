@@ -1,5 +1,5 @@
-import { create } from "zustand";
-import type { ChannelLevel, ServerEvent } from "./types";
+import { defineLiveStore, type LiveState } from "./liveStore";
+import type { ChannelLevel } from "./types";
 
 export const FLUSH_MS = 100;
 
@@ -9,88 +9,76 @@ export type SetLevels = Readonly<Record<number, ChannelLevel>>;
 
 export type LanePeaks = Readonly<Record<number, number>>;
 
-export interface LevelState {
+interface Levels {
   byDeviceSet: Readonly<Record<number, SetLevels>>;
   lanesByDeviceSet: Readonly<Record<number, LanePeaks>>;
-  observe: (event: ServerEvent) => void;
-  clear: (deviceSet: number) => void;
-  reset: () => void;
 }
 
-let pending: Record<number, SetLevels> | null = null;
-let pendingLanes: Record<number, LanePeaks> | null = null;
-let timer: ReturnType<typeof setTimeout> | null = null;
+export type LevelState = LiveState<Levels, { clear: (deviceSet: number) => void }>;
 
 function without<T>(record: Readonly<Record<number, T>>, key: number): Readonly<Record<number, T>> {
   const { [key]: _dropped, ...rest } = record;
   return rest;
 }
 
-export const useLevelStore = create<LevelState>((set) => {
-  const flush = () => {
-    timer = null;
-    const staged = pending;
-    const stagedLanes = pendingLanes;
-    pending = null;
-    pendingLanes = null;
-    if (staged === null && stagedLanes === null) {
+export const useLevelStore = defineLiveStore<Levels, { clear: (deviceSet: number) => void }>({
+  name: "levels",
+  lifetime: "connection",
+  flushMs: FLUSH_MS,
+  initial: () => ({ byDeviceSet: {}, lanesByDeviceSet: {} }),
+  observe: (event, set) => {
+    if (event.type !== "ChannelLevels") {
       return;
     }
+    const byChannel: Record<number, ChannelLevel> = {};
+    for (const level of event.data.levels) {
+      byChannel[level.channel] = level;
+    }
+    const byLane: Record<number, number> = {};
+    for (const lane of event.data.lanes ?? []) {
+      byLane[lane.stream] = lane.peak_db;
+    }
+    const deviceSet = event.data.device_set;
     set((state) => ({
-      byDeviceSet: { ...state.byDeviceSet, ...staged },
-      lanesByDeviceSet: { ...state.lanesByDeviceSet, ...stagedLanes },
+      byDeviceSet: { ...state.byDeviceSet, [deviceSet]: byChannel },
+      lanesByDeviceSet: { ...state.lanesByDeviceSet, [deviceSet]: byLane },
     }));
-  };
-
-  return {
-    byDeviceSet: {},
-    lanesByDeviceSet: {},
-    observe: (event: ServerEvent) => {
-      if (event.type !== "ChannelLevels") {
-        return;
-      }
-      const byChannel: Record<number, ChannelLevel> = {};
-      for (const level of event.data.levels) {
-        byChannel[level.channel] = level;
-      }
-      const byLane: Record<number, number> = {};
-      for (const lane of event.data.lanes ?? []) {
-        byLane[lane.stream] = lane.peak_db;
-      }
-      pending = { ...pending, [event.data.device_set]: byChannel };
-      pendingLanes = { ...pendingLanes, [event.data.device_set]: byLane };
-      if (timer === null) {
-        timer = setTimeout(flush, FLUSH_MS);
-      }
-    },
-    clear: (deviceSet: number) => {
-      if (pending !== null) {
-        delete pending[deviceSet];
-      }
-      if (pendingLanes !== null) {
-        delete pendingLanes[deviceSet];
-      }
-      set((state) => {
-        if (!(deviceSet in state.byDeviceSet) && !(deviceSet in state.lanesByDeviceSet)) {
-          return state;
-        }
-        return {
-          byDeviceSet: without(state.byDeviceSet, deviceSet),
-          lanesByDeviceSet: without(state.lanesByDeviceSet, deviceSet),
-        };
-      });
-    },
-    reset: () => {
-      pending = null;
-      pendingLanes = null;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      set({ byDeviceSet: {}, lanesByDeviceSet: {} });
-    },
-  };
+  },
+  actions: (set) => ({
+    clear: (deviceSet) =>
+      set((state) =>
+        deviceSet in state.byDeviceSet || deviceSet in state.lanesByDeviceSet
+          ? {
+              byDeviceSet: without(state.byDeviceSet, deviceSet),
+              lanesByDeviceSet: without(state.lanesByDeviceSet, deviceSet),
+            }
+          : {},
+      ),
+  }),
 });
+
+/** A channel on a running radio, as the level stream names it. */
+export interface LevelSource {
+  deviceSet: number;
+  id: number;
+}
+
+export function levelOf(state: LevelState, source: LevelSource | null): ChannelLevel | undefined {
+  return source === null ? undefined : state.byDeviceSet[source.deviceSet]?.[source.id];
+}
+
+export function useChannelLevel(source: LevelSource | null): ChannelLevel | undefined {
+  return useLevelStore((state) => levelOf(state, source));
+}
+
+/** The tuning offset the channel heard, in whole hertz, so a face redraws only when it moves. */
+export function useChannelShiftHz(source: LevelSource | null): number {
+  return useLevelStore((state) => Math.round(levelOf(state, source)?.shift_hz ?? 0));
+}
+
+export function useChannelOpen(source: LevelSource | null): boolean {
+  return useLevelStore((state) => audioPassing(levelOf(state, source)));
+}
 
 export function levelUnit(db: number, floorDb = -90): number {
   if (!Number.isFinite(db) || db <= floorDb) {

@@ -1,15 +1,14 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
-import { HuntSweep, HuntSweepChips } from "../canvas/nodes/HuntSweep";
+import { HuntSweep } from "../canvas/nodes/HuntSweep";
 import { FaceBody, FaceFooter } from "../canvas/nodes/NodeShell";
 import { nodeAction, STATE_KEY } from "../lib/api";
 import { type Clicker, startClicker } from "../lib/geiger";
 import { useHuntStore } from "../lib/hunt";
-import { clearAction, failAction } from "../lib/refusals";
-import type { HuntAction, HuntStatus, HuntSweepParams } from "../lib/types";
+import { clearAction, flagAction } from "../lib/refusals";
+import type { HuntAction, HuntStatus } from "../lib/types";
 import { Button } from "./BaseControls";
-import { BTN, BTN_DANGER, BTN_PRIMARY } from "./controls";
-import { Chips, ToggleChip } from "./face/Chips";
+import { FACE_BTN, FACE_BTN_DANGER } from "./controls";
 import { FaceFault } from "./face/Fault";
 import { Readout, Readouts } from "./face/Readouts";
 import { FaceStats, Stat } from "./face/Stats";
@@ -33,13 +32,10 @@ export const MARK_ACTION = "Mark";
 export interface HuntPanelProps {
   node: string;
   target: HuntTarget | null;
-  hint: string;
+  unwired: boolean;
   scanning: boolean;
   clicks: boolean;
-  onClicks: (clicks: boolean) => void;
   positionWired: boolean;
-  sweep: HuntSweepParams | null;
-  onSweep: (next: Partial<HuntSweepParams>) => void;
 }
 
 function useClicks(running: boolean, clicks: boolean, strength: number): void {
@@ -63,35 +59,35 @@ function useClicks(running: boolean, clicks: boolean, strength: number): void {
 
 function useHuntActions(node: string) {
   const queryClient = useQueryClient();
-  const clearLive = useHuntStore((s) => s.clear);
+  const forgetLive = useHuntStore((s) => s.forget);
   const invalidate = (): void => void queryClient.invalidateQueries({ queryKey: STATE_KEY });
   const hunt = (action: HuntAction) => (_target: HuntTarget) =>
     nodeAction(node, { action: "hunt", with: action });
   const start = useMutation({
     mutationFn: hunt("start"),
     onSuccess: () => clearAction(node, HUNT_ACTION),
-    onError: (error) => failAction(node, HUNT_ACTION, error),
+    onError: (error) => flagAction(node, HUNT_ACTION, error),
     onSettled: invalidate,
   });
   const stop = useMutation({
     mutationFn: hunt("stop"),
     onSuccess: () => {
       clearAction(node, HUNT_ACTION);
-      clearLive(node);
+      forgetLive([node]);
     },
-    onError: (error) => failAction(node, HUNT_ACTION, error),
+    onError: (error) => flagAction(node, HUNT_ACTION, error),
     onSettled: invalidate,
   });
   const turn = useMutation({
     mutationFn: hunt("sweep"),
     onSuccess: () => clearAction(node, SWEEP_ACTION),
-    onError: (error) => failAction(node, SWEEP_ACTION, error),
+    onError: (error) => flagAction(node, SWEEP_ACTION, error),
     onSettled: invalidate,
   });
   const mark = useMutation({
     mutationFn: hunt("mark"),
     onSuccess: () => clearAction(node, MARK_ACTION),
-    onError: (error) => failAction(node, MARK_ACTION, error),
+    onError: (error) => flagAction(node, MARK_ACTION, error),
   });
   const busy = start.isPending || stop.isPending || turn.isPending || mark.isPending;
   return { start, stop, turn, mark, busy };
@@ -100,24 +96,21 @@ function useHuntActions(node: string) {
 export function HuntPanel({
   node,
   target,
-  hint,
+  unwired,
   scanning,
   clicks,
-  onClicks,
   positionWired,
-  sweep,
-  onSweep,
 }: HuntPanelProps) {
   const pushed = useHuntStore((s) => s.byNode[node]);
   const status = liveHunt(target?.set ?? null, node, pushed);
   useClicks(status !== null, clicks, status?.strength ?? 0);
   const actions = useHuntActions(node);
   const refusal = huntRefusal(target, scanning);
-  const blocked = target === null || actions.busy || refusal !== null;
+  const blocked = target === null || unwired || actions.busy || refusal !== null;
   return (
     <>
-      <FaceBody title={target === null ? hint : undefined}>
-        {status !== null && target !== null ? (
+      <FaceBody>
+        {!unwired && status !== null && target !== null ? (
           <>
             <HuntReading status={status} target={target} />
             {positionWired && (
@@ -132,29 +125,20 @@ export function HuntPanel({
           </>
         ) : (
           <>
-            {target !== null && (
-              <Readouts ruled={false}>
-                <Readout label="Hunting">
-                  {target.channel.settings.params.type} at{" "}
-                  {formatMhz(huntedHz(null, target.channel))}
-                </Readout>
-              </Readouts>
+            <IdleReading target={unwired ? null : target} />
+            {!unwired && refusal !== null && (
+              <FaceFault message={refusal.label} detail={refusal.title} />
             )}
-            {refusal !== null && <FaceFault message={refusal.label} detail={refusal.title} />}
           </>
         )}
-        {status?.error != null && <FaceFault message={status.error} />}
-        <Chips className="border-t border-line">
-          <ToggleChip label="Clicks" title="Geiger clicks" on={clicks} onChange={onClicks} />
-          {positionWired && sweep !== null && <HuntSweepChips params={sweep} edit={onSweep} />}
-        </Chips>
+        {!unwired && status?.error != null && <FaceFault message={status.error} />}
       </FaceBody>
       <FaceFooter>
-        {status !== null && <HuntStats status={status} />}
+        <HuntStats status={status} />
         {status !== null && target !== null ? (
           <Button
             type="button"
-            className={BTN_DANGER}
+            className={FACE_BTN_DANGER}
             disabled={actions.busy}
             onClick={() => actions.stop.mutate(target)}
           >
@@ -165,7 +149,7 @@ export function HuntPanel({
             {positionWired && (
               <Button
                 type="button"
-                className={BTN}
+                className={FACE_BTN}
                 title="Turn slowly all the way round"
                 disabled={blocked}
                 onClick={() => target !== null && actions.turn.mutate(target)}
@@ -175,7 +159,7 @@ export function HuntPanel({
             )}
             <Button
               type="button"
-              className={BTN_PRIMARY}
+              className={FACE_BTN}
               disabled={blocked}
               onClick={() => target !== null && actions.start.mutate(target)}
             >
@@ -232,12 +216,33 @@ function HuntReading({ status, target }: { status: HuntStatus; target: HuntTarge
   );
 }
 
-function HuntStats({ status }: { status: HuntStatus }) {
-  const poseDrops = status.pose_drops ?? 0;
+/** The reading before a hunt runs: an empty meter and blank rows, so the face keeps its shape. */
+function IdleReading({ target }: { target: HuntTarget | null }) {
+  return (
+    <>
+      <HuntMeter strength={0} heading="waiting" />
+      <Readouts ruled={false}>
+        <Readout label="Hunting">
+          {target === null
+            ? null
+            : `${target.channel.settings.params.type} at ${formatMhz(huntedHz(null, target.channel))}`}
+        </Readout>
+        <Readout label="Trend">{null}</Readout>
+        <Readout label="Strength">{null}</Readout>
+        <Readout label="Level">{null}</Readout>
+        <Readout label="Smoothed">{null}</Readout>
+        <Readout label="Walked">{null}</Readout>
+      </Readouts>
+    </>
+  );
+}
+
+function HuntStats({ status }: { status: HuntStatus | null }) {
+  const poseDrops = status?.pose_drops ?? 0;
   return (
     <FaceStats>
       <Stat label="Readings" title="Level readings taken">
-        {status.readings}
+        {status?.readings ?? 0}
       </Stat>
       {poseDrops > 0 && (
         <Stat label="Pose drops" title="Poses refused, the queue was full" tone="danger">

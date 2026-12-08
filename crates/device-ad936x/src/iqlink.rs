@@ -1,20 +1,24 @@
 use std::{
     io,
-    net::UdpSocket,
+    net::{IpAddr, SocketAddr, UdpSocket},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 use sdrmm_device::{
-    Block, BlockGap, BlockPool, DeviceError, Next, StreamFailure, lock,
+    Block, BlockGap, BlockPool, DeviceError, Loss, Next, SequenceGap, Sequenced, StreamFailure,
+    lock,
     net::{Connection, Endpoint, Read, udp_receiver},
 };
-use sdrmm_iqlink::{CONTROL_PORT, DATAGRAM_BYTES, HEADER_BYTES, Header, Reply, Start};
+use sdrmm_iqlink::{
+    CONTROL_PORT, DATAGRAM_BYTES, HEADER_BYTES, Header, MAX_LINE_BYTES, Reply, Start,
+};
 
 use crate::iio::Stopper;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_JUMP_FRAMES: u64 = 1 << 26;
 
 pub(crate) struct Request<'a> {
     pub(crate) device: &'a str,
@@ -45,6 +49,7 @@ fn connect(
         return Ok(None);
     };
     let local = tcp.local_addr().map_err(io_error)?.ip();
+    let board = tcp.peer_addr().map_err(io_error)?.ip();
     let socket = udp_receiver(local)?;
     let port = socket.local_addr().map_err(io_error)?.port();
     let control = Connection::new(tcp);
@@ -54,9 +59,13 @@ fn connect(
         buffer_frames: request.frames,
         udp_port: port,
     };
-    control.send(start.line().as_bytes())?;
-    let reply = Reply::parse(&read_line(&control, REPLY_TIMEOUT)?)
-        .map_err(|e| DeviceError::Io(e.to_string()))?;
+    let reply = match exchange(&control, &start) {
+        Ok(reply) => reply,
+        Err(e) => {
+            tracing::warn!(at = %control_at, "iqlink did not answer, falling back to iiod: {e}");
+            return Ok(None);
+        }
+    };
     match reply {
         Reply::Streaming { frame_bytes } if frame_bytes == request.frame_bytes => {
             tracing::info!(at = %control_at, "ad936x samples arrive over iqlink");
@@ -65,17 +74,31 @@ fn connect(
                 frame_bytes,
                 lanes: request.lanes.max(1) as u64,
             };
-            Ok(Some(IqlinkStream::new(control, socket, pool, &shape)))
+            Ok(Some(IqlinkStream::new(
+                control, socket, board, pool, &shape,
+            )))
         }
-        Reply::Streaming { frame_bytes } => Err(DeviceError::Io(format!(
-            "iqlink sends {frame_bytes}-byte frames, expected {}",
-            request.frame_bytes
-        ))),
+        Reply::Streaming { frame_bytes } => {
+            tracing::warn!(
+                at = %control_at,
+                frame_bytes,
+                expected = request.frame_bytes,
+                "iqlink sends frames of another size, falling back to iiod"
+            );
+            Ok(None)
+        }
         Reply::Refused(reason) => {
             tracing::warn!(at = %control_at, %reason, "iqlink refused, falling back to iiod");
             Ok(None)
         }
     }
+}
+
+/// Asks the daemon to start. Whatever goes wrong past the connect is the daemon's fault, and
+/// the caller falls back to iiod on the same radio rather than failing the stream.
+fn exchange(control: &Connection, start: &Start) -> Result<Reply, DeviceError> {
+    control.send(start.line().as_bytes())?;
+    Reply::parse(&read_line(control, REPLY_TIMEOUT)?).map_err(|e| DeviceError::Io(e.to_string()))
 }
 
 struct Shape {
@@ -84,6 +107,7 @@ struct Shape {
     lanes: u64,
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "used as a map_err fn")]
 fn io_error(e: io::Error) -> DeviceError {
     DeviceError::Io(e.to_string())
 }
@@ -96,6 +120,11 @@ fn read_line(control: &Connection, timeout: Duration) -> Result<String, DeviceEr
         match control.read(&mut byte, deadline - Instant::now()) {
             Read::Got(_) if byte[0] == b'\n' => {
                 return Ok(String::from_utf8_lossy(&line).into_owned());
+            }
+            Read::Got(_) if line.len() + 1 >= MAX_LINE_BYTES => {
+                return Err(DeviceError::Io(
+                    "iqlink answered with an endless line".into(),
+                ));
             }
             Read::Got(_) => line.push(byte[0]),
             Read::Idle => {}
@@ -118,7 +147,7 @@ enum Placed {
 struct Sequence {
     frame_bytes: usize,
     lanes: u64,
-    expected: Option<u64>,
+    frames: SequenceGap<u64>,
     board_lost: u64,
 }
 
@@ -132,14 +161,22 @@ impl Sequence {
                 header.frame_bytes, self.frame_bytes
             )));
         }
-        let expected = *self.expected.get_or_insert(header.index);
-        if header.index < expected {
-            return Ok(Placed::Stale);
-        }
-        self.expected = Some(header.index + (payload / self.frame_bytes) as u64);
+        let gap = match self
+            .frames
+            .place(header.index, (payload / self.frame_bytes) as u64)
+        {
+            Sequenced::First | Sequenced::Next => 0,
+            Sequenced::Skipped(gap) => gap,
+            Sequenced::Late | Sequenced::Restarted => return Ok(Placed::Stale),
+            Sequenced::Wild(gap) => {
+                return Err(DeviceError::Io(format!(
+                    "iqlink jumped {gap} frames to {}, more than a stream ever skips",
+                    header.index
+                )));
+            }
+        };
         let board = header.board_lost.saturating_sub(self.board_lost);
         self.board_lost = self.board_lost.max(header.board_lost);
-        let gap = header.index - expected;
         if gap == 0 {
             return Ok(Placed::Next);
         }
@@ -151,25 +188,21 @@ impl Sequence {
     }
 }
 
-fn merge(first: Option<BlockGap>, second: BlockGap) -> BlockGap {
-    first.map_or(second, |first| BlockGap {
-        exact: first.exact + second.exact,
-        estimated: first.estimated + second.estimated,
-    })
-}
-
 struct State {
     sequence: Sequence,
     datagram: Vec<u8>,
     held: usize,
-    carried: Option<BlockGap>,
-    returned: Option<BlockGap>,
+    carried: BlockGap,
+    returned: BlockGap,
     stale: u64,
+    foreign: u64,
+    bound: bool,
 }
 
 pub(crate) struct IqlinkStream {
     control: Connection,
     socket: UdpSocket,
+    board: IpAddr,
     pool: BlockPool,
     refill: usize,
     stopper: Stopper,
@@ -190,12 +223,19 @@ enum Fill {
 }
 
 impl IqlinkStream {
-    fn new(control: Connection, socket: UdpSocket, pool: BlockPool, shape: &Shape) -> Self {
+    fn new(
+        control: Connection,
+        socket: UdpSocket,
+        board: IpAddr,
+        pool: BlockPool,
+        shape: &Shape,
+    ) -> Self {
         let stopper = Stopper::socket(control.stop_handle());
         let payload = DATAGRAM_BYTES - HEADER_BYTES;
         Self {
             control,
             socket,
+            board,
             pool,
             refill: shape.refill.max(payload),
             stopper,
@@ -203,14 +243,16 @@ impl IqlinkStream {
                 sequence: Sequence {
                     frame_bytes: shape.frame_bytes.max(1),
                     lanes: shape.lanes,
-                    expected: None,
+                    frames: SequenceGap::reordering().within(MAX_JUMP_FRAMES),
                     board_lost: 0,
                 },
                 datagram: vec![0; DATAGRAM_BYTES],
                 held: 0,
-                carried: None,
-                returned: None,
+                carried: BlockGap::default(),
+                returned: BlockGap::default(),
                 stale: 0,
+                foreign: 0,
+                bound: false,
             }),
         }
     }
@@ -237,7 +279,7 @@ impl IqlinkStream {
     fn gather(&self, state: &mut State, timeout: Duration) -> Result<Option<Block>, DeviceError> {
         let mut block = self.pool.take(self.refill);
         let mut filled = 0;
-        let mut gap = state.carried.take();
+        let mut gap = std::mem::take(&mut state.carried);
         if state.held > 0 {
             let held = std::mem::take(&mut state.held);
             let payload = &state.datagram[HEADER_BYTES..held];
@@ -264,10 +306,10 @@ impl IqlinkStream {
         state: &mut State,
         block: &mut Block,
         filled: &mut usize,
-        gap: &mut Option<BlockGap>,
+        gap: &mut BlockGap,
     ) -> Result<Fill, DeviceError> {
-        let n = match self.socket.recv(&mut state.datagram) {
-            Ok(n) => n,
+        let (n, from) = match self.socket.recv_from(&mut state.datagram) {
+            Ok(got) => got,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -278,6 +320,9 @@ impl IqlinkStream {
             }
             Err(e) => return Err(io_error(e)),
         };
+        if !self.board_sent(state, from)? {
+            return Ok(Fill::Room);
+        }
         let header = Header::decode(&state.datagram[..n])
             .map_err(|e| DeviceError::Io(format!("iqlink: {e}")))?;
         let payload = n - HEADER_BYTES;
@@ -289,10 +334,10 @@ impl IqlinkStream {
             }
             Placed::After(found) if *filled > 0 => {
                 state.held = n;
-                state.carried = Some(found);
+                state.carried = found;
                 return Ok(Fill::Full);
             }
-            Placed::After(found) => *gap = Some(merge(gap.take(), found)),
+            Placed::After(found) => *gap += found,
             Placed::Next => {}
         }
         if *filled + payload > self.refill {
@@ -307,6 +352,19 @@ impl IqlinkStream {
         } else {
             Fill::Room
         })
+    }
+
+    fn board_sent(&self, state: &mut State, from: SocketAddr) -> Result<bool, DeviceError> {
+        if from.ip() != self.board {
+            state.foreign += 1;
+            tracing::debug!(%from, foreign = state.foreign, "iqlink datagram from another host");
+            return Ok(false);
+        }
+        if !state.bound {
+            self.socket.connect(from).map_err(io_error)?;
+            state.bound = true;
+        }
+        Ok(true)
     }
 
     fn idle(&self) -> Next<Block> {
@@ -326,8 +384,8 @@ impl IqlinkStream {
         }
     }
 
-    pub(crate) fn block_gap(&self) -> Option<BlockGap> {
-        lock(&self.state).returned.take()
+    pub(crate) fn loss(&self) -> Loss {
+        Loss::samples(std::mem::take(&mut lock(&self.state).returned))
     }
 
     pub(crate) fn failure(&self) -> StreamFailure {
@@ -346,6 +404,7 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::{SocketAddr, TcpListener},
+        sync::mpsc,
         thread,
     };
 
@@ -355,7 +414,7 @@ mod tests {
         Sequence {
             frame_bytes: 4,
             lanes: 2,
-            expected: None,
+            frames: SequenceGap::reordering().within(MAX_JUMP_FRAMES),
             board_lost: 0,
         }
     }
@@ -423,6 +482,19 @@ mod tests {
         assert!(seq.place(&wide, 40).is_err());
     }
 
+    #[test]
+    fn a_wild_index_is_refused_and_the_stream_carries_on() {
+        let mut seq = sequence();
+        placed(&mut seq, 100, 0);
+        assert!(
+            seq.place(&header(200 + MAX_JUMP_FRAMES, 0), 40).is_err(),
+            "a jump no stream makes must not move the sequence"
+        );
+        assert_eq!(placed(&mut seq, 110, 0), Placed::Next);
+        let mut fresh = sequence();
+        assert_eq!(placed(&mut fresh, u64::MAX, 0), Placed::Next);
+    }
+
     fn daemon(datagrams: Vec<(u64, u64, usize)>) -> (Endpoint, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -479,17 +551,11 @@ mod tests {
         let first = next(&stream);
         assert_eq!(first.len(), 80);
         assert_eq!(first[0], 0);
-        assert_eq!(stream.block_gap(), None);
+        assert_eq!(stream.loss(), Loss::None);
         let second = next(&stream);
         assert_eq!(second.len(), 60);
         assert_eq!(second[0], 120);
-        assert_eq!(
-            stream.block_gap(),
-            Some(BlockGap {
-                exact: 10,
-                estimated: 0
-            })
-        );
+        assert_eq!(stream.loss(), Loss::exact(10));
         sdrmm_device::StopHandle::stop(&stream.stopper());
         assert!(matches!(
             stream.next_block(Duration::from_millis(10)),
@@ -497,6 +563,75 @@ mod tests {
         ));
         drop(stream);
         daemon.join().expect("daemon");
+    }
+
+    #[test]
+    fn a_datagram_from_another_socket_is_not_samples() {
+        let (at, ports, go, daemon) = spoofed_daemon();
+        let stream = connect(&at, request(), BlockPool::default())
+            .expect("connect")
+            .expect("iqlink answered");
+        let port = ports.recv().expect("the port the board sends to");
+        let first = next(&stream);
+        assert_eq!((first.len(), first[0]), (40, 0));
+        let spoofer = UdpSocket::bind("127.0.0.1:0").expect("spoofer");
+        let mut spoof = header(u64::MAX / 2, 0).encode().to_vec();
+        spoof.extend(std::iter::repeat_n(0xffu8, 40));
+        spoofer
+            .send_to(&spoof, (std::net::Ipv4Addr::LOCALHOST, port))
+            .expect("spoofed datagram");
+        go.send(()).expect("the daemon sends the rest");
+        let second = next(&stream);
+        assert_eq!((second.len(), second[0]), (40, 40));
+        assert_eq!(stream.loss(), Loss::None, "a stranger is not a gap");
+        assert!(
+            !stream.failure().reason.contains("jumped"),
+            "the socket takes datagrams from the board and nobody else: {}",
+            stream.failure().reason
+        );
+        sdrmm_device::StopHandle::stop(&stream.stopper());
+        drop(stream);
+        daemon.join().expect("daemon");
+    }
+
+    type Spoofed = (
+        Endpoint,
+        mpsc::Receiver<u16>,
+        mpsc::Sender<()>,
+        thread::JoinHandle<()>,
+    );
+
+    fn spoofed_daemon() -> Spoofed {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (ports, listening) = mpsc::channel();
+        let (go, spoofed) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (mut control, peer) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(control.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("start");
+            let start = Start::parse(&line).expect("start line");
+            control
+                .write_all(Reply::Streaming { frame_bytes: 4 }.line().as_bytes())
+                .expect("reply");
+            let udp = UdpSocket::bind("127.0.0.1:0").expect("udp");
+            udp.connect(SocketAddr::new(peer.ip(), start.udp_port))
+                .expect("connect");
+            ports.send(start.udp_port).expect("publish the port");
+            let mut first = header(0, 0).encode().to_vec();
+            first.extend(0..40u8);
+            udp.send(&first).expect("datagram");
+            spoofed.recv().expect("the spoofed datagram went out");
+            let mut second = header(10, 0).encode().to_vec();
+            second.extend((40..80).map(|byte| byte as u8));
+            udp.send(&second).expect("datagram");
+            let mut rest = [0u8; 16];
+            while matches!(std::io::Read::read(&mut control, &mut rest), Ok(n) if n > 0) {}
+        });
+        let at = Endpoint::parse(&format!("127.0.0.1:{port}"), 1).expect("endpoint");
+        (at, listening, go, handle)
     }
 
     #[test]
@@ -530,5 +665,52 @@ mod tests {
                 .is_none()
         );
         refuser.join().expect("refuser");
+    }
+
+    #[test]
+    fn a_reply_in_frames_of_another_size_falls_back_to_iiod() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let daemon = thread::spawn(move || {
+            let (mut control, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(control.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("start");
+            control
+                .write_all(Reply::Streaming { frame_bytes: 8 }.line().as_bytes())
+                .expect("reply");
+        });
+        let at = Endpoint::parse(&format!("127.0.0.1:{port}"), 1).expect("endpoint");
+        assert!(
+            connect(&at, request(), BlockPool::default())
+                .expect("probe")
+                .is_none()
+        );
+        daemon.join().expect("daemon");
+    }
+
+    #[test]
+    fn an_endless_reply_falls_back_to_iiod() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let flooder = thread::spawn(move || {
+            let (mut control, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(control.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("start");
+            control
+                .write_all(&vec![b'x'; MAX_LINE_BYTES * 2])
+                .expect("flood");
+        });
+        let at = Endpoint::parse(&format!("127.0.0.1:{port}"), 1).expect("endpoint");
+        assert!(
+            connect(&at, request(), BlockPool::default())
+                .expect("probe")
+                .is_none(),
+            "an endless line is not a stream"
+        );
+        flooder.join().expect("flooder");
     }
 }

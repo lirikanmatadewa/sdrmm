@@ -5,15 +5,15 @@ use std::{
 
 use num_complex::Complex;
 use rtrb::{Consumer, Producer, RingBuffer};
-use sdrmm_channels::array_processor::{
-    ArrayBlock, ArrayCtx, ArrayProcessor, CalView, CorrectionView, Execution, LaneFormat, Pose,
-    ProcessorAction, ProcessorDescriptor, ProcessorFaults, ProcessorNeeds, ProcessorOutput,
-    ResetCause, Steer, TuningNeed, no_lane_format,
+use sdrmm_array::{
+    ArrayBlock, ArrayCtx, ArrayProcessor, CalView, CorrectionView, Descriptor, Execution,
+    LaneFormat, Native, Params, Pose, ProcessorAction, ProcessorFaults, ProcessorNeeds,
+    ProcessorOutput, Reading, ResetCause, Steer, TuningNeed, df::DfParams, no_gpu, no_lane_format,
 };
 use sdrmm_wire::{
-    ArrayGeometry, ArrayOrientation, ArrayTuningMode, Coherence, DecodedRecord, DecoderEvent,
-    DfParams, DfPeak, NO_CHANNEL, ProcessorGate, ProcessorParams, ProcessorReading,
-    processor::df::{DF_POINTS, MAX_DF_PEAKS},
+    ArrayGeometry, ArrayOrientation, ArrayTuningMode, Coherence, DecodedRecord, DfBearing, DfPeak,
+    DfReading, NO_CHANNEL, ProcessorGate, ProcessorPort, ProcessorType, processor::df::DF_POINTS,
+    processor::df::MAX_DF_PEAKS,
 };
 use tokio::sync::broadcast;
 
@@ -23,46 +23,101 @@ use crate::array::{LiveFrame, correct::CorrectionSet};
 pub(crate) const LANES: usize = 2;
 pub(crate) const RATE: f64 = 48_000.0;
 
-pub(crate) static TALKER: ProcessorDescriptor = ProcessorDescriptor {
-    type_id: "df",
-    name: "Talker",
-    min_lanes: 1,
-    max_lanes: 16,
-    lane_ports: &[],
-    steer_port: Some("steer"),
-    surface: None,
-    needs: |_| ProcessorNeeds::default(),
-    band: |_| None,
-    tuning: |_| TuningNeed::Any,
-    lane_format: no_lane_format,
-    execution: |_, _| Execution::Inline,
-    in_place: |_, _| true,
-};
+fn talker_kind() -> ProcessorType {
+    let mut kind: ProcessorType = serde_json::from_value(serde_json::json!({
+        "type_id": "df",
+        "name": "Talker",
+        "min_lanes": 1,
+        "max_lanes": 16,
+    }))
+    .expect("a bare type");
+    kind.ports = vec![ProcessorPort::Steer { note: None }];
+    kind
+}
 
-pub(crate) static BANDED: ProcessorDescriptor = ProcessorDescriptor {
-    needs: |_| ProcessorNeeds::TIME,
-    band: |_| Some((0.0, 1_000.0)),
-    ..TALKER
-};
+fn talker_native() -> Native {
+    Native {
+        kind: talker_kind(),
+        parse: |params| Err(format!("{} is built by the test", params.type_id)),
+        reading: || Some(Reading::new("df", DfReading::reserved())),
+        needs: |_| ProcessorNeeds::default(),
+        band: |_| None,
+        tuning: |_| TuningNeed::Any,
+        lane_format: no_lane_format,
+        execution: |_, _| Execution::Inline,
+        in_place: |_, _| true,
+        gpu: no_gpu,
+        event_bytes: 0,
+        enricher: None,
+        mission: None,
+        create: None,
+        dedicated: None,
+    }
+}
 
-pub(crate) static WIDE: ProcessorDescriptor = ProcessorDescriptor {
-    needs: |_| ProcessorNeeds::TIME,
-    ..TALKER
-};
+pub(crate) fn talker_descriptor() -> Descriptor {
+    Arc::new(talker_native())
+}
 
-pub(crate) static LANED: ProcessorDescriptor = ProcessorDescriptor {
-    lane_ports: &["out"],
-    lane_format: |_, ctx, _| LaneFormat {
-        center_hz: ctx.center_hz,
-        sample_rate: ctx.sample_rate,
-        capacity: HOST_BLOCK,
-    },
-    ..TALKER
-};
+pub(crate) fn banded() -> Descriptor {
+    Arc::new(Native {
+        needs: |_| ProcessorNeeds::TIME,
+        band: |_| Some((0.0, 1_000.0)),
+        ..talker_native()
+    })
+}
+
+pub(crate) fn wide() -> Descriptor {
+    Arc::new(Native {
+        needs: |_| ProcessorNeeds::TIME,
+        ..talker_native()
+    })
+}
+
+pub(crate) fn laned() -> Descriptor {
+    let mut kind = talker_kind();
+    kind.ports.push(ProcessorPort::Lane {
+        name: "out".to_owned(),
+        note: None,
+    });
+    Arc::new(Native {
+        kind,
+        lane_format: |_, ctx, _| LaneFormat {
+            center_hz: ctx.center_hz,
+            sample_rate: ctx.sample_rate,
+            capacity: HOST_BLOCK,
+        },
+        ..talker_native()
+    })
+}
+
+/// A laned talker whose lane holds far more than one block.
+pub(crate) fn deep_laned() -> Descriptor {
+    let mut kind = talker_kind();
+    kind.ports.push(ProcessorPort::Lane {
+        name: "out".to_owned(),
+        note: None,
+    });
+    Arc::new(Native {
+        kind,
+        lane_format: |_, ctx, _| LaneFormat {
+            center_hz: ctx.center_hz,
+            sample_rate: ctx.sample_rate,
+            capacity: 1 << 16,
+        },
+        ..talker_native()
+    })
+}
+
+/// The settings every talker runs on.
+pub(crate) fn talk_params() -> Params {
+    Params::new(DfParams::default())
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Heard {
     pub(crate) first_index: u64,
+    pub(crate) unix_ns: u64,
     pub(crate) len: usize,
     pub(crate) corrected: bool,
     pub(crate) gap_before: bool,
@@ -79,6 +134,7 @@ pub(crate) struct Talk {
     pub(crate) steer: Option<f64>,
     pub(crate) refuse_retune: bool,
     pub(crate) lanes: bool,
+    pub(crate) surface: bool,
 }
 
 pub(crate) struct Talker {
@@ -112,7 +168,7 @@ impl Talker {
 
     fn fill(&mut self, block: &ArrayBlock<'_>, out: &mut ProcessorOutput<'_>) {
         if self.talk.report
-            && let Some(ProcessorReading::Df(reading)) = out.report()
+            && let Some(reading) = out.report_as::<DfReading>()
         {
             reading.peaks.clear();
             for peak in 0..self.talk.peaks {
@@ -132,17 +188,20 @@ impl Talker {
             reading.likelihood.extend((0..DF_POINTS).map(|at| at as u8));
             reading.eigenvalues_db.clear();
             reading.eigenvalues_db.extend((0..16).map(|at| at as f32));
-            sdrmm_channels::array_processor::stamp_at(&mut reading.at, block.unix_ns);
+            sdrmm_array::stamp_at(&mut reading.at, block.unix_ns);
             out.publish_report();
         }
+        if self.talk.surface && out.surface().is_some() {
+            out.publish_surface();
+        }
         if self.talk.event
-            && let Some(DecoderEvent::Df(bearing)) = out.event()
+            && let Some(bearing) = out.bearing()
         {
             bearing.bearing_deg = 42.0;
             bearing.freq_hz = Some(433.92e6);
             bearing.node.clear();
             bearing.node.push_str("talker");
-            out.publish_event();
+            out.publish_bearing();
         }
         if self.talk.lanes
             && let (Some(mut lane), Some(samples)) = (out.lane(0), block.lanes.first())
@@ -161,15 +220,11 @@ impl Talker {
 }
 
 impl ArrayProcessor for Talker {
-    fn descriptor() -> &'static ProcessorDescriptor {
-        &TALKER
-    }
-
-    fn new(_ctx: &ArrayCtx<'_>, _params: &ProcessorParams) -> Result<Self, ChannelError> {
+    fn new(_ctx: &ArrayCtx<'_>, _params: &Params) -> Result<Self, ChannelError> {
         Err(ChannelError::Refused("built by the test"))
     }
 
-    fn apply(&mut self, _params: &ProcessorParams) -> Result<(), ChannelError> {
+    fn apply(&mut self, _params: &Params) -> Result<(), ChannelError> {
         Ok(())
     }
 
@@ -203,6 +258,7 @@ impl ArrayProcessor for Talker {
         }
         let _ = self.heard.push(Heard {
             first_index: block.first_index,
+            unix_ns: block.unix_ns,
             len: block.len(),
             corrected: block.corrected,
             gap_before: block.gap_before,
@@ -255,12 +311,7 @@ pub(crate) fn taps(anchor: u32) -> Taps {
     }
 }
 
-pub(crate) fn plan(
-    node: &str,
-    params: ProcessorParams,
-    sinks: &HostSinks,
-    lanes: usize,
-) -> HostPlan {
+pub(crate) fn plan(node: &str, params: Params, sinks: &HostSinks, lanes: usize) -> HostPlan {
     let geometry = ArrayGeometry::default();
     HostPlan {
         node: node.to_owned(),
@@ -276,7 +327,6 @@ pub(crate) fn plan(
         steer_in: SteerInput::None,
         steer_out: Arc::new(SteerMailbox::default()),
         stats: Arc::new(ProcessorStats::default()),
-        gpu: GpuUse::Off,
     }
 }
 
@@ -287,9 +337,9 @@ pub(crate) fn talker_host(
 ) -> (Box<ProcessorHost>, Consumer<Heard>) {
     let (talker, log) = Talker::new(talk);
     let host = ProcessorHost::with_processor(
-        plan(node, ProcessorParams::Df(DfParams::default()), sinks, LANES),
+        plan(node, talk_params(), sinks, LANES),
         &frame(LANES),
-        &TALKER,
+        talker_descriptor(),
         talker,
     )
     .expect("host");
@@ -389,7 +439,12 @@ fn processor_events_carry_their_origin_node() {
     assert_eq!(record.device_set, 7);
     assert_eq!(record.channel, NO_CHANNEL);
     assert_eq!(record.freq_hz, 433.92e6);
-    assert!(matches!(record.event, DecoderEvent::Df(bearing) if bearing.bearing_deg == 42.0));
+    assert!(
+        record
+            .event
+            .read::<DfBearing>()
+            .is_some_and(|bearing| bearing.bearing_deg == 42.0)
+    );
 }
 
 #[test]
@@ -418,6 +473,30 @@ fn a_full_report_pool_counts_dropped_reports() {
 }
 
 #[test]
+fn a_surface_a_processor_cannot_have_is_not_counted_as_a_lost_report() {
+    let taps = taps(0);
+    let (host, _log) = talker_host(
+        "df-surface",
+        Talk {
+            surface: true,
+            ..Talk::default()
+        },
+        &taps.sinks,
+    );
+    let stats = host.stats().clone();
+    let mut hosts = HostList::new();
+    assert!(hosts.add(host).is_ok());
+    for block in 0..3 {
+        run(&mut hosts, block * 256, &[Complex::new(0.1, 0.0); 256]);
+    }
+    assert_eq!(stats.dropped_surfaces.load(Ordering::Relaxed), 3);
+    assert_eq!(stats.dropped_reports.load(Ordering::Relaxed), 0);
+    let status = stats.status("df-surface", "df", None);
+    assert_eq!(status.dropped_surfaces, 3);
+    assert_eq!(status.dropped_reports, 0);
+}
+
+#[test]
 fn a_reading_past_the_wire_limit_is_truncated_and_counted() {
     let mut taps = taps(0);
     let extra = 3;
@@ -439,7 +518,7 @@ fn a_reading_past_the_wire_limit_is_truncated_and_counted() {
         panic!("a report");
     };
     assert_eq!(processor, "df-long");
-    let ProcessorReading::Df(reading) = reading.as_ref() else {
+    let Some(reading) = reading.get::<DfReading>() else {
         panic!("a df reading");
     };
     assert_eq!(reading.peaks.len(), usize::from(MAX_DF_PEAKS));
@@ -484,14 +563,9 @@ fn a_steer_from_a_batched_direction_finder_reaches_the_beamformer() {
         ..Talk::default()
     });
     let df = ProcessorHost::batched(
-        plan(
-            "df",
-            ProcessorParams::Df(DfParams::default()),
-            &taps.sinks,
-            LANES,
-        ),
+        plan("df", talk_params(), &taps.sinks, LANES),
         &frame(LANES),
-        &TALKER,
+        talker_descriptor(),
         talker,
         64,
     )
@@ -543,14 +617,9 @@ fn gates_follow_the_contract_order() {
     let taps = taps(0);
     let (talker, _log) = Talker::new(Talk::default());
     let host = ProcessorHost::with_processor(
-        plan(
-            "wide",
-            ProcessorParams::Df(DfParams::default()),
-            &taps.sinks,
-            LANES,
-        ),
+        plan("wide", talk_params(), &taps.sinks, LANES),
         &frame(LANES),
-        &WIDE,
+        wide(),
         talker,
     )
     .expect("host");
@@ -582,14 +651,9 @@ fn a_batched_host_hands_full_batches_to_its_worker() {
     let taps = taps(0);
     let (talker, mut log) = Talker::new(Talk::default());
     let mut host = ProcessorHost::batched(
-        plan(
-            "batch",
-            ProcessorParams::Df(DfParams::default()),
-            &taps.sinks,
-            LANES,
-        ),
+        plan("batch", talk_params(), &taps.sinks, LANES),
         &frame(LANES),
-        &TALKER,
+        talker_descriptor(),
         talker,
         1_000,
     )
@@ -619,20 +683,79 @@ fn a_batched_host_hands_full_batches_to_its_worker() {
 }
 
 #[test]
+fn a_batch_that_starts_inside_a_block_carries_its_own_time() {
+    const START_NS: u64 = 1_700_000_000_000_000_000;
+    const BLOCK_NS: u64 = 14_583_333;
+    let taps = taps(0);
+    let (talker, mut log) = Talker::new(Talk::default());
+    let mut host = ProcessorHost::batched(
+        plan("stamped", talk_params(), &taps.sinks, LANES),
+        &frame(LANES),
+        talker_descriptor(),
+        talker,
+        1_000,
+    )
+    .expect("host");
+    let samples = [Complex::new(0.2, 0.0); 700];
+    let identity = CorrectionSet::identity(LANES);
+    for block in 0..4u64 {
+        let lanes = [&samples[..], &samples[..]];
+        let block = ArrayBlock {
+            lanes: &lanes,
+            corrected: false,
+            correction: CorrectionView::identity(),
+            first_index: block * 700,
+            unix_ns: START_NS + block * BLOCK_NS,
+            generation: 0,
+            gap_before: false,
+            centers_hz: &[100e6, 100e6],
+            cal: CalView::default(),
+            pose: Pose::default(),
+        };
+        host.process(&block, &open(), &identity);
+    }
+    let first = wait_for(|| log.pop().ok());
+    let second = wait_for(|| log.pop().ok());
+    assert_eq!(first.unix_ns, START_NS);
+    assert_eq!(second.first_index, 1_000);
+    assert_eq!(second.unix_ns, START_NS + BLOCK_NS + 6_250_000);
+}
+
+#[test]
+fn a_batched_host_hands_swapped_and_refused_sinks_back() {
+    let taps = taps(0);
+    let (sink, _ring) = VirtualLaneSink::detached(1 << 16);
+    let (talker, _log) = Talker::new(Talk {
+        lanes: true,
+        ..Talk::default()
+    });
+    let mut host = ProcessorHost::batched(
+        laned_plan("laned-swap", &taps.sinks, sink),
+        &frame(LANES),
+        laned(),
+        talker,
+        100,
+    )
+    .expect("host");
+    let (fresh, _fresh_ring) = VirtualLaneSink::detached(1 << 16);
+    assert!(host.set_sink(0, fresh).is_none());
+    let _previous = wait_for(|| host.returned_sink());
+    let (stray, _stray_ring) = VirtualLaneSink::detached(1 << 16);
+    assert!(host.set_sink(usize::MAX, stray).is_none());
+    let _unused = wait_for(|| host.returned_sink());
+    assert_eq!(host.stats().refused.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn a_busy_worker_drops_the_batch_and_counts_it() {
     let taps = taps(0);
     let pause = Arc::new(Mutex::new(()));
     let (talker, _log) = Talker::paused(Talk::default(), pause.clone());
     let held = pause.lock().unwrap_or_else(PoisonError::into_inner);
     let mut host = ProcessorHost::batched(
-        plan(
-            "busy",
-            ProcessorParams::Df(DfParams::default()),
-            &taps.sinks,
-            LANES,
-        ),
+        plan("busy", talk_params(), &taps.sinks, LANES),
         &frame(LANES),
-        &TALKER,
+        talker_descriptor(),
         talker,
         100,
     )
@@ -666,7 +789,7 @@ fn a_passive_radar_host_refuses_a_plan_its_capture_cannot_hold() {
     let built = ProcessorHost::build(
         plan(
             "radar",
-            ProcessorParams::PassiveRadar(sdrmm_wire::PassiveRadarParams::default()),
+            Params::new(sdrmm_array::passive_radar::PassiveRadarParams::default()),
             &taps.sinks,
             LANES,
         ),
@@ -682,7 +805,7 @@ fn a_passive_radar_host_refuses_a_plan_its_capture_cannot_hold() {
 }
 
 fn laned_plan(node: &str, sinks: &HostSinks, sink: VirtualLaneSink) -> HostPlan {
-    let mut plan = plan(node, ProcessorParams::Df(DfParams::default()), sinks, LANES);
+    let mut plan = plan(node, talk_params(), sinks, LANES);
     plan.sinks = vec![Some(sink)];
     plan
 }
@@ -720,7 +843,7 @@ fn a_lane_output_steps_over_a_jump_in_the_array_index() {
     let mut host = ProcessorHost::with_processor(
         laned_plan("laned", &taps.sinks, sink),
         &frame(LANES),
-        &LANED,
+        laned(),
         talker,
     )
     .expect("host");
@@ -750,7 +873,7 @@ fn a_batch_the_worker_had_no_room_for_is_skipped_on_its_lane() {
     let mut host = ProcessorHost::batched(
         laned_plan("laned-busy", &taps.sinks, sink),
         &frame(LANES),
-        &LANED,
+        laned(),
         talker,
         100,
     )

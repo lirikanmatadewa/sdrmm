@@ -1,5 +1,5 @@
 use sdrmm_device::DeviceRegistry;
-use sdrmm_wire::{ChannelParams, ChannelSettings, DvMode, Squelch, VoiceCall};
+use sdrmm_wire::{ChannelParams, ChannelSettings, Squelch, VoiceCall};
 
 use super::*;
 
@@ -34,7 +34,7 @@ fn record(kind: DvFrameKind, slot: u8) -> DecodedRecord {
         channel: 2,
         at: "2026-08-14T10:00:00Z".to_owned(),
         freq_hz: 451_125_000.0,
-        event: DecoderEvent::Dv(DvFrame {
+        event: DecoderEvent::of(&DvFrame {
             kind,
             slot: Some(slot),
             color_code: Some(3),
@@ -42,7 +42,7 @@ fn record(kind: DvFrameKind, slot: u8) -> DecodedRecord {
             destination: Some(91),
             group_call: Some(true),
             encrypted: Some(false),
-            ..DvFrame::default()
+            ..DvFrame::new("DMR", kind)
         }),
         view: None,
     }
@@ -66,10 +66,7 @@ fn silence(frames: usize) -> PcmBlock {
 
 fn completed(decoded: &mut tokio::sync::broadcast::Receiver<DecodedRecord>) -> Vec<VoiceCall> {
     std::iter::from_fn(|| decoded.try_recv().ok())
-        .filter_map(|record| match record.event {
-            DecoderEvent::Call(call) => Some(call),
-            _ => None,
-        })
+        .filter_map(|record| record.event.read::<VoiceCall>())
         .collect()
 }
 
@@ -97,6 +94,7 @@ fn analog() -> Analog {
                 squelch: Squelch::Manual { level_db: -80.0 },
                 params: ChannelParams::default_for("am").expect("am"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .expect("add channel");
@@ -146,8 +144,34 @@ fn a_conventional_transmission_completes_one_call() {
     let announced = completed(&mut decoded);
     assert_eq!(announced.len(), 1);
     assert_eq!(announced[0].node, "dmr");
-    assert_eq!(announced[0].mode, "dmr");
+    assert_eq!(announced[0].mode, "DMR");
     assert_eq!(calls.list().len(), 1);
+}
+
+#[test]
+fn a_call_to_a_named_talkgroup_carries_its_name() {
+    let engine = Engine::with_registry(DeviceRegistry::new(), None);
+    let mut decoded = engine.subscribe_decoded();
+    let mut tracker = Tracker::new(Arc::new(Calls::default()), Arc::downgrade(&engine));
+    tracker.rebind(framed("dmr"));
+    tracker.rename(HashMap::from([(
+        "dmr".to_owned(),
+        sdrmm_wire::TrunkTalkgroups {
+            names: vec![sdrmm_wire::TalkgroupName {
+                id: 91,
+                name: "Fire Dispatch".to_owned(),
+            }],
+            ..sdrmm_wire::TrunkTalkgroups::default()
+        },
+    )]));
+    tracker.record(&record(DvFrameKind::Header, 1));
+    tracker.record(&record(DvFrameKind::Terminator, 1));
+
+    let announced = completed(&mut decoded);
+    assert_eq!(
+        announced[0].talkgroup_name.as_deref(),
+        Some("Fire Dispatch")
+    );
 }
 
 #[test]
@@ -212,7 +236,7 @@ fn a_partial_link_control_does_not_split_a_call() {
         slot: Some(1),
         source: Some(1001),
         destination: Some(91),
-        ..DvFrame::new(DvMode::Dmr, DvFrameKind::Voice)
+        ..DvFrame::new("DMR", DvFrameKind::Voice)
     };
     let partial = DvFrame {
         source: None,
@@ -294,6 +318,25 @@ fn a_call_at_the_length_limit_continues_in_a_new_call() {
 }
 
 #[test]
+fn a_retune_ends_the_open_call_and_the_next_one_starts_on_the_new_frequency() {
+    let mut analog = analog();
+    let mut decoded = analog.engine.subscribe_decoded();
+    analog.tracker.follow_tuning(&analog.engine.snapshot());
+    analog.feed(&samples(100 * MS));
+    analog
+        .engine
+        .tune_channel(analog.device_set, analog.channel, 144_200_000.0)
+        .expect("retune");
+    analog.tracker.follow_tuning(&analog.engine.snapshot());
+    analog.feed(&samples(100 * MS));
+    analog.feed(&silence(SQUELCH_HOLD_FRAMES));
+
+    let calls = completed(&mut decoded);
+    let heard: Vec<f64> = calls.iter().map(|call| call.freq_hz).collect();
+    assert_eq!(heard, [144_100_000.0, 144_200_000.0]);
+}
+
+#[test]
 fn unbinding_a_channel_completes_its_open_call() {
     let mut analog = analog();
     let mut decoded = analog.engine.subscribe_decoded();
@@ -302,4 +345,89 @@ fn unbinding_a_channel_completes_its_open_call() {
 
     assert_eq!(completed(&mut decoded).len(), 1);
     assert_eq!(analog.tracker.active(), 0);
+}
+
+fn trunk_with_follower(destination: Option<u32>) -> Vec<TrunkSystemStatus> {
+    vec![TrunkSystemStatus {
+        node: "dmr".to_owned(),
+        followers: vec![sdrmm_wire::TrunkFollower {
+            device_set: 1,
+            channel: 2,
+            slot: Some(1),
+            freq_hz: 451_125_000,
+            destination,
+            source: Some(4001),
+            group_call: Some(true),
+            ..sdrmm_wire::TrunkFollower::default()
+        }],
+        ..TrunkSystemStatus::default()
+    }]
+}
+
+fn anonymous_voice(slot: u8) -> DvFrame {
+    DvFrame {
+        slot: Some(slot),
+        ..DvFrame::new("DMR", DvFrameKind::Voice)
+    }
+}
+
+#[test]
+fn a_late_entry_takes_the_call_its_channel_was_granted_to() {
+    let record = record(DvFrameKind::Voice, 1);
+    let named = granted(
+        &trunk_with_follower(Some(91)),
+        "dmr",
+        &record,
+        &anonymous_voice(1),
+    )
+    .expect("named by the grant");
+    assert_eq!(named.destination, Some(91));
+    assert_eq!(named.source, Some(4001));
+    assert_eq!(named.group_call, Some(true));
+}
+
+#[test]
+fn a_grant_never_renames_a_frame_that_names_itself_or_another_slot() {
+    let record = record(DvFrameKind::Voice, 1);
+    let systems = trunk_with_follower(Some(91));
+    let named = DvFrame {
+        destination: Some(77),
+        ..anonymous_voice(1)
+    };
+    assert!(granted(&systems, "dmr", &record, &named).is_none());
+    assert!(granted(&systems, "dmr", &record, &anonymous_voice(2)).is_none());
+    assert!(granted(&systems, "other", &record, &anonymous_voice(1)).is_none());
+    assert!(
+        granted(
+            &trunk_with_follower(None),
+            "dmr",
+            &record,
+            &anonymous_voice(1)
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn a_key_and_alias_heard_mid_call_stay_with_the_call() {
+    let mut current = DvFrame {
+        slot: Some(1),
+        destination: Some(91),
+        ..DvFrame::new("DMR", DvFrameKind::Header)
+    };
+    merge_frame(
+        &mut current,
+        &DvFrame {
+            encrypted: Some(true),
+            algorithm_id: Some(0x21),
+            key_id: Some(0x1A),
+            talker_alias: Some("Engine 7".to_owned()),
+            ..DvFrame::new("DMR", DvFrameKind::Voice)
+        },
+    );
+    merge_frame(&mut current, &DvFrame::new("DMR", DvFrameKind::Voice));
+    assert_eq!(current.encrypted, Some(true));
+    assert_eq!(current.algorithm_id, Some(0x21));
+    assert_eq!(current.key_id, Some(0x1A));
+    assert_eq!(current.talker_alias.as_deref(), Some("Engine 7"));
 }

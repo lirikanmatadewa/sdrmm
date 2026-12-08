@@ -1,25 +1,26 @@
 use std::{collections::HashMap, time::Duration};
 
-use axum::extract::ws::Message;
 use sdrmm_wire::{
-    FusionGridOwned, RangeDopplerOwned, ServerEvent, SpatialSpectrumOwned, StreamKind, SurfaceFit,
-    SurfaceFrame, SurfaceRefusal, VisibilityOwned,
+    FrameError, FusionGridOwned, RangeDopplerOwned, ServerEvent, SpatialSpectrumOwned, StreamKind,
+    SurfaceFit, SurfaceFrame, SurfaceRefusal, VisibilityOwned,
 };
 use tokio::{
     sync::broadcast::{self, error::RecvError},
-    task::JoinHandle,
     time::Instant,
 };
 
 use super::{Outbox, Session, text_event};
-use crate::surfaces::SurfaceItem;
+use crate::{
+    supervise::{self, Owned},
+    surfaces::SurfaceItem,
+};
 
 const SKIPS_TOLD_EVERY: Duration = Duration::from_secs(5);
 
 struct Watching {
     stream_id: u16,
     kind: StreamKind,
-    task: JoinHandle<()>,
+    task: Owned<()>,
 }
 
 #[derive(Default)]
@@ -37,15 +38,7 @@ impl Surfaces {
 
     fn remove(&mut self, node: &str) -> Option<(u16, StreamKind)> {
         let watching = self.streams.remove(node)?;
-        let ended = watching.task.is_finished();
-        watching.task.abort();
-        (!ended).then_some((watching.stream_id, watching.kind))
-    }
-
-    pub(super) fn abort(self) {
-        for watching in self.streams.into_values() {
-            watching.task.abort();
-        }
+        (!watching.task.is_finished()).then_some((watching.stream_id, watching.kind))
     }
 }
 
@@ -57,18 +50,14 @@ pub(super) struct SurfaceStream {
 }
 
 impl Session {
-    pub(super) async fn subscribe_surface(&mut self, node: String, fit: Option<SurfaceFit>) {
-        if let Err(reason) = self.start_surface(&node, fit).await {
+    pub(super) fn subscribe_surface(&mut self, node: String, fit: Option<SurfaceFit>) {
+        if let Err(reason) = self.start_surface(&node, fit) {
             let refused = ServerEvent::SurfaceRefused { node, reason };
-            let _ = self.out.send(text_event(&refused)).await;
+            let _ = self.out.send(text_event(&refused));
         }
     }
 
-    async fn start_surface(
-        &mut self,
-        node: &str,
-        fit: Option<SurfaceFit>,
-    ) -> Result<(), SurfaceRefusal> {
+    fn start_surface(&mut self, node: &str, fit: Option<SurfaceFit>) -> Result<(), SurfaceRefusal> {
         if fit.is_some_and(|fit| fit.cols == 0 || fit.rows == 0) {
             return Err(SurfaceRefusal::FitNotPositive);
         }
@@ -77,14 +66,14 @@ impl Session {
             .surfaces
             .subscribe(node)
             .ok_or(SurfaceRefusal::NoSurface)?;
-        self.unsubscribe_surface(node).await;
+        self.unsubscribe_surface(node);
         let stream_id = self.media_stream_id().ok_or(SurfaceRefusal::NoStreamIds)?;
         let started = ServerEvent::SurfaceStreamStarted {
             stream_id,
             node: node.to_owned(),
             kind,
         };
-        let _ = self.out.send(text_event(&started)).await;
+        let _ = self.out.send(text_event(&started));
         let stream = SurfaceStream {
             stream_id,
             kind,
@@ -102,10 +91,10 @@ impl Session {
         Ok(())
     }
 
-    pub(super) async fn unsubscribe_surface(&mut self, node: &str) {
+    pub(super) fn unsubscribe_surface(&mut self, node: &str) {
         if let Some((stream_id, kind)) = self.surfaces.remove(node) {
             let stopped = ServerEvent::StreamStopped { stream_id, kind };
-            let _ = self.out.send(text_event(&stopped)).await;
+            let _ = self.out.send(text_event(&stopped));
         }
     }
 }
@@ -133,8 +122,8 @@ pub(super) fn spawn(
     stream: SurfaceStream,
     frames: broadcast::Receiver<SurfaceItem>,
     out: Outbox,
-) -> JoinHandle<()> {
-    tokio::spawn(forward(stream, frames, out))
+) -> Owned<()> {
+    supervise::spawn("surface stream", forward(stream, frames, out))
 }
 
 async fn forward(stream: SurfaceStream, mut frames: broadcast::Receiver<SurfaceItem>, out: Outbox) {
@@ -143,7 +132,7 @@ async fn forward(stream: SurfaceStream, mut frames: broadcast::Receiver<SurfaceI
         match frames.recv().await {
             Ok((_, frame)) => {
                 let bytes = encode(&frame, stream.stream_id, stream.fit);
-                if out.send(Message::Binary(bytes.into())).await.is_err() {
+                if out.send_frame(bytes).is_err() {
                     break;
                 }
             }
@@ -155,7 +144,7 @@ async fn forward(stream: SurfaceStream, mut frames: broadcast::Receiver<SurfaceI
                 let told = ServerEvent::Error {
                     message: format!("surface frames skipped: {total}"),
                 };
-                if out.send(text_event(&told)).await.is_err() {
+                if out.send(text_event(&told)).is_err() {
                     break;
                 }
             }
@@ -164,14 +153,18 @@ async fn forward(stream: SurfaceStream, mut frames: broadcast::Receiver<SurfaceI
                     stream_id: stream.stream_id,
                     kind: stream.kind,
                 };
-                let _ = out.send(text_event(&stopped)).await;
+                let _ = out.send(text_event(&stopped));
                 break;
             }
         }
     }
 }
 
-pub(super) fn encode(frame: &SurfaceFrame, stream_id: u16, fit: Option<SurfaceFit>) -> Vec<u8> {
+pub(super) fn encode(
+    frame: &SurfaceFrame,
+    stream_id: u16,
+    fit: Option<SurfaceFit>,
+) -> Result<Vec<u8>, FrameError> {
     match fit.and_then(|fit| fitted(frame, fit)) {
         Some(pooled) => pooled.encode(stream_id),
         None => frame.encode(stream_id),
@@ -393,7 +386,7 @@ fn pool_strongest(amplitude: &[u8], phase: &[u8], rows: Axis, cols: Axis) -> (Ve
     }
     strongest
         .into_iter()
-        .map(|pair| pair.unwrap_or_default())
+        .map(std::option::Option::unwrap_or_default)
         .unzip()
 }
 

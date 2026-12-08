@@ -1,6 +1,6 @@
 use num_complex::Complex;
 use rtrb::Consumer;
-use sdrmm_channels::array_processor::MAX_LANES;
+use sdrmm_array::MAX_LANES;
 use sdrmm_wire::{ArrayCalSource, CalSourceKind, ProcessorGate};
 
 use super::{correct::CorrectionSet, window::Windows};
@@ -111,6 +111,8 @@ pub(crate) struct CalQuality {
 
 pub(crate) struct Solution {
     pub(crate) id: u32,
+    /// The aggregator generation the capture was taken in; `None` when no capture backs it.
+    pub(crate) generation: Option<u32>,
     pub(crate) offsets: Option<[i64; MAX_LANES]>,
     pub(crate) correction: Option<Box<CorrectionSet>>,
     pub(crate) outcome: Result<SolveSummary, SolveFailure>,

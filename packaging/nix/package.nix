@@ -2,31 +2,23 @@
   lib,
   stdenv,
   rustPlatform,
-  fetchPnpmDeps,
-  pnpmConfigHook,
-  pnpm,
-  nodejs_26,
+  alsa-lib,
+  aws-lc,
   pkg-config,
   cmake,
   copyDesktopItems,
   makeDesktopItem,
+  ninja,
+  runCommand,
   wrapGAppsHook3,
-  cairo,
-  gdk-pixbuf,
-  glib,
+  cef-binary,
   gtk3,
-  libayatana-appindicator,
   libGL,
   libopus,
   ffmpeg,
-  librsvg,
-  libsoup_3,
-  openssl,
-  pango,
   soapysdr,
+  sqlite,
   vulkan-loader,
-  webkitgtk_4_1,
-  xdotool,
   soapyPlugins ? [ ],
   sdrplayApi ? null,
 }:
@@ -36,71 +28,106 @@ let
     libGL
     vulkan-loader
   ]
+  ++ lib.optional stdenv.hostPlatform.isLinux alsa-lib
   ++ lib.optional (sdrplayApi != null) sdrplayApi;
+
+  # The Chromium build `cef-dll-sys` in Cargo.lock was generated for. Nix has no network in the
+  # sandbox, so the archive is pinned here by the SHA-1 the CEF index publishes.
+  cefVersion = "158.0.6";
+  cefRevision = "23f1736";
+  chromiumVersion = "158.0.8127.89";
+  cefArchive = {
+    x86_64-linux = {
+      platform = "linux64";
+      hash = "sha1-7FWNa0GNXjHI7mMPU8OYMSjRy+A=";
+    };
+    aarch64-linux = {
+      platform = "linuxarm64";
+      hash = "sha1-uilp/suxzTBfXz1TLuYucD6DyM4=";
+    };
+  };
+  # CEF 156 ships no libEGL.so or libGLESv2.so on Linux, which nixpkgs still patches.
+  cef =
+    (cef-binary.override {
+      version = cefVersion;
+      inherit chromiumVersion;
+      gitRevision = cefRevision;
+      srcHashes = lib.mapAttrs (_: archive: archive.hash) cefArchive;
+    }).overrideAttrs
+      (old: {
+        installPhase = lib.concatLines (
+          lib.filter (line: !lib.hasInfix "/libEGL.so" line && !lib.hasInfix "/libGLESv2.so" line) (
+            lib.splitString "\n" old.installPhase
+          )
+        );
+      });
+  archive = cefArchive.${stdenv.hostPlatform.system};
+  # The layout `cef-dll-sys` reads from CEF_PATH: the runtime beside the SDK.
+  cefDir = runCommand "sdrmm-cef-${cefVersion}" { } ''
+    mkdir -p $out
+    ln -s ${cef}/Release/* ${cef}/Resources/* $out/
+    ln -s ${cef}/{CMakeLists.txt,cmake,include,libcef_dll,CREDITS.html} $out/
+    cat > $out/archive.json <<EOF
+    {"type":"minimal","name":"cef_binary_${cefVersion}+g${cefRevision}+chromium-${chromiumVersion}_${archive.platform}_minimal.tar.bz2","sha1":""}
+    EOF
+  '';
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "sdrmm-desktop";
   version = (builtins.fromTOML (builtins.readFile ../../Cargo.toml)).workspace.package.version;
 
-  src = lib.cleanSource ../..;
+  src = lib.cleanSourceWith {
+    src = lib.cleanSource ../..;
+    filter =
+      path: type:
+      !builtins.elem (baseNameOf path) [
+        "target"
+        ".cef"
+        "node_modules"
+      ];
+  };
 
   cargoLock = {
     lockFile = ../../Cargo.lock;
-    outputHashes = {
-      # git rev 096c805278faa0a904de7d98066bf4cf395cb6c2
-      "xng-acars-0.21.0" = "sha256-O/+eP1Eyx5PGrP7+YGJmOIRFFwF2t9HOWtag5z1lUWM=";
-    };
+    allowBuiltinFetchGit = true;
   };
-
-  pnpmDeps = fetchPnpmDeps {
-    inherit (finalAttrs) pname version src;
-    inherit pnpm;
-    sourceRoot = "${finalAttrs.src.name}/web";
-    fetcherVersion = 4;
-    # web/pnpm-lock.yaml sha256:9adfd09fc38885074ca79da9513aa9b640da0faa683f7c011872600874eec769
-    hash =
-      {
-        aarch64-linux = "sha256-wgZEELC/UL3KfFdiIHMl19UmtOWrTSaOiwNOklL/sJY=";
-        x86_64-linux = "sha256-MMmC+DihKSdmq5ZnxZlcXLNc3aJBBDhxtQur1R+8kBo=";
-      }
-      .${stdenv.hostPlatform.system};
-  };
-  pnpmRoot = "web";
 
   nativeBuildInputs = [
     cmake
+    ninja
     rustPlatform.bindgenHook
     copyDesktopItems
-    nodejs_26
     pkg-config
-    pnpm
-    pnpmConfigHook
     wrapGAppsHook3
   ];
 
+  # cmake and ninja build CEF's wrapper from cargo, not as the package's own build system.
+  dontUseCmakeConfigure = true;
+  dontUseNinjaBuild = true;
+  dontUseNinjaInstall = true;
+  dontUseNinjaCheck = true;
+
+  env.CEF_PATH = cefDir;
+
   buildInputs = [
-    cairo
-    gdk-pixbuf
-    glib
+    aws-lc
     gtk3
-    libayatana-appindicator
     libopus
     (ffmpeg.override {
       withGPL = false;
       withVersion3 = false;
       withFdkAac = true;
     })
-    librsvg
-    libsoup_3
-    openssl
-    pango
-    webkitgtk_4_1
-    xdotool
+    sqlite
   ];
 
+  # Nix fetches nothing without a pinned hash, so the web bundle comes prebuilt: the release
+  # source tarball carries it, and a checkout needs `pnpm --dir web build` first.
   preBuild = ''
-    find web/node_modules -path '*/.bin/*' -type f -exec sed -i 's/command -p /command /g' {} +
-    pnpm --dir web build
+    test -f web/dist/index.html || {
+      echo "web/dist is missing: build from the release source tarball, or run 'pnpm --dir web build' first" >&2
+      exit 1
+    }
   '';
 
   cargoBuildFlags = [
@@ -112,7 +139,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   desktopItems = [
     (makeDesktopItem {
       name = "sdrmm-desktop";
-      desktopName = "SDR--";
+      desktopName = "SDRmm";
       comment = "Software-defined radio receiver";
       exec = "sdrmm-desktop";
       icon = "dev.newspicel.sdrmm";
@@ -123,7 +150,17 @@ rustPlatform.buildRustPackage (finalAttrs: {
     })
   ];
 
+  # Chromium runs from beside the helper in lib/sdrmm-app, which the launcher's rpath names.
   postInstall = ''
+    runtime="$out/lib/sdrmm-app"
+    mkdir -p "$runtime"
+    mv "$out/bin/sdrmm-desktop-helper" "$runtime/"
+    for file in ${cef}/Release/* ${cef}/Resources/*; do
+      case "$(basename "$file")" in
+        chrome-sandbox | *.a) ;;
+        *) ln -s "$file" "$runtime/" ;;
+      esac
+    done
     install -Dm644 apps/desktop/icons/128x128.png \
       "$out/share/icons/hicolor/128x128/apps/dev.newspicel.sdrmm.png"
     install -Dm644 apps/desktop/icons/128x128@2x.png \
@@ -138,7 +175,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
       --set-default SDRMM_SOAPY_LIBRARY "${soapysdr}/lib/libSoapySDR${stdenv.hostPlatform.extensions.sharedLibrary}"
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibraries}"
     )
-  '' + lib.optionalString (soapyPlugins != [ ]) ''
+  ''
+  + lib.optionalString (soapyPlugins != [ ]) ''
     gappsWrapperArgs+=(
       --prefix SOAPY_SDR_PLUGIN_PATH : "${lib.makeSearchPath soapysdr.searchPath soapyPlugins}"
     )

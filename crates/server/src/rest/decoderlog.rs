@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    ApiError, AppError, AppState, DecoderLogEntry, DecoderLogGroupsResponse, DecoderLogQuery,
+    DecoderLogResponse, DeletedCount, ExportFormat, IntoResponse, Json, LogGroupKey, Path, Query,
+    Response, State, StateScope, header,
+};
+use crate::event_output::{csv::field, text};
 
 #[utoipa::path(
     get, path = "/api/decoderlog",
@@ -17,11 +22,13 @@ pub(super) async fn list_decoder_log(
     State(state): State<AppState>,
     Query(filter): Query<DecoderLogQuery>,
 ) -> Result<Json<DecoderLogResponse>, AppError> {
-    let store = state.store.clone();
-    let sink = filter.sink.clone();
-    let (mut entries, total) =
-        tokio::task::spawn_blocking(move || store.query_decoder_log(&filter)).await??;
-    present(&state, sink.as_deref(), &mut entries);
+    let app = state.clone();
+    let (entries, total) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+        let (mut entries, total) = app.store.query_decoder_log(&filter)?;
+        present(&app, filter.sink.as_deref(), &mut entries);
+        Ok((entries, total))
+    })
+    .await??;
     Ok(Json(DecoderLogResponse {
         entries,
         total,
@@ -90,6 +97,7 @@ pub(super) async fn clear_decoder_log(
             content(
                 (String = "text/csv"),
                 (Vec<DecoderLogEntry> = "application/json"),
+                (String = "text/plain"),
             ),
         ),
         (status = 400, description = "Unknown format or malformed filter", body = ApiError),
@@ -100,20 +108,16 @@ pub(super) async fn export_decoder_log(
     Path(format): Path<ExportFormat>,
     Query(filter): Query<DecoderLogQuery>,
 ) -> Result<Response, AppError> {
-    let store = state.store.clone();
-    let sink = filter.sink.clone();
-    let mut entries =
-        tokio::task::spawn_blocking(move || store.export_decoder_log(&filter)).await??;
-    present(&state, sink.as_deref(), &mut entries);
-    let (content_type, body) = match format {
-        ExportFormat::Csv => ("text/csv; charset=utf-8", csv_export(&entries)),
-        ExportFormat::Json => ("application/json", serde_json::to_string(&entries)),
-    };
-    let body = body
-        .map_err(|err| AppError::internal(format!("serializing the decoder-log export: {err}")))?;
+    let (content_type, body) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+        let mut entries = state.store.export_decoder_log(&filter)?;
+        present(&state, filter.sink.as_deref(), &mut entries);
+        encode(format, &entries)
+    })
+    .await??;
     let extension = match format {
         ExportFormat::Csv => "csv",
         ExportFormat::Json => "json",
+        ExportFormat::Txt => "txt",
     };
     let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
     Ok((
@@ -127,6 +131,20 @@ pub(super) async fn export_decoder_log(
         body,
     )
         .into_response())
+}
+
+fn encode(
+    format: ExportFormat,
+    entries: &[DecoderLogEntry],
+) -> Result<(&'static str, String), AppError> {
+    let (content_type, body) = match format {
+        ExportFormat::Csv => ("text/csv; charset=utf-8", csv_export(entries)),
+        ExportFormat::Json => ("application/json", serde_json::to_string(entries)),
+        ExportFormat::Txt => ("text/plain; charset=utf-8", Ok(text_export(entries))),
+    };
+    let body = body
+        .map_err(|err| AppError::internal(format!("serializing the decoder-log export: {err}")))?;
+    Ok((content_type, body))
 }
 
 fn present(state: &AppState, sink: Option<&str>, entries: &mut [DecoderLogEntry]) {
@@ -153,30 +171,37 @@ pub(super) fn csv_export(entries: &[DecoderLogEntry]) -> Result<String, serde_js
     let mut out = String::from("at,device_set,channel,kind,freq_hz,station,summary,event\r\n");
     for entry in entries {
         let event = serde_json::to_string(&entry.event)?;
-        out.push_str(&csv_field(&entry.at));
+        out.push_str(&field(&entry.at));
         out.push(',');
         out.push_str(&entry.device_set.to_string());
         out.push(',');
         out.push_str(&entry.channel.to_string());
         out.push(',');
-        out.push_str(&csv_field(&entry.kind));
+        out.push_str(&field(&entry.kind));
         out.push(',');
         out.push_str(&entry.freq_hz.to_string());
         out.push(',');
-        out.push_str(&csv_field(entry.station.as_deref().unwrap_or_default()));
+        out.push_str(&field(entry.station.as_deref().unwrap_or_default()));
         out.push(',');
-        out.push_str(&csv_field(&entry.summary));
+        out.push_str(&field(&entry.summary));
         out.push(',');
-        out.push_str(&csv_field(&event));
+        out.push_str(&field(&event));
         out.push_str("\r\n");
     }
     Ok(out)
 }
 
-pub(super) fn csv_field(value: &str) -> String {
-    if value.contains(['"', ',', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
+pub(super) fn text_export(entries: &[DecoderLogEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            text::line(
+                &entry.at,
+                &entry.kind,
+                entry.freq_hz,
+                entry.station.as_deref(),
+                &entry.summary,
+            )
+        })
+        .collect()
 }

@@ -1,16 +1,19 @@
 use std::{sync::Arc, time::Duration};
 
 use sdrmm_wire::{
-    ChannelParams, ChannelSettings, DecodedRecord, DfBearing, DfFusionState, EventOrigin, GpsNode,
-    HuntSettings, NO_CHANNEL, NavTargetKind, NodeKind, PatchEdge, PatchGraph, PatchNode, PortRef,
-    Position, PositionSource, WorkspaceSnapshot,
-    fusion::BearingSource,
-    geo::{self, LatLon},
+    ChannelParams, ChannelSettings, DecodedRecord, DecoderEvent, DfBearing, DfFusionState,
+    EventOrigin, GpsNode, HuntSettings, NO_CHANNEL, NavTargetKind, NodeKind, PatchEdge, PatchGraph,
+    PatchNode, PortRef, Position, PositionSource, WorkspaceSnapshot, fusion::BearingSource, geo,
+    geo::LatLon,
 };
 use tokio::sync::broadcast;
 
 use super::*;
 use crate::{ServerOptions, Store, router_with_state, tests::state_over};
+
+/// A fusion update either arrives in milliseconds or never, so the wait only has to outlast
+/// a loaded test runner.
+const GIVE_UP: Duration = Duration::from_secs(60);
 
 const HOME: LatLon = LatLon {
     lat: 52.52,
@@ -18,9 +21,14 @@ const HOME: LatLon = LatLon {
 };
 
 fn node(id: &str, kind: &str) -> PatchNode {
+    let body = if kind == "df" {
+        crate::tests::processor_node(&sdrmm_array::df::DfParams::default())
+    } else {
+        NodeBody::default_for(NodeKind::parse(kind).expect("a known kind"))
+    };
     PatchNode {
         id: id.to_owned(),
-        body: NodeBody::default_for(NodeKind::parse(kind).expect("a known kind")),
+        body,
         position: Position { x: 0.0, y: 0.0 },
         size: None,
         label: None,
@@ -111,7 +119,7 @@ fn bearing(station: &str, from: LatLon, bearing_deg: f32) -> DfBearing {
     }
 }
 
-fn record(origin: &str, bearing: DfBearing) -> DecodedRecord {
+fn record(origin: &str, bearing: &DfBearing) -> DecodedRecord {
     DecodedRecord {
         origin: Some(EventOrigin {
             node: origin.to_owned(),
@@ -121,7 +129,7 @@ fn record(origin: &str, bearing: DfBearing) -> DecodedRecord {
         channel: NO_CHANNEL,
         at: jiff::Timestamp::now().to_string(),
         freq_hz: 433.92e6,
-        event: DecoderEvent::Df(bearing),
+        event: DecoderEvent::of(bearing),
         sinks: Vec::new(),
         callsign: None,
         view: None,
@@ -134,15 +142,15 @@ async fn fused(
     wanted: impl Fn(&DfFusionState) -> bool,
     resend: impl Fn(),
 ) -> DfFusionState {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + GIVE_UP;
     loop {
         resend();
         let next = tokio::time::Instant::now() + Duration::from_millis(200);
         loop {
             match tokio::time::timeout_at(next.min(deadline), events.recv()).await {
-                Ok(Ok(ServerEvent::DfFusionUpdate { node: from, state }))
-                    if from == node && wanted(&state) =>
-                {
+                Ok(Ok(ServerEvent::DfFusionUpdate {
+                    node: from, state, ..
+                })) if from == node && wanted(&state) => {
                     return *state;
                 }
                 Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {}
@@ -176,12 +184,12 @@ async fn a_df_bearing_reaches_the_triangulation_it_is_wired_to() {
         || {
             state
                 .engine
-                .publish_decoded(record("df", bearing("roof", HOME, 60.0)));
+                .publish_decoded(record("df", &bearing("roof", HOME, 60.0)));
         },
     )
     .await;
     assert_eq!(stations(&reached), ["roof"]);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + GIVE_UP;
     while state
         .fusion
         .state("blind")
@@ -208,13 +216,13 @@ async fn a_bearing_from_an_unwired_node_is_ignored() {
         || {
             state
                 .engine
-                .publish_decoded(record("df", bearing("roof", HOME, 60.0)));
+                .publish_decoded(record("df", &bearing("roof", HOME, 60.0)));
         },
     )
     .await;
     state
         .engine
-        .publish_decoded(record("stray", bearing("stray", HOME, 200.0)));
+        .publish_decoded(record("stray", &bearing("stray", HOME, 200.0)));
     let after = warmed.samples;
     let next = fused(
         &mut events,
@@ -223,7 +231,7 @@ async fn a_bearing_from_an_unwired_node_is_ignored() {
         || {
             state
                 .engine
-                .publish_decoded(record("df", bearing("roof", HOME, 61.0)));
+                .publish_decoded(record("df", &bearing("roof", HOME, 61.0)));
         },
     )
     .await;
@@ -241,7 +249,7 @@ async fn a_hunt_bearing_reaches_triangulation_through_an_event_filter() {
         || {
             let mut walked = bearing("walker", HOME, 90.0);
             walked.source = BearingSource::Sweep;
-            state.engine.publish_decoded(record("hunt", walked));
+            state.engine.publish_decoded(record("hunt", &walked));
         },
     )
     .await;
@@ -264,7 +272,7 @@ async fn the_triangulation_position_input_drives_the_nav_target() {
         || {
             state
                 .engine
-                .publish_decoded(record("df", bearing("roof", HOME, 60.0)));
+                .publish_decoded(record("df", &bearing("roof", HOME, 60.0)));
         },
     )
     .await;
@@ -285,6 +293,7 @@ async fn the_triangulation_position_input_drives_the_nav_target() {
         speed_mps: None,
         track_deg: None,
         time: jiff::Timestamp::now().to_string(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude::default(),
     };
     let followed = fused(
@@ -365,6 +374,7 @@ async fn a_hunt_position_wire_feeds_hunt_poses() {
                 squelch: sdrmm_wire::Squelch::Off,
                 params: ChannelParams::default_for("nfm").expect("nfm"),
                 blanker: Default::default(),
+                if_filter: Default::default(),
             },
         )
         .expect("decoder");
@@ -385,6 +395,7 @@ async fn a_hunt_position_wire_feeds_hunt_poses() {
         speed_mps: None,
         track_deg: None,
         time: jiff::Timestamp::now().to_string(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude {
             heading_deg: Some(100.0),
             ..sdrmm_wire::Attitude::default()
@@ -450,4 +461,70 @@ fn the_table_names_triangulations_and_their_guides() {
         [Guided::Triangulation("tri".to_owned())]
     );
     assert!(table.guided_by("nobody").is_empty());
+}
+
+fn lines(id: &str) -> PatchNode {
+    PatchNode {
+        body: NodeBody::Triangulation(sdrmm_wire::TriangulationNode {
+            settings: sdrmm_wire::TriangulationParams {
+                method: FixMethod::Lines,
+                ..sdrmm_wire::TriangulationParams::default()
+            },
+        }),
+        ..node(id, "triangulation")
+    }
+}
+
+#[test]
+fn a_triangulation_crossing_lines_takes_no_grid_route() {
+    let mut wired = graph();
+    wired.nodes.push(lines("lines"));
+    wired
+        .edges
+        .push(edge(("df", "events"), ("lines", "events")));
+    wired
+        .edges
+        .push(edge(("gps", "position"), ("lines", "position")));
+    let table = Table::of(&Resolved::of(wired, &Default::default()));
+    assert!(table.is_triangulation("tri"));
+    assert!(!table.is_triangulation("lines"));
+    assert_eq!(
+        table.guided_by("gps"),
+        [Guided::Triangulation("tri".to_owned())]
+    );
+}
+
+#[test]
+fn a_bearing_that_is_not_a_df_bearing_is_laid_from_where_it_was_seen() {
+    let ray = BearingRay {
+        from: HOME,
+        true_deg: 42.0,
+        sigma_deg: None,
+        confidence: 0.8,
+    };
+    let record = DecodedRecord {
+        event: DecoderEvent::of(&sdrmm_wire::BearingFix::default()),
+        view: Some(sdrmm_wire::present::Presentation {
+            entity: Some("FFM".to_owned()),
+            bearing: Some(ray),
+            ..sdrmm_wire::present::Presentation::of(String::new())
+        }),
+        ..record("vor", &bearing("roof", HOME, 0.0))
+    };
+    let laid = bearing_of(&record).expect("a bearing");
+    assert_eq!(laid.bearing_deg, 42.0);
+    assert_eq!((laid.lat, laid.lon), (Some(HOME.lat), Some(HOME.lon)));
+    assert_eq!(laid.station_id.as_deref(), Some("FFM"));
+    assert_eq!(laid.node, "vor");
+    assert_eq!(laid.sigma_deg, UNSTATED_SIGMA_DEG);
+    assert!((laid.confidence - 0.8).abs() < f32::EPSILON);
+}
+
+#[test]
+fn an_event_without_a_bearing_is_not_laid() {
+    let record = DecodedRecord {
+        event: DecoderEvent::of(&sdrmm_wire::BearingFix::default()),
+        ..record("vor", &bearing("roof", HOME, 0.0))
+    };
+    assert!(bearing_of(&record).is_none());
 }

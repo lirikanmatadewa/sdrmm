@@ -58,6 +58,7 @@ pub enum WorkspaceError {
     Patch(PatchError),
     Name,
     Region,
+    State(String),
 }
 
 impl std::fmt::Display for WorkspaceError {
@@ -84,6 +85,7 @@ impl std::fmt::Display for WorkspaceError {
                 f,
                 "band region id must be 1..={MAX_REGION_ID_LEN} characters"
             ),
+            Self::State(reason) => write!(f, "workspace state: {reason}"),
         }
     }
 }
@@ -183,7 +185,12 @@ impl WorkspaceSnapshot {
                     0.0,
                 ),
                 node("scope", NodeBody::Scope, 500.0, 0.0),
-                node("speaker", NodeBody::Speaker, 500.0, 380.0),
+                node(
+                    "speaker",
+                    NodeBody::Speaker(crate::SpeakerNode::default()),
+                    500.0,
+                    380.0,
+                ),
             ],
             edges: vec![crate::patch::PatchEdge {
                 from: crate::patch::PortRef {
@@ -411,12 +418,33 @@ pub struct NoticeWire {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum WorkspaceNoticeKind {
-    DroppedNodes { nodes: Vec<DroppedNode> },
-    ClearedGps { nodes: Vec<String> },
-    DroppedFilterKinds { node: String, kinds: Vec<String> },
-    DroppedWires { wires: Vec<NoticeWire> },
-    AddedWires { wires: Vec<NoticeWire> },
-    AddedNodes { nodes: Vec<DroppedNode> },
+    DroppedNodes {
+        nodes: Vec<DroppedNode>,
+    },
+    ClearedGps {
+        nodes: Vec<String>,
+    },
+    ClearedDevices {
+        nodes: Vec<String>,
+    },
+    DroppedFilterKinds {
+        node: String,
+        kinds: Vec<String>,
+    },
+    DroppedWires {
+        wires: Vec<NoticeWire>,
+    },
+    AddedWires {
+        wires: Vec<NoticeWire>,
+    },
+    AddedNodes {
+        nodes: Vec<DroppedNode>,
+    },
+    /// Stored choices of `node` its form no longer offers, moved onto ones it does.
+    MovedChoices {
+        node: String,
+        fields: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -461,6 +489,16 @@ impl WorkspaceExport {
     }
 
     pub fn validate(&self) -> Result<(), WorkspaceError> {
+        self.check_envelope()?;
+        self.snapshot.validate()
+    }
+
+    pub fn validate_against(&self, channels: &[ChannelDescriptor]) -> Result<(), WorkspaceError> {
+        self.check_envelope()?;
+        self.snapshot.validate_against(channels)
+    }
+
+    fn check_envelope(&self) -> Result<(), WorkspaceError> {
         if self.version != WORKSPACE_EXPORT_VERSION {
             return Err(WorkspaceError::ExportVersion(self.version));
         }
@@ -470,12 +508,7 @@ impl WorkspaceExport {
         if self.name.trim().is_empty() || self.name.chars().count() > MAX_NAME_LEN {
             return Err(WorkspaceError::Name);
         }
-        self.snapshot.validate()
-    }
-
-    pub fn validate_against(&self, channels: &[ChannelDescriptor]) -> Result<(), WorkspaceError> {
-        self.validate()?;
-        self.snapshot.validate_against(channels)
+        self.state.validate().map_err(WorkspaceError::State)
     }
 
     pub fn forget_absent_nodes(&mut self) {
@@ -490,6 +523,24 @@ pub struct CreateWorkspaceRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<WorkspaceSnapshot>,
+}
+
+const fn default_test_scale() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CreateTestWorkspacesRequest {
+    #[serde(default = "default_test_scale")]
+    pub scale: f32,
+}
+
+impl Default for CreateTestWorkspacesRequest {
+    fn default() -> Self {
+        Self {
+            scale: default_test_scale(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -544,9 +595,12 @@ pub struct PatchRefusal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::patch::{
-        ChannelNode, DeviceNode, IQ_PORT, NodeKind, PatchEdge, PortRef, RackCell, RackSlot,
-        port_stream, resolve,
+    use crate::{
+        device::DeviceBackend,
+        patch::{
+            ChannelNode, DeviceNode, IQ_PORT, NodeKind, PatchEdge, PortRef, RackCell, RackSlot,
+            port_stream, resolve,
+        },
     };
 
     fn channels_on(graph: &PatchGraph, device: &str) -> Vec<(String, u32)> {
@@ -588,7 +642,7 @@ mod tests {
 
     fn rtlsdr() -> DeviceRef {
         DeviceRef {
-            backend: "rtlsdr".to_owned(),
+            backend: DeviceBackend::RTLSDR,
             serial: Some("00000001".to_owned()),
             key: None,
         }
@@ -603,9 +657,10 @@ mod tests {
                     NodeBody::Channel(ChannelNode {
                         channel_type: "am".to_owned(),
                         tuning_locked: false,
+                        audio: Default::default(),
                     }),
                 ),
-                node("spk", NodeBody::Speaker),
+                node("spk", NodeBody::Speaker(crate::SpeakerNode::default())),
             ],
             edges: vec![
                 wire(("dev", "iq"), ("ch", "iq")),
@@ -720,6 +775,15 @@ mod tests {
                 nodes: vec!["gps1".to_owned()]
             }
         );
+
+        let moved = WorkspaceNoticeKind::MovedChoices {
+            node: "ch".to_owned(),
+            fields: vec!["BW".to_owned()],
+        };
+        assert_eq!(
+            serde_json::to_value(&moved).unwrap(),
+            serde_json::json!({"kind": "moved_choices", "data": {"node": "ch", "fields": ["BW"]}})
+        );
     }
 
     #[test]
@@ -830,6 +894,9 @@ mod tests {
                 device: Some(rtlsdr()),
                 locked_streams: Vec::new(),
                 split_tuning: false,
+                stopped: false,
+                radio_use: crate::RadioUse::Receive,
+                waiting: false,
             })
         );
         assert!(
@@ -849,6 +916,9 @@ mod tests {
             device: None,
             locked_streams: vec![0],
             split_tuning: false,
+            stopped: false,
+            radio_use: crate::RadioUse::Receive,
+            waiting: false,
         });
         let mut snap = WorkspaceSnapshot::starter();
         snap.merge_patch(&locked, "held:", Some(&rtlsdr()));
@@ -858,6 +928,9 @@ mod tests {
                 device: Some(rtlsdr()),
                 locked_streams: vec![0],
                 split_tuning: false,
+                stopped: false,
+                radio_use: crate::RadioUse::Receive,
+                waiting: false,
             })
         );
     }
@@ -1090,6 +1163,25 @@ mod tests {
                 "ghost".to_owned()
             )))
         );
+    }
+
+    #[test]
+    fn validate_refuses_an_export_whose_tuning_a_patch_would_refuse() {
+        let mut export = WorkspaceExport::new(
+            "Airband".to_owned(),
+            WorkspaceSnapshot::starter(),
+            saved_state(),
+        );
+        export.state.trunks.push(crate::WorkspaceTrunk {
+            node: "device".to_owned(),
+            color_code: None,
+            channels: vec![crate::patch::TrunkChannelEntry { lcn: 1, freq_hz: 0 }],
+        });
+        assert!(matches!(export.validate(), Err(WorkspaceError::State(_))));
+        assert!(matches!(
+            export.validate_against(&[]),
+            Err(WorkspaceError::State(_))
+        ));
     }
 
     #[test]

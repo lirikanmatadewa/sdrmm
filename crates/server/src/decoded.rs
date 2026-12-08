@@ -110,10 +110,14 @@ mod tests {
     use std::sync::Arc;
 
     use sdrmm_wire::{
-        AdsbMessage, ChannelNode, ChannelParams, ChannelSettings, DecodedRecord, DecoderEvent,
+        ChannelNode, ChannelParams, ChannelSettings, DecodedRecord, DecoderEvent, DeviceBackend,
         DeviceRef, EventFilterNode, FilterMode, NodeBody, PatchEdge, PatchNode, PortRef, Position,
-        WorkspaceSnapshot, WsprSpot,
+        WorkspaceSnapshot,
     };
+
+    use sdrmm_channels::AdsbMessage;
+
+    use sdrmm_channels::WsprSpot;
     use tokio::time::{Duration, timeout};
 
     use super::*;
@@ -143,9 +147,9 @@ mod tests {
     }
 
     fn adsb(icao: &str, callsign: &str) -> DecoderEvent {
-        DecoderEvent::Adsb(AdsbMessage {
+        DecoderEvent::of(&AdsbMessage {
             icao: icao.to_owned(),
-            df: 17,
+            df: Some(17),
             callsign: Some(callsign.to_owned()),
             ..AdsbMessage::default()
         })
@@ -167,6 +171,7 @@ mod tests {
                     squelch: sdrmm_wire::Squelch::Off,
                     params: ChannelParams::default_for("adsb").expect("adsb is a channel type"),
                     blanker: Default::default(),
+                    if_filter: Default::default(),
                 },
                 Some("channel:adsb"),
             )
@@ -178,6 +183,7 @@ mod tests {
             NodeBody::Channel(ChannelNode {
                 channel_type: "adsb".to_owned(),
                 tuning_locked: false,
+                audio: Default::default(),
             }),
         ));
         snapshot.graph.nodes.push(node(
@@ -220,7 +226,7 @@ mod tests {
             panic!("the starter's radio is a device node");
         };
         device.device = Some(DeviceRef {
-            backend: "virtual".to_owned(),
+            backend: DeviceBackend::VIRTUAL,
             serial: None,
             key: Some("band".to_owned()),
         });
@@ -316,7 +322,7 @@ mod tests {
             callsign: None,
             view: None,
         };
-        let spot = DecoderEvent::Wspr(WsprSpot {
+        let spot = DecoderEvent::of(&WsprSpot {
             text: "DL1ABC JO62 37".to_owned(),
             callsign: "DL1ABC".to_owned(),
             grid: None,
@@ -325,6 +331,7 @@ mod tests {
             audio_hz: 1_500.0,
             time_offset_s: 0.0,
             drift_hz: 0.0,
+            slot: None,
         });
         let resolved = with_callsign(record(spot), &reference).callsign;
         assert_eq!(

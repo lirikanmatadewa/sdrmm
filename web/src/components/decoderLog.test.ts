@@ -4,6 +4,7 @@ import {
   buildRows,
   callsignTitle,
   clampColumnWidth,
+  clearedCount,
   collectLive,
   DEFAULT_LOG_FILTER,
   defaultColumnWidths,
@@ -17,10 +18,14 @@ import {
   MAX_COLUMN_WIDTH,
   MIN_COLUMN_WIDTH,
   matchesFilter,
+  nodeNames,
   readColumnWidths,
   resizeColumn,
+  rowIds,
   rowSignature,
+  stationOf,
   storedRow,
+  stripedAt,
   toQuery,
   totalColumnWidth,
   writeColumnWidths,
@@ -28,28 +33,14 @@ import {
 
 const LOG = "decoder_log:1";
 
-const adsb: DecoderEvent = {
-  kind: "adsb",
-  data: { icao: "3c6444", df: 17, callsign: " DLH123 ", altitude_ft: 35_000, raw: "8d3c6444" },
-};
+const plane: DecoderEvent = { kind: "probe_station", data: {} };
 
-const ais: DecoderEvent = {
-  kind: "ais",
-  data: {
-    mmsi: 211_234_560,
-    msg_type: 1,
-    ais_channel: "A",
-    nmea: "!AIVDM,1,1,,A,x,0*00",
-    name: " NORDLICHT ",
-    lat: 53.551_2,
-    lon: 9.993_7,
-  },
-};
+const ship: DecoderEvent = { kind: "probe_other", data: {} };
 
 const PLANE_VIEW: Presentation = {
   summary: "3C6444 · DLH123 · 35000 ft",
   entity: "3C6444",
-  fields: [{ label: "ICAO", value: { type: "text", value: "3C6444" } }],
+  fields: [{ key: "icao", label: "ICAO", value: { type: "text", value: "3C6444" } }],
 };
 
 const SHIP_VIEW: Presentation = { summary: "211234560 · NORDLICHT", entity: "211234560" };
@@ -58,14 +49,14 @@ function entry(over: Partial<DecoderLogEntry> = {}): DecoderLogEntry {
   return {
     id: 1,
     at: "2026-08-09T12:00:00Z",
-    kind: "adsb",
+    kind: "probe_station",
     station: "3C6444",
     summary: "3C6444 · DLH123",
     freq_hz: 1_090_000_000,
     device_set: 0,
     channel: 0,
-    event: adsb,
-    origin: { node: "adsb", transmission: 0 },
+    event: plane,
+    origin: { node: "probe", transmission: 0 },
     ...over,
   };
 }
@@ -73,11 +64,11 @@ function entry(over: Partial<DecoderLogEntry> = {}): DecoderLogEntry {
 function record(over: Partial<DecodedRecord> = {}): DecodedRecord {
   return {
     at: "2026-08-09T12:00:01Z",
-    event: adsb,
+    event: plane,
     freq_hz: 1_090_000_000,
     device_set: 0,
     channel: 0,
-    origin: { node: "adsb", transmission: 0 },
+    origin: { node: "probe", transmission: 0 },
     sinks: [LOG, "export:1"],
     view: PLANE_VIEW,
     ...over,
@@ -123,13 +114,40 @@ describe("matchesFilter", () => {
     expect(matchesFilter(record(), filter({ q: "nordlicht" }))).toBe(false);
     expect(matchesFilter(record(), filter())).toBe(true);
   });
+
+  it("finds what a transcriber heard", () => {
+    const heard = record({ view: { ...PLANE_VIEW, text: "Fahrzeug 3 am Einsatzort" } });
+    expect(matchesFilter(heard, filter({ q: "einsatzort" }))).toBe(true);
+  });
+});
+
+describe("node names", () => {
+  const names = new Map(
+    nodeNames({ nodes: [{ id: "probe", label: " PMR 1 " }, { id: "x", label: "" }, { id: "y" }] }),
+  );
+  const call = record({ view: { summary: "NFM · 2.6 s" } });
+
+  it("keeps only nodes the operator named", () => {
+    expect([...names]).toEqual([["probe", "PMR 1"]]);
+  });
+
+  it("stands in for a station the decode does not name", () => {
+    expect(stationOf(liveRow(call), names)).toBe("PMR 1");
+    expect(stationOf(liveRow(record()), names)).toBe("3C6444");
+    expect(stationOf(liveRow(call), new Map())).toBeNull();
+  });
+
+  it("finds a call by the name of the node that heard it", () => {
+    expect(matchesFilter(call, filter({ q: "pmr 1" }), names)).toBe(true);
+    expect(matchesFilter(record(), filter({ q: "pmr 1" }), names)).toBe(false);
+  });
 });
 
 describe("collectLive", () => {
   const records = [
     record({ at: "2026-08-09T12:00:01Z" }),
     record({ at: "2026-08-09T12:00:03Z" }),
-    record({ at: "2026-08-09T12:00:02Z", event: ais, view: SHIP_VIEW }),
+    record({ at: "2026-08-09T12:00:02Z", event: ship, view: SHIP_VIEW }),
   ];
 
   it("lists the feed newest first", () => {
@@ -144,6 +162,14 @@ describe("collectLive", () => {
     expect(collectLive(records, filter({ q: "nordlicht" }), 0)).toHaveLength(1);
     expect(collectLive(records, filter(), 0, 2)).toHaveLength(2);
     expect(collectLive(records, filter(), Date.parse("2026-08-09T12:00:02Z"))).toHaveLength(1);
+  });
+});
+
+describe("clearedCount", () => {
+  it("adds the unstored live rows in the list view only", () => {
+    const rows = buildRows([entry()], [record()]);
+    expect(clearedCount(3, rows, true)).toBe(4);
+    expect(clearedCount(3, buildRows([], [record()]), false)).toBe(3);
   });
 });
 
@@ -178,9 +204,35 @@ describe("buildRows", () => {
     expect(rowSignature(stored)).toBe(rowSignature(liveRow(record())));
   });
 
+  it("hands back the same row objects for the same entries and records", () => {
+    const entries = [entry({ at: "2026-08-09T12:00:00Z" })];
+    const live = [record({ at: "2026-08-09T12:00:05Z" })];
+    const first = buildRows(entries, live);
+    const again = buildRows(entries, live);
+    expect(again[0]).toBe(first[0]);
+    expect(again[1]).toBe(first[1]);
+  });
+
+  it("ids a live row and its stored copy alike, and twins apart", () => {
+    const live = liveRow(record());
+    const stored = storedRow(entry({ at: "2026-08-09T12:00:01Z", view: PLANE_VIEW }));
+    expect(rowIds([live])).toEqual(rowIds([stored]));
+    const [first, second] = rowIds([stored, stored]);
+    expect(second).not.toBe(first);
+  });
+
   it("keys rows uniquely even when two identical frames arrive at the same instant", () => {
     const rows = buildRows([entry(), entry({ id: 2 })], [record(), record()]);
     expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length);
+  });
+});
+
+describe("stripedAt", () => {
+  it("keeps every stripe when a row arrives on top", () => {
+    const before = [0, 1, 2].map((index) => stripedAt(index, 3));
+    const after = [1, 2, 3].map((index) => stripedAt(index, 4));
+    expect(after).toEqual(before);
+    expect(before).toEqual([false, true, false]);
   });
 });
 
@@ -320,14 +372,15 @@ describe("column widths", () => {
 });
 
 describe("logDownloads", () => {
-  it("offers both formats over the same filter", () => {
+  it("offers every format over the same filter", () => {
     const choices = logDownloads({ limit: 200, sink: "export:1", q: "wx" });
-    expect(choices.map((choice) => choice.label)).toEqual(["CSV", "JSON"]);
+    expect(choices.map((choice) => choice.label)).toEqual(["CSV", "JSON", "TXT"]);
     for (const choice of choices) {
       expect(choice.href).toContain("sink=export%3A1");
       expect(choice.href).toContain("q=wx");
     }
     expect(choices[0]?.href).toContain("csv");
     expect(choices[1]?.href).toContain("json");
+    expect(choices[2]?.href).toContain("txt");
   });
 });

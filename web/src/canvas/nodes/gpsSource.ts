@@ -1,6 +1,7 @@
 import type { Options } from "../../components/controls";
 import type { AutocompleteSuggestion } from "../../components/TextAutocomplete";
-import type { NmeaDeviceInfo, PositionSource } from "../../lib/types";
+import { POSITION_LIMITS } from "../../lib/limits";
+import type { PositionSource, SerialDeviceInfo } from "../../lib/types";
 
 export type GpsTab = "receiver" | "network" | "fixed" | "phone";
 
@@ -42,7 +43,7 @@ export function validHostPort(address: string): boolean {
   return /^[a-z0-9._-]+$/i.test(host);
 }
 
-export function nmeaSuggestion(device: NmeaDeviceInfo): AutocompleteSuggestion {
+export function nmeaSuggestion(device: SerialDeviceInfo): AutocompleteSuggestion {
   const description = device.product ?? device.manufacturer;
   if (description == null) {
     return { value: device.path };
@@ -51,16 +52,16 @@ export function nmeaSuggestion(device: NmeaDeviceInfo): AutocompleteSuggestion {
   return { value: device.path, detail: `${description}${serial}` };
 }
 
-export function nmeaDetail(device: NmeaDeviceInfo): string {
+export function serialDetail(device: SerialDeviceInfo): string {
   return [device.product ?? device.manufacturer, device.serial]
     .filter((part): part is string => part != null && part !== "")
     .join(" · ");
 }
 
 export function filterNmeaDevices(
-  devices: readonly NmeaDeviceInfo[],
+  devices: readonly SerialDeviceInfo[],
   query: string,
-): readonly NmeaDeviceInfo[] {
+): readonly SerialDeviceInfo[] {
   const needle = query.trim().toLowerCase();
   if (needle === "") {
     return devices;
@@ -72,8 +73,8 @@ export function filterNmeaDevices(
   );
 }
 
-export const DEFAULT_NMEA_BAUD = 9_600;
-export const DEFAULT_NMEA_INTERVAL_MS = 1_000;
+export const DEFAULT_NMEA_BAUD = POSITION_LIMITS.nmea_baud;
+export const DEFAULT_NMEA_INTERVAL_MS = POSITION_LIMITS.nmea_interval_ms;
 
 export function nmeaSource(path: string): PositionSource {
   return {

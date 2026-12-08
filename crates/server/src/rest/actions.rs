@@ -1,12 +1,16 @@
-use sdrmm_wire::{ControlAck, ControlCommand, NodeActed, NodeAction, SweepJob};
+use sdrmm_array::descriptor;
+use sdrmm_engine::EngineError;
+use sdrmm_wire::{ControlAck, NodeActed, NodeAction, ProcessorAction};
 
-use super::*;
+use super::{ApiError, AppError, AppState, Author, Json, Path, State};
 
 mod capture;
 mod retype;
 mod tune;
 
 pub(crate) use tune::{Tuner, tune as tune_node};
+
+const NOT_RUNNING: &str = "Not running";
 
 #[utoipa::path(
     post, path = "/api/workspaces/active/nodes/{node}/actions",
@@ -49,9 +53,6 @@ pub(crate) fn act(
         }
         NodeAction::Retype { channel_type } => retype::retype(state, node, &channel_type, author)
             .map(|dropped| NodeActed::Retyped { dropped }),
-        NodeAction::TimeMachine(action) => {
-            capture::time_machine(state, node, action).map(NodeActed::TimeMachine)
-        }
         NodeAction::Playback(request) => {
             capture::playback(state, node, &request).map(NodeActed::Playback)
         }
@@ -59,30 +60,59 @@ pub(crate) fn act(
             capture::network_export(state, node, action).map(NodeActed::NetworkExport)
         }
         NodeAction::Scan(_) | NodeAction::Hunt(_) => {
-            control(state, node, action).map(NodeActed::Controlled)
+            control(state, node, action, author).map(NodeActed::Controlled)
+        }
+        NodeAction::Transmit(sdrmm_wire::TransmitAction::Arm) => {
+            node_of(&state.resolved.current(), node)?;
+            crate::transmit::arm(state, node).map(NodeActed::Armed)
+        }
+        NodeAction::Transmit(sdrmm_wire::TransmitAction::Disarm) => {
+            crate::transmit::disarm(state, node).map(|()| NodeActed::Disarmed)
+        }
+        NodeAction::Send(sent) => {
+            crate::encoders::send(state, node, &sent.message).map(|()| NodeActed::Sent)
+        }
+        NodeAction::Processor(action) => {
+            processor(state, node, action).map(|()| NodeActed::Processed)
         }
     }
 }
 
-fn control(state: &AppState, node: &str, action: NodeAction) -> Result<Vec<ControlAck>, AppError> {
+fn processor(state: &AppState, node: &str, action: ProcessorAction) -> Result<(), AppError> {
+    let resolved = state.resolved.current();
+    let takes = node_of(&resolved, node)?
+        .body
+        .processor_params()
+        .and_then(|params| descriptor(params.type_id()))
+        .is_some_and(|descriptor| descriptor.takes(action));
+    if !takes {
+        return Err(takes_no_such_action(node));
+    }
+    state
+        .engine
+        .processor_action(node, action)
+        .map_err(|error| match error {
+            EngineError::ProcessorNotFound(_) => AppError::conflict(NOT_RUNNING),
+            other => AppError::conflict(other.to_string()),
+        })?;
+    state.reports.act(node, action);
+    Ok(())
+}
+
+fn control(
+    state: &AppState,
+    node: &str,
+    action: NodeAction,
+    author: Option<&str>,
+) -> Result<Vec<ControlAck>, AppError> {
+    let _held = state.sweeps.hold();
     let resolved = state.resolved.current();
     let body = &node_of(&resolved, node)?.body;
-    let command = match (action, body) {
-        (NodeAction::Scan(action), NodeBody::Scanner(scanner)) => {
-            ControlCommand::Sweep(SweepJob::Scan {
-                settings: scanner.settings.clone(),
-                action,
-            })
-        }
-        (NodeAction::Hunt(action), NodeBody::Hunt(hunt)) => ControlCommand::Sweep(SweepJob::Hunt {
-            params: hunt.sweep,
-            action,
-        }),
-        _ => return Err(takes_no_such_action(node)),
-    };
+    let command = crate::sweeps::command(action, body).ok_or_else(|| takes_no_such_action(node))?;
     let acks = state
         .control
         .deliver(&state.engine, &resolved.patch, node, &command);
+    crate::sweeps::remember(state, node, &command, &acks, author)?;
     if acks.is_empty() {
         return Err(AppError::bad_request("Wire control to a decoder"));
     }

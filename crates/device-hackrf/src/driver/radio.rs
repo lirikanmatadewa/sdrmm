@@ -1,5 +1,5 @@
 use nusb::MaybeFuture;
-use sdrmm_usb_stream::{NusbBulkIn, NusbBulkOut, RxStream, StreamConfig};
+use sdrmm_usb_stream::{NusbBulkIn, NusbBulkOut, RxStream, StreamConfig, select_configuration};
 use tracing::{debug, info};
 
 use super::{
@@ -57,11 +57,8 @@ impl HackRf {
             .wait()
             .map_err(|e| Error::usb("opening HackRF USB device", e))?;
 
-        match device.set_configuration(USB_CONFIGURATION).wait() {
-            Ok(()) => {}
-            Err(e) if e.kind() == nusb::ErrorKind::Unsupported => {}
-            Err(e) => return Err(Error::usb("selecting USB configuration 1", e)),
-        }
+        select_configuration(&device, USB_CONFIGURATION)
+            .map_err(|e| Error::usb("selecting USB configuration 1", e))?;
         let interface = device
             .detach_and_claim_interface(USB_INTERFACE)
             .wait()
@@ -250,6 +247,8 @@ impl Drop for HackRf {
     }
 }
 
+/// Every burst end submits a marker of this many zero bytes, so an implausible answer would be
+/// an allocation the firmware gets to choose.
 fn read_flush_size(control: &Control, usb_api_version: u16) -> Result<usize> {
     if usb_api_version < BUFFER_SIZE_USB_API {
         return Ok(DEFAULT_FLUSH_SIZE);
@@ -260,8 +259,6 @@ fn read_flush_size(control: &Control, usb_api_version: u16) -> Result<usize> {
         .map(|word| u32::from_le_bytes(*word) as usize)
         .ok_or_else(|| Error::protocol("read TX flush size", "response was not four bytes"))?;
     if size == 0 || size > TX_TRANSFER_SIZE {
-        // Every burst end submits a marker of this many zero bytes, so an implausible answer
-        // would be an allocation the firmware gets to choose.
         return Err(Error::protocol(
             "read TX flush size",
             "firmware returned an unusable buffer size",

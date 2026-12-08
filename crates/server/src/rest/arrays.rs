@@ -1,6 +1,9 @@
 use sdrmm_wire::{ArrayRecordingRequest, ArrayRecordingStarted, ArrayStatus, ArrayTuneRequest};
 
-use super::*;
+use super::{
+    ApiError, AppError, AppState, Author, ErrorCode, Json, OpenApiRouter, Path, State, StatusCode,
+    routes,
+};
 use crate::array::{self, ArrayRefusal};
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
@@ -63,9 +66,11 @@ pub(super) async fn calibrate_array(
 pub(super) async fn tune_array(
     State(state): State<AppState>,
     Path(node): Path<String>,
+    author: Author,
     Json(request): Json<ArrayTuneRequest>,
 ) -> Result<StatusCode, AppError> {
-    tokio::task::spawn_blocking(move || array::tune(&state, &node, request)).await??;
+    tokio::task::spawn_blocking(move || array::tune(&state, &node, request, author.as_deref()))
+        .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -87,7 +92,7 @@ pub(super) async fn start_array_recording(
     Json(request): Json<ArrayRecordingRequest>,
 ) -> Result<Json<ArrayRecordingStarted>, AppError> {
     let started =
-        tokio::task::spawn_blocking(move || array::start_recording(&state, &node, request))
+        tokio::task::spawn_blocking(move || array::start_recording(&state, &node, &request))
             .await??;
     Ok(Json(started))
 }

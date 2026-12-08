@@ -1,16 +1,11 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use arc_swap::ArcSwap;
-use sdrmm_device::{
-    DeviceError, RxSink, SdrDevice,
-    schedule::{self, Latency},
-};
+use sdrmm_device::{DeviceError, Latency, RxSink, SdrDevice, Supervised};
+use sdrmm_dsp::scene::Scene;
 use sdrmm_wire::{
     Agc, Capabilities, DeviceInfo, DeviceSettings, Duplex, ExtraSetting, ExtraValue, GainKind,
     GainStage, GainValue, NoiseSource, Range,
@@ -19,7 +14,7 @@ use sdrmm_wire::{
 use super::{
     BEARING_SETTING, BLOCK_LEN, BenchWorld, RADIUS_SETTING,
     lane::{self, LaneContext},
-    scene::{BenchDeviceSpec, Scene},
+    scene::BenchDeviceSpec,
 };
 use crate::{DRIVER_ID, validate_tune};
 
@@ -143,12 +138,13 @@ pub(crate) fn capabilities(spec: &BenchDeviceSpec) -> Capabilities {
         retune_keeps_phase: spec.retune_keeps_phase,
         rx_inputs: Vec::new(),
         clean_fraction: None,
+        bank: None,
     }
 }
 
 pub(crate) fn info(spec: &BenchDeviceSpec) -> DeviceInfo {
     DeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key: spec.key.clone(),
         label: spec.label.clone(),
         serial: None,
@@ -250,7 +246,7 @@ fn check_agc(settings: &DeviceSettings) -> Result<(), DeviceError> {
 #[derive(Default)]
 struct LaneThreads {
     running: Arc<AtomicBool>,
-    handles: Vec<JoinHandle<()>>,
+    handles: Vec<Supervised>,
 }
 
 impl LaneThreads {
@@ -261,17 +257,18 @@ impl LaneThreads {
         self.running.store(true, Ordering::Release);
         for (name, ctx, sink) in lanes {
             let running = self.running.clone();
-            let spawned = std::thread::Builder::new()
-                .name(name.clone())
-                .spawn(move || {
-                    schedule::claim(Latency::Critical);
-                    lane::run(ctx, sink, &running);
-                });
+            let fatal = sink.fatal_handle();
+            let spawned = Supervised::spawn(
+                name,
+                Latency::Critical,
+                move |fault| fatal.fail(DeviceError::Io(fault)),
+                move |_| lane::run(ctx, sink, &running),
+            );
             match spawned {
                 Ok(handle) => self.handles.push(handle),
                 Err(err) => {
                     self.stop();
-                    return Err(DeviceError::Io(format!("spawn {name}: {err}")));
+                    return Err(err);
                 }
             }
         }
@@ -280,9 +277,7 @@ impl LaneThreads {
 
     fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
+        self.handles.clear();
     }
 }
 

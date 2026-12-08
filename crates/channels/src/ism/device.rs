@@ -1,10 +1,11 @@
-use sdrmm_wire::{IsmCoding, IsmIntegrity, IsmMessage, IsmModulation};
+use crate::ism::IsmCoding;
+use crate::ism::IsmIntegrity;
+use crate::ism::IsmMessage;
+use crate::ism::IsmModulation;
 
-use super::{
-    bits::{Bits, hex},
-    devices,
-    slicer::Timing,
-};
+use sdrmm_crypto::hex_string as hex;
+
+use super::{bits::Bits, devices, slicer::Timing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Outcome {
@@ -102,3 +103,10 @@ pub(super) fn fahrenheit(f: f32) -> f32 {
 }
 
 pub(super) const DEVICES: &[Device] = devices::ALL;
+
+#[cfg(test)]
+pub(super) fn tenths_c(message: &IsmMessage) -> Option<f32> {
+    message
+        .temperature_c
+        .map(|value| (value * 10.0).round() / 10.0)
+}

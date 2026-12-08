@@ -8,7 +8,7 @@ use std::{
 };
 
 use sdrmm_engine::Engine;
-use sdrmm_wire::{ControlCommand, RotatorMode, RotatorStatus, ServerEvent, SkyPoint, SkyTrack};
+use sdrmm_wire::{RotatorLead, RotatorMode, RotatorStatus, ServerEvent, SkyPoint, SkyTrack};
 use tokio::sync::watch;
 
 use super::{
@@ -17,11 +17,16 @@ use super::{
     locked,
     plan::{self, Mount, Plan},
 };
-use crate::{AppState, satellites::unix_now};
+use crate::{
+    AppState,
+    control::Lead,
+    satellites::unix_now,
+    supervise::{Panicked, Thread},
+};
 
 const POLL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(5);
-const UNWIRED: &str = "wire a satellite";
+const UNWIRED: &str = "Wire what to point at";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Aim {
@@ -45,8 +50,9 @@ pub(super) struct Driver {
     connection: Connection,
     follow: Arc<Mutex<Follow>>,
     statuses: Arc<Mutex<HashMap<String, RotatorStatus>>>,
+    predecessor: Option<Thread>,
     engine: Weak<Engine>,
-    commands: watch::Receiver<Option<ControlCommand>>,
+    commands: watch::Receiver<Option<Lead>>,
     sent: Option<SkyPoint>,
     stopped: bool,
     plan: Option<Plan>,
@@ -58,6 +64,7 @@ impl Driver {
         connection: Connection,
         follow: Arc<Mutex<Follow>>,
         statuses: Arc<Mutex<HashMap<String, RotatorStatus>>>,
+        predecessor: Option<Thread>,
         state: &AppState,
     ) -> Self {
         Self {
@@ -66,6 +73,7 @@ impl Driver {
             connection,
             follow,
             statuses,
+            predecessor,
             engine: Arc::downgrade(&state.engine),
             sent: None,
             stopped: false,
@@ -73,9 +81,32 @@ impl Driver {
         }
     }
 
-    pub(super) fn run(mut self, woken: &mpsc::Receiver<()>) {
-        self.serve(woken);
+    /// Serves the rotator until its hub lets go of it. A run after a panic opens the link anew.
+    pub(super) fn run(&mut self, woken: &mpsc::Receiver<()>) {
+        if let Some(predecessor) = self.predecessor.take() {
+            predecessor.stop();
+        }
+        if wait(woken, Duration::ZERO) {
+            self.serve(woken);
+        }
         locked(&self.statuses).remove(&self.node);
+    }
+
+    /// Shows the rotator down with what crashed its driver, until the next run reads it again.
+    pub(super) fn shows_crash(&self) -> impl Fn(&Panicked) + Send + 'static {
+        let (node, statuses, engine) = (
+            self.node.clone(),
+            self.statuses.clone(),
+            self.engine.clone(),
+        );
+        move |panicked| {
+            let status = RotatorStatus {
+                node: node.clone(),
+                error: Some(panicked.shown()),
+                ..RotatorStatus::default()
+            };
+            publish(&statuses, &engine, status);
+        }
     }
 
     fn serve(&mut self, woken: &mpsc::Receiver<()>) {
@@ -104,15 +135,21 @@ impl Driver {
         loop {
             let position = link.position()?;
             let follow = locked(&self.follow).clone();
-            let aim = self.steer(link, &follow, position)?;
+            let mount = Mount::of(&follow.settings);
+            let aim = self.steer(link, &follow, mount, position)?;
+            let following = (follow.settings.mode == RotatorMode::Track)
+                .then(|| self.commands.borrow().as_ref().map(lead))
+                .flatten();
             self.publish(RotatorStatus {
                 node: self.node.clone(),
-                position: Some(position),
-                target: aim.map(|aim| aim.target),
+                position: Some(mount.bearing(position)),
+                target: aim.map(|aim| mount.bearing(aim.target)),
                 awaiting_pass: aim.is_some_and(|aim| aim.awaiting_pass),
                 flipped: aim.is_some_and(|aim| aim.flipped),
-                error: (follow.settings.mode == RotatorMode::Track && !follow.wired)
+                error: None,
+                waiting: (follow.settings.mode == RotatorMode::Track && !follow.wired)
                     .then(|| UNWIRED.to_owned()),
+                following,
             });
             if !wait(woken, POLL) {
                 return Ok(());
@@ -124,9 +161,9 @@ impl Driver {
         &mut self,
         link: &mut dyn Link,
         follow: &Follow,
+        mount: Mount,
         position: SkyPoint,
     ) -> Result<Option<Aim>, LinkError> {
-        let mount = Mount::of(&follow.settings);
         let aim = match follow.settings.mode {
             RotatorMode::Stop => {
                 if !self.stopped {
@@ -136,8 +173,10 @@ impl Driver {
                 self.sent = None;
                 return Ok(None);
             }
-            RotatorMode::Manual => Some(Aim::fixed(mount.reach(follow.settings.manual))),
-            RotatorMode::Park => Some(Aim::fixed(mount.reach(follow.settings.park))),
+            RotatorMode::Manual => Some(Aim::fixed(
+                mount.reach(mount.facing(follow.settings.manual)),
+            )),
+            RotatorMode::Park => Some(Aim::fixed(mount.reach(mount.facing(follow.settings.park)))),
             RotatorMode::Track => self.track(follow, mount, position),
         };
         self.stopped = false;
@@ -154,10 +193,7 @@ impl Driver {
         if !follow.wired {
             return None;
         }
-        let sky = match &*self.commands.borrow() {
-            Some(ControlCommand::Point(sky)) => sky.clone(),
-            _ => return None,
-        };
+        let sky = self.commands.borrow().as_ref()?.sky.clone();
         self.replan(&sky, mount, position.azimuth_deg);
         aim(&sky, self.plan.as_ref(), mount, position, unix_now() as i64)
     }
@@ -178,12 +214,20 @@ impl Driver {
     }
 
     fn publish(&self, status: RotatorStatus) {
-        locked(&self.statuses).insert(self.node.clone(), status.clone());
-        if let Some(engine) = self.engine.upgrade() {
-            engine.emit_event(ServerEvent::RotatorUpdate {
-                status: Box::new(status),
-            });
-        }
+        publish(&self.statuses, &self.engine, status);
+    }
+}
+
+fn publish(
+    statuses: &Mutex<HashMap<String, RotatorStatus>>,
+    engine: &Weak<Engine>,
+    status: RotatorStatus,
+) {
+    locked(statuses).insert(status.node.clone(), status.clone());
+    if let Some(engine) = engine.upgrade() {
+        engine.emit_event(ServerEvent::RotatorUpdate {
+            status: Box::new(status),
+        });
     }
 }
 
@@ -211,6 +255,14 @@ pub(super) fn aim(
         awaiting_pass,
         flipped,
     })
+}
+
+fn lead(lead: &Lead) -> RotatorLead {
+    RotatorLead {
+        node: lead.from.clone(),
+        name: lead.sky.name.clone(),
+        next_pass: lead.sky.next_pass,
+    }
 }
 
 pub(super) fn needs_move(sent: Option<SkyPoint>, target: SkyPoint, tolerance_deg: f64) -> bool {

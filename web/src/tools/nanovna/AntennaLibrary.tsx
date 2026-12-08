@@ -15,6 +15,8 @@ import {
   nanoVnaMeasurementQuery,
   saveNanoVnaMeasurement,
 } from "../../lib/api";
+import { failuresShownTogether, useLatestFailure } from "../../lib/mutations";
+import { toastRejection } from "../../lib/toasts";
 import type { NanoVnaAntenna, NanoVnaMeasurementInfo, NanoVnaPoint } from "../../lib/types";
 import { formatSwr } from "./Readouts";
 import { MAX_REFERENCES, type Reference, type ReferenceSource, storedKey } from "./references";
@@ -52,6 +54,7 @@ export function AntennaLibrary({
   const target = antennas.find((antenna) => antenna.id === selected) ?? antennas[0] ?? null;
 
   const save = useMutation({
+    meta: { errors: "inline" },
     mutationFn: async (recording: Recording) => {
       if (target === null) {
         throw new Error("Add an antenna first");
@@ -132,6 +135,7 @@ function NewAntenna({
 }) {
   const [name, setName] = useState("");
   const create = useMutation({
+    meta: { errors: "inline" },
     mutationFn: async () => createNanoVnaAntenna({ name: name.trim(), notes: "" }),
     onSuccess: async (antenna) => {
       setName("");
@@ -235,14 +239,18 @@ function AntennaGroup({
   onOpen: (info: NanoVnaMeasurementInfo) => Promise<void>;
   onDeleted: (keys: string[]) => void;
 }) {
+  const removals = ["nanovna-removal", antenna.id] as const;
   const removeAntenna = useMutation({
+    ...failuresShownTogether(removals),
     mutationFn: async () => deleteNanoVnaAntenna(antenna.id),
     onSuccess: () => onDeleted(measurements.map((measurement) => storedKey(measurement.id))),
   });
   const removeMeasurement = useMutation({
+    ...failuresShownTogether(removals),
     mutationFn: async (id: number) => deleteNanoVnaMeasurement(id),
     onSuccess: (_, id) => onDeleted([storedKey(id)]),
   });
+  const removal = useLatestFailure(removals)?.message ?? null;
   return (
     <li
       className={`rounded-control border ${selected ? "border-accent/60 bg-accent/5" : "border-line"}`}
@@ -264,6 +272,7 @@ function AntennaGroup({
           onConfirm={() => removeAntenna.mutate()}
         />
       </div>
+      {removal !== null && <p className={`${ALERT} px-2 pb-1.5`}>{removal}</p>}
       {measurements.length > 0 && (
         <ul className="border-t border-line/60">
           {measurements.map((measurement) => (
@@ -273,8 +282,8 @@ function AntennaGroup({
               detail={describe(measurement)}
               reference={shown(storedKey(measurement.id))}
               full={full}
-              onToggle={() => void onToggle(measurement)}
-              onOpen={() => void onOpen(measurement)}
+              onToggle={() => toastRejection(onToggle(measurement))}
+              onOpen={() => toastRejection(onOpen(measurement))}
               onDelete={() => removeMeasurement.mutate(measurement.id)}
             />
           ))}
@@ -312,7 +321,12 @@ function Files({
       setError(`${file.name} is not a .s1p or .s2p file`);
       return;
     }
-    const parsed = parseTouchstone(await file.text(), ports);
+    const text = await file.text().catch(() => null);
+    if (text === null) {
+      setError(`${file.name} could not be read`);
+      return;
+    }
+    const parsed = parseTouchstone(text, ports);
     if (!parsed.ok) {
       setError(`${file.name}: ${parsed.error}`);
       return;
@@ -339,7 +353,7 @@ function Files({
           const file = event.target.files?.[0];
           event.target.value = "";
           if (file !== undefined) {
-            void load(file);
+            toastRejection(load(file));
           }
         }}
       />

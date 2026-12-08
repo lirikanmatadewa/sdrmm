@@ -6,18 +6,40 @@ use std::{
 
 use sdrmm_device::DeviceError;
 use sdrmm_wire::{
-    AgcSetting, Capabilities, DeviceSetStatus, DeviceSettings, GainValue, ServerEvent, StateScope,
-    StreamScope, StreamSettings, Tuning,
+    AgcSetting, Capabilities, DeviceSetStatus, DeviceSettings, GainValue, RadioUse, ServerEvent,
+    StateScope, StreamScope, StreamSettings, Tuning,
 };
 
 use crate::{
-    ChannelMedia, DEFAULT_CENTER_HZ, DeviceSetState, Engine, EngineError, FaultGate,
-    RatePatchGuard, RebuildEntry, dc_block, fault_kind, hotplug, ids_of, lock_runtime,
+    ChannelMedia, DEFAULT_CENTER_HZ, DeviceSetState, Engine, EngineError, FaultGate, Inner,
+    RatePatchGuard, RebuildEntry, dc_block, fault_kind, hotplug, ids_of, lock_runtime, nodes_of,
     planning::{plan_center, validate_streams},
+    reattach::{OTHER_RATE, Takeover},
     refusal,
     runtime::{CaptureRuntime, DeviceRuntime, ring_capacity, spectrum_size},
-    sample_rate_of, teardown_set,
+    sample_rate_of,
+    scanner::sweep::rebuild_channels,
+    transmit::ChannelFeeds,
 };
+
+struct Claim<'a> {
+    engine: &'a Engine,
+    device_id: String,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.engine.lock().opening.remove(&self.device_id);
+    }
+}
+
+fn opened_as(inner: &Inner, device_id: &str) -> Option<u32> {
+    inner
+        .device_sets
+        .iter()
+        .find(|(_, set)| set.info.id() == device_id)
+        .map(|(ds, _)| *ds)
+}
 
 #[derive(Default)]
 struct SinkPoll {
@@ -55,8 +77,8 @@ pub(crate) struct LaneSetup {
     pub(crate) front_end: FrontEnd,
 }
 
-pub(crate) fn lane_setup(settings: &DeviceSettings, stream: u32, scope: &StreamScope) -> LaneSetup {
-    let lane = settings.for_stream(stream, scope);
+pub(crate) fn lane_setup(settings: &DeviceSettings, stream: u32, scope: StreamScope) -> LaneSetup {
+    let lane = settings.for_stream(stream, &scope);
     LaneSetup {
         tuned: (lane.center_hz, lane.tuning),
         front_end: front_end(&lane),
@@ -67,10 +89,10 @@ fn reached(
     settings: &DeviceSettings,
     delta: &DeviceSettings,
     stream: u32,
-    scope: &StreamScope,
+    scope: StreamScope,
 ) -> LaneSetup {
-    let mut lane = settings.for_stream(stream, scope);
-    lane.merge_from(&delta.for_stream(stream, scope));
+    let mut lane = settings.for_stream(stream, &scope);
+    lane.merge_from(&delta.for_stream(stream, &scope));
     lane_setup(&lane, stream, scope)
 }
 
@@ -114,12 +136,34 @@ impl Engine {
         self.report_sinks(self.poll_sinks());
         self.read_agc_gains();
         self.read_readouts();
+        self.follow_moved();
         self.probe_bus(known, missing_once, gate, woken)
     }
 
     pub(crate) fn sink_tick(&self) {
         self.report_sinks(self.poll_sinks());
         self.read_readouts();
+        self.follow_moved();
+    }
+
+    /// Opens every radio again that a hand that is not ours moved, so its new centre and rate
+    /// reach the lanes and its channels are rebuilt on them.
+    fn follow_moved(&self) {
+        let running: Vec<(u32, Arc<DeviceRuntime>)> = self
+            .lock()
+            .device_sets
+            .iter()
+            .filter(|(_, state)| state.status == DeviceSetStatus::Running)
+            .map(|(id, state)| (*id, state.runtime.clone()))
+            .collect();
+        for (ds, runtime) in running {
+            if !lock_runtime(&runtime).moved() {
+                continue;
+            }
+            tracing::info!(ds, "the radio moved; opening it again where it is now");
+            self.stand_down_moved(ds);
+            self.reconnect(ds);
+        }
     }
 
     fn read_readouts(&self) {
@@ -131,14 +175,15 @@ impl Engine {
             .map(|(id, state)| (*id, state.runtime.clone()))
             .collect();
         for (device_set, runtime) in running {
-            match lock_runtime(&runtime).readouts() {
+            let readouts = lock_runtime(&runtime).readouts();
+            match readouts {
                 Ok(readouts) if readouts.is_empty() => {}
                 Ok(readouts) => self.emit(ServerEvent::DeviceReadouts {
                     device_set,
                     readouts,
                 }),
                 Err(error) => {
-                    tracing::warn!(ds = device_set, %error, "reading the radio's readouts failed")
+                    tracing::warn!(ds = device_set, %error, "reading the radio's readouts failed");
                 }
             }
         }
@@ -154,7 +199,8 @@ impl Engine {
             .collect();
         for (ds, agc, runtime) in running {
             let gains = if agc {
-                match lock_runtime(&runtime).agc_gains() {
+                let read_back = lock_runtime(&runtime).agc_gains();
+                match read_back {
                     Ok(gains) => gains,
                     Err(error) => {
                         tracing::warn!(ds, %error, "reading back the AGC gain failed");
@@ -186,8 +232,8 @@ impl Engine {
         let mut baseband_faults: Vec<(u32, u32, String)> = Vec::new();
         let mut history_faults: Vec<(u32, String)> = Vec::new();
         let mut changed: Vec<u32> = Vec::new();
-        for (id, s) in inner.device_sets.iter_mut() {
-            let now = s.overruns_total();
+        for (id, s) in &mut inner.device_sets {
+            let now = s.overruns_live();
             let delta = now.saturating_sub(s.overruns_seen);
             s.overruns_seen = now;
             let mut dirty = delta > 0;
@@ -207,12 +253,12 @@ impl Engine {
                 grown.push((*id, delta, s.take_worst_stall_ms(), began));
             }
             if let Some(rec) = &mut s.recording {
-                let samples = rec.shared.samples();
+                let samples = rec.take.shared.samples();
                 if samples != rec.samples_seen {
                     rec.samples_seen = samples;
                     dirty = true;
                 }
-                if let Some(error) = rec.shared.error()
+                if let Some(error) = rec.take.shared.error()
                     && !rec.error_seen
                 {
                     rec.error_seen = true;
@@ -221,12 +267,12 @@ impl Engine {
                 }
             }
             for (ch, recording) in &mut s.audio_recordings {
-                let frames = recording.shared.frames();
+                let frames = recording.take.shared.frames();
                 if frames != recording.frames_seen {
                     recording.frames_seen = frames;
                     dirty = true;
                 }
-                if let Some(error) = recording.shared.error()
+                if let Some(error) = recording.take.shared.error()
                     && !recording.error_seen
                 {
                     recording.error_seen = true;
@@ -235,12 +281,12 @@ impl Engine {
                 }
             }
             for (ch, recording) in &mut s.baseband_recordings {
-                let samples = recording.shared.samples();
+                let samples = recording.take.shared.samples();
                 if samples != recording.samples_seen {
                     recording.samples_seen = samples;
                     dirty = true;
                 }
-                if let Some(error) = recording.shared.error()
+                if let Some(error) = recording.take.shared.error()
                     && !recording.error_seen
                 {
                     recording.error_seen = true;
@@ -267,7 +313,7 @@ impl Engine {
                     dirty = true;
                 }
             }
-            if let Some(history) = &mut s.time_machine {
+            if let Some(history) = &mut s.pre_roll {
                 let held = history.handle.shared().held();
                 if held != history.held_seen {
                     history.held_seen = held;
@@ -303,6 +349,12 @@ impl Engine {
                     export_faults.push((*id, error));
                     dirty = true;
                 }
+            }
+            if s.transmit
+                .as_mut()
+                .is_some_and(crate::transmit::TransmitState::changed)
+            {
+                dirty = true;
             }
             if dirty {
                 changed.push(*id);
@@ -436,9 +488,13 @@ impl Engine {
             if state.status != DeviceSetStatus::Error {
                 return;
             }
-            (state.info.id(), state.settings.clone())
+            (
+                state.info.id(),
+                state.settings.clone(),
+                state.radio_use.receives(),
+            )
         };
-        let (device_id, stored_settings) = stored;
+        let (device_id, stored_settings, receive) = stored;
 
         let opened = self
             .registry
@@ -465,91 +521,72 @@ impl Engine {
         let gate = Arc::new(Mutex::new(FaultGate::Pending(None)));
         let fault_tx = self.fault_tx.clone();
         let handler_gate = gate.clone();
-        let runtime = match CaptureRuntime::start(device, &settings, blocking, move |err| {
-            let mut gate = handler_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &mut *gate {
-                FaultGate::Pending(slot) => *slot = Some(err),
-                FaultGate::Armed => {
-                    let _ = fault_tx.send((ds, err));
+        let runtime =
+            match CaptureRuntime::start(device, &settings, blocking, receive, move |err| {
+                let mut gate = handler_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &mut *gate {
+                    FaultGate::Pending(slot) => *slot = Some(err),
+                    FaultGate::Armed => {
+                        let _ = fault_tx.send((ds, err));
+                    }
                 }
-            }
-        }) {
-            Ok(runtime) => runtime,
-            Err(e) => {
-                self.note_reconnect_failure(ds, &e.to_string());
-                return;
-            }
-        };
-        let cmd_txs = runtime.command_senders();
-        let overruns = runtime.overruns_counters();
-        let stalls = runtime.stall_counters();
-        let clip_meters = runtime.clip_meters();
-        let runtime = Arc::new(DeviceRuntime::new(runtime));
+            }) {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    self.note_reconnect_failure(ds, &e.to_string());
+                    return;
+                }
+            };
+        let takeover = Takeover::of(runtime);
 
-        let (old_runtime, rebuilds, early_fault) = {
+        let (old_runtime, feeds, early_fault) = {
             let mut inner = self.lock();
-            let Some(state) = inner.device_sets.get_mut(&ds) else {
+            let returning = inner
+                .device_sets
+                .get_mut(&ds)
+                .filter(|state| state.status == DeviceSetStatus::Error);
+            let Some(state) = returning else {
                 drop(inner);
-                lock_runtime(&runtime).stop();
+                takeover.abandon();
                 return;
             };
-            if state.status != DeviceSetStatus::Error {
-                drop(inner);
-                lock_runtime(&runtime).stop();
-                return;
-            }
-            let early_fault = match std::mem::replace(
+            let gate_was = std::mem::replace(
                 &mut *gate
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
                 FaultGate::Armed,
-            ) {
+            );
+            let early_fault = match gate_was {
                 FaultGate::Pending(slot) => slot,
                 FaultGate::Armed => None,
             };
-            let old_runtime = std::mem::replace(&mut state.runtime, runtime);
-            state.cmd_txs = cmd_txs;
-            state.overruns = overruns;
-            state.overruns_seen = 0;
-            state.overruns_polled = None;
-            state.loss = None;
-            state.stalls = stalls;
-            state.clip_meters = clip_meters;
-            state.clipping.clear();
+            let rate_kept = sample_rate_of(&settings) == sample_rate_of(&state.settings);
+            let old_runtime = state.adopt(takeover);
             state.info = info;
             state.capabilities = capabilities;
             state.settings = settings;
             state.status = DeviceSetStatus::Running;
             state.error = None;
+            state.fault = None;
+            state.refused = None;
             state.playback = playback;
-            let rebuilds: Vec<RebuildEntry> = state
-                .channels
-                .iter()
-                .filter_map(|c| {
-                    state.media.get(&c.id).map(|m| RebuildEntry {
-                        id: c.id,
-                        stream: c.stream,
-                        settings: c.settings.clone(),
-                        sinks: m.sinks.clone(),
-                    })
-                })
-                .collect();
+            state.count_outage();
+            let feeds = if rate_kept {
+                inner.resume(ds)
+            } else {
+                inner.forfeit(ds, OTHER_RATE);
+                ChannelFeeds::default()
+            };
             inner.revision += 1;
-            (old_runtime, rebuilds, early_fault)
+            (old_runtime, feeds, early_fault)
         };
         lock_runtime(&old_runtime).stop();
         drop(old_runtime);
 
-        let mut dead: Vec<ChannelMedia> = Vec::new();
         self.arrays_after_reconnect(ds);
-        for rebuild in rebuilds {
-            self.rebuild_channel(ds, rebuild, &mut dead);
-        }
-        for handle in dead {
-            handle.shutdown();
-        }
+        rebuild_channels(self, ds, feeds);
         if let Some(err) = early_fault {
             tracing::warn!(ds, error = %err, "reconnected capture died immediately");
             self.mark_device_fault(ds, err);
@@ -583,22 +620,53 @@ impl Engine {
         }
     }
 
+    /// Opens a radio for whatever it can do, as a patch-free caller wants it.
     pub fn create_device_set(&self, device_id: &str) -> Result<u32, EngineError> {
-        self.refuse_reopen(device_id)?;
+        self.open_device_set(device_id, RadioUse::Both)
+    }
+
+    /// Opens a radio for `radio_use`, narrowed to what the radio can do.
+    pub fn open_device_set(
+        &self,
+        device_id: &str,
+        radio_use: RadioUse,
+    ) -> Result<u32, EngineError> {
+        let _claim = self.claim(device_id)?;
         let (info, device) = self.registry.open(device_id)?;
-        self.create_opened_set(info, device)
+        let resolved = info.id();
+        let _same_radio_other_spelling = (resolved != device_id)
+            .then(|| self.claim(&resolved))
+            .transpose()?;
+        self.create_opened_set(info, device, radio_use)
+    }
+
+    fn claim(&self, device_id: &str) -> Result<Claim<'_>, EngineError> {
+        let mut inner = self.lock();
+        if let Some(ds) = opened_as(&inner, device_id) {
+            return Err(EngineError::DeviceAlreadyOpen(device_id.to_owned(), ds));
+        }
+        if !inner.opening.insert(device_id.to_owned()) {
+            return Err(EngineError::DeviceOpening(device_id.to_owned()));
+        }
+        drop(inner);
+        Ok(Claim {
+            engine: self,
+            device_id: device_id.to_owned(),
+        })
     }
 
     pub(crate) fn create_opened_set(
         &self,
         info: sdrmm_wire::DeviceInfo,
         device: Box<dyn sdrmm_device::SdrDevice>,
+        radio_use: RadioUse,
     ) -> Result<u32, EngineError> {
         if let Err(already) = self.refuse_reopen(&info.id()) {
             drop(device);
             return Err(already);
         }
         let capabilities = device.capabilities().clone();
+        let radio_use = radio_use.within(capabilities.duplex);
         let settings = DeviceSettings {
             tuning: Some(Tuning::default()),
             ..device.settings().clone()
@@ -617,6 +685,7 @@ impl Engine {
             device,
             &settings,
             dc_block(&capabilities, &settings),
+            radio_use.receives(),
             move |err| {
                 let _ = fault_tx.send((id, err));
             },
@@ -635,7 +704,7 @@ impl Engine {
         let overruns = runtime.overruns_counters();
         let stalls = runtime.stall_counters();
         let clip_meters = runtime.clip_meters();
-        let faulted = {
+        let pending = {
             let mut inner = self.lock();
             inner.creating.remove(&id);
             let pending = inner.pending_faults.remove(&id);
@@ -661,15 +730,18 @@ impl Engine {
                     baseband_recordings: HashMap::new(),
                     channel_exports: HashMap::new(),
                     network_export: None,
-                    time_machine: None,
+                    transmit: None,
+                    pre_roll: None,
                     scanners: HashMap::new(),
                     hunts: HashMap::new(),
                     rate_patches: 0,
                     cmd_txs,
                     overruns,
+                    overruns_retired: 0,
                     overruns_seen: 0,
                     overruns_polled: None,
                     loss: None,
+                    down_since: None,
                     stalls,
                     clip_meters,
                     clipping: Vec::new(),
@@ -679,18 +751,17 @@ impl Engine {
                     held: BTreeMap::new(),
                     locked: BTreeSet::new(),
                     virtual_lanes: BTreeMap::new(),
+                    radio_use,
                 },
             );
             inner.revision += 1;
-            pending.is_some()
+            pending
         };
         self.emit(ServerEvent::StateChanged {
             scope: StateScope::All,
         });
-        if faulted {
-            self.emit(ServerEvent::StateChanged {
-                scope: StateScope::DeviceSet(id),
-            });
+        if let Some(err) = pending {
+            self.mark_device_fault(id, err);
         }
         Ok(id)
     }
@@ -705,13 +776,9 @@ impl Engine {
     }
 
     pub(crate) fn refuse_reopen(&self, device_id: &str) -> Result<(), EngineError> {
-        let inner = self.lock();
-        match inner
-            .device_sets
-            .iter()
-            .find(|(_, set)| set.info.id() == device_id)
-        {
-            Some((id, _)) => Err(EngineError::DeviceAlreadyOpen(device_id.to_owned(), *id)),
+        let opened = opened_as(&self.lock(), device_id);
+        match opened {
+            Some(ds) => Err(EngineError::DeviceAlreadyOpen(device_id.to_owned(), ds)),
             None => Ok(()),
         }
     }
@@ -720,14 +787,16 @@ impl Engine {
         let removed = {
             let mut inner = self.lock();
             let removed = inner.device_sets.remove(&ds);
-            if removed.is_some() {
+            if let Some(set) = &removed {
+                self.forget_faces(nodes_of(&set.channels));
+                inner.forfeit_feeds(ds, None);
                 inner.revision += 1;
             }
             removed
         };
         let removed = removed.ok_or(EngineError::DeviceSetNotFound(ds))?;
         self.arrays_lanes_lost(ds);
-        let finalized = teardown_set(removed);
+        let finalized = self.teardown_set(ds, removed);
         self.emit(ServerEvent::StateChanged {
             scope: StateScope::All,
         });
@@ -741,19 +810,18 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.shutdown_arrays();
-        let removed: Vec<DeviceSetState> = {
+        let removed: Vec<(u32, DeviceSetState)> = {
             let mut inner = self.lock();
             if inner.device_sets.is_empty() {
                 return;
             }
             inner.revision += 1;
-            std::mem::take(&mut inner.device_sets)
-                .into_values()
-                .collect()
+            self.face_statuses().clear();
+            std::mem::take(&mut inner.device_sets).into_iter().collect()
         };
         let mut finalized = false;
-        for set in removed {
-            finalized |= teardown_set(set);
+        for (ds, set) in removed {
+            finalized |= self.teardown_set(ds, set);
         }
         self.emit(ServerEvent::StateChanged {
             scope: StateScope::All,
@@ -855,10 +923,10 @@ impl Engine {
         after.merge_from(&delta);
         let scope = state.capabilities.per_stream;
         let change = |stream: u32| {
-            let now = lane_setup(&state.settings, stream, &scope);
+            let now = lane_setup(&state.settings, stream, scope);
             let next = [
-                lane_setup(&after, stream, &scope),
-                reached(&state.settings, &delta, stream, &scope),
+                lane_setup(&after, stream, scope),
+                reached(&state.settings, &delta, stream, scope),
             ];
             LaneChange {
                 setup: next.iter().any(|lane| *lane != now),
@@ -910,7 +978,9 @@ impl Engine {
         if !state.tunes_freely() {
             return None;
         }
-        plan_center(&state.capabilities, &state.settings, &state.channels)
+        let mut channels = state.channels.clone();
+        channels.extend(state.scan_edges());
+        plan_center(&state.capabilities, &state.settings, &channels)
     }
 
     pub(crate) fn patch_device_from(
@@ -978,7 +1048,7 @@ impl Engine {
                 Some(("exporting", "stop the export first"))
             } else if state.recording.is_some() {
                 Some(("recording", "stop the recording first"))
-            } else if state.time_machine.is_some() {
+            } else if state.pre_roll.is_some() {
                 Some(("holding history", "disarm the time machine first"))
             } else {
                 None
@@ -1025,7 +1095,7 @@ impl Engine {
             {
                 export.center_hz = center_hz;
             }
-            let history_center = state.time_machine.as_ref().map(|history| {
+            let history_center = state.pre_roll.as_ref().map(|history| {
                 state
                     .settings
                     .for_stream(history.stream, &state.capabilities.per_stream)
@@ -1033,8 +1103,7 @@ impl Engine {
                     .unwrap_or(DEFAULT_CENTER_HZ)
                     .round() as i64
             });
-            if let (Some(history), Some(center_hz)) = (state.time_machine.as_mut(), history_center)
-            {
+            if let (Some(history), Some(center_hz)) = (state.pre_roll.as_mut(), history_center) {
                 history.center_hz = center_hz;
             }
             let rate = sample_rate_of(&state.settings);
@@ -1057,7 +1126,8 @@ impl Engine {
                     .collect()
             };
             let old_capabilities = state.capabilities.clone();
-            if let Some(current) = lock_runtime(&state.runtime).capabilities() {
+            let current = lock_runtime(&state.runtime).capabilities();
+            if let Some(current) = current {
                 state.capabilities = current.shifted_by(state.settings.offset());
             }
             let settings = state.settings.clone();
@@ -1067,12 +1137,13 @@ impl Engine {
                 capabilities_changed: state.capabilities != old_capabilities,
             };
             inner.revision += 1;
+            inner.transmitters_follow(ds);
             (settings, blocking, patched, rebuilds, resized)
         };
         lock_runtime(&runtime).set_meta(&settings, blocking);
         let mut dead: Vec<ChannelMedia> = Vec::new();
         for rebuild in rebuilds {
-            self.rebuild_channel(ds, rebuild, &mut dead);
+            self.rebuild_channel(ds, rebuild, &mut dead, None);
         }
         for handle in dead {
             handle.shutdown();
@@ -1080,7 +1151,7 @@ impl Engine {
         if (resized || self.receivers_of(ds) != receivers_before)
             && let Err(error) = self.restart_lanes(ds)
         {
-            self.mark_device_fault(ds, DeviceError::Io(format!("lane restart: {error}")));
+            tracing::warn!(ds, %error, "lane restart failed");
         }
         self.emit(ServerEvent::StateChanged {
             scope: StateScope::DeviceSet(ds),
@@ -1182,7 +1253,7 @@ impl DeviceSetState {
             .map(|channel| channel.stream)
             .chain(self.recording.as_ref().map(|recording| recording.stream))
             .chain(self.network_export.as_ref().map(|export| export.stream))
-            .chain(self.time_machine.as_ref().map(|history| history.stream))
+            .chain(self.pre_roll.as_ref().map(|history| history.stream))
             .filter(|stream| *stream >= lanes)
             .min();
         match busy {
@@ -1205,7 +1276,7 @@ impl DeviceSetState {
                 "sample rate is locked while recording; stop the recording first".to_string(),
             ));
         }
-        if self.time_machine.is_some() {
+        if self.pre_roll.is_some() {
             return Err(EngineError::Recording(
                 "sample rate is locked while the time machine holds history; disarm it first"
                     .to_string(),

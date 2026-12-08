@@ -4,20 +4,26 @@ use std::{
 };
 
 use num_complex::Complex;
-use sdrmm_channels::array_processor::{
-    ArrayBlock, CalView, CorrectionView, LaneFormat, OutputSlots, ProcessorOutput, create_processor,
+use sdrmm_array::{
+    ArrayBlock, CalView, CorrectionView, LaneFormat, OutputSlots, Params, ProcessorOutput, Reading,
+    Settings, create_processor, df::DfParams,
 };
+use sdrmm_channels::NfmParams;
 use sdrmm_device::DeviceRegistry;
 use sdrmm_device_virtual::VirtualDriver;
 use sdrmm_wire::{
     ArrayGeometry, ArrayNode, ArrayOrientation, ArrayRecordingRequest, ArrayTuneRequest,
-    ArrayTuningMode, Attitude, ChannelParams, ChannelSettings, Coherence, DecoderEvent,
-    DeviceSettings, DfParams, DfReading, GainValue, HeldLane, NfmParams, PositionFix,
-    ProcessorGate, ProcessorParams, ProcessorReading, RdsUpdate, StreamSettings, VirtualLane,
-    Winding, array::ArrayElement,
+    ArrayTuningMode, Attitude, ChannelParams, ChannelSettings, Coherence, DeviceBackend,
+    DeviceSettings, DfReading, GainValue, HeldLane, PositionFix, ProcessorGate, ProcessorParams,
+    StreamSettings, VirtualLane, Winding, array::ArrayElement,
 };
 
 use super::{pose::PoseTrack, tuning::restore, *};
+
+/// `settings` as a spec carries them.
+fn wire<S: Settings>(settings: &S) -> ProcessorParams {
+    sdrmm_array::wire_params(settings).expect("settings serialize")
+}
 use crate::array::{COMMAND_SLOTS, LaneRef, PoseRing, ProcessorSpec, oriented};
 
 const ARRAY: &str = "array-1";
@@ -112,6 +118,7 @@ fn fix(at_ms: i64, heading_deg: f64, yaw_rate_dps: Option<f64>) -> PositionFix {
         speed_mps: Some(0.0),
         track_deg: None,
         time: stamp.to_string(),
+        time_synced: false,
         attitude: Attitude {
             heading_deg: Some(heading_deg),
             yaw_rate_dps,
@@ -128,8 +135,9 @@ fn nfm_at(frequency_hz: f64) -> ChannelSettings {
     ChannelSettings {
         frequency_hz,
         squelch: sdrmm_wire::Squelch::Off,
-        params: ChannelParams::Nfm(NfmParams::default()),
+        params: ChannelParams::new("nfm", &NfmParams::default()).expect("nfm settings"),
         blanker: Default::default(),
+        if_filter: Default::default(),
     }
 }
 
@@ -342,11 +350,35 @@ fn a_plausible_phone_clock_places_a_late_pose_at_its_own_time() {
         ..fix(0, 10.0, None)
     };
     let mut track = PoseTrack::default();
+    for late_ms in [400, 55, 480, 120] {
+        let received = i64::try_from(sdrmm_device::now_ns()).expect("fits");
+        let late = std::time::SystemTime::now() - Duration::from_millis(late_ms);
+        let placed = track.sample(Some(&stamped(late)), received);
+        let lag_ms = (received - placed.host_ns) as f64 * 1e-6;
+        assert!(
+            (lag_ms - late_ms as f64).abs() < 10.0,
+            "lag {lag_ms} of {late_ms}"
+        );
+    }
+    let mut synced = PoseTrack::default();
     let received = i64::try_from(sdrmm_device::now_ns()).expect("fits");
-    let late = std::time::SystemTime::now() - Duration::from_millis(400);
-    let placed = track.sample(Some(&stamped(late)), received);
-    let lag = received - placed.host_ns;
-    assert!((390_000_000..410_000_000).contains(&lag), "lag {lag}");
+    let slow = PositionFix {
+        time_synced: true,
+        ..stamped(std::time::SystemTime::now() - Duration::from_millis(900))
+    };
+    let lag_ms = (received - synced.sample(Some(&slow), received).host_ns) as f64 * 1e-6;
+    assert!(
+        (lag_ms - 900.0).abs() < 10.0,
+        "a synced fix keeps its time over a slow link: {lag_ms}"
+    );
+    let mut off = PoseTrack::default();
+    let received = i64::try_from(sdrmm_device::now_ns()).expect("fits");
+    let behind = std::time::SystemTime::now() - Duration::from_secs(5);
+    let soonest = off.sample(Some(&stamped(behind)), received);
+    assert_eq!(
+        soonest.host_ns, received,
+        "a clock that is off is placed by its soonest delivery"
+    );
     let ahead = std::time::SystemTime::now() + Duration::from_secs(30);
     let received = i64::try_from(sdrmm_device::now_ns()).expect("fits");
     let clamped = track.sample(Some(&stamped(ahead)), received);
@@ -354,6 +386,58 @@ fn a_plausible_phone_clock_places_a_late_pose_at_its_own_time() {
         clamped.host_ns <= received,
         "a pose never lands in the future"
     );
+}
+
+#[test]
+fn a_lane_whose_radio_restarted_is_a_lease_to_replace() {
+    let (engine, ds) = bench();
+    let caps = engine
+        .capabilities(ds)
+        .expect("the bench radio reports itself");
+    let (kept, _kept_writer) = TapPort::new();
+    let (fresh, _fresh_writer) = TapPort::new();
+    let (dead, _dead_writer) = TapPort::new();
+    let member = |slot: usize, port: &Arc<TapPort>| members::Member {
+        slot,
+        lane: LaneRef {
+            device_set: ds,
+            stream: slot as u32,
+        },
+        caps: caps.clone(),
+        settings: DeviceSettings::default(),
+        running: true,
+        port: Some(port.clone()),
+        in_flight: 0,
+        streams: 2,
+    };
+    let survey = members::Survey {
+        lanes: vec![
+            Some(LaneRef {
+                device_set: ds,
+                stream: 0,
+            }),
+            Some(LaneRef {
+                device_set: ds,
+                stream: 1,
+            }),
+        ],
+        members: vec![member(0, &kept), member(1, &fresh)],
+        positions: Vec::new(),
+    };
+    let held = vec![
+        Some(Lease {
+            port: kept.clone(),
+            id: 1,
+        }),
+        Some(Lease { port: dead, id: 1 }),
+    ];
+    assert_eq!(survey.restarted(&held), vec![1]);
+    let matched = vec![
+        Some(Lease { port: kept, id: 1 }),
+        Some(Lease { port: fresh, id: 1 }),
+    ];
+    assert!(survey.restarted(&matched).is_empty());
+    engine.remove_device_set(ds).expect("closes");
 }
 
 #[test]
@@ -425,15 +509,11 @@ fn a_failed_retune_puts_back_only_what_it_touched() {
     }
 }
 
-fn noise(lanes: usize, seed: &mut u64) -> Vec<Vec<Complex<f32>>> {
-    let mut next = || {
-        *seed = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((*seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-    };
+fn noise(lanes: u32, block: u32) -> Vec<Vec<Complex<f32>>> {
     (0..lanes)
-        .map(|_| (0..BLOCK).map(|_| Complex::new(next(), next())).collect())
+        .map(|lane| {
+            sdrmm_decoder_test_support::complex_noise(2 * (lanes * block + lane) + 1, 0.5, BLOCK)
+        })
         .collect()
 }
 
@@ -453,7 +533,7 @@ fn df_yaw_gate_fires_on_derived_rates() {
         tuning: ArrayTuningMode::Together,
         dc_block: false,
         in_flight: 0,
-        devices: [0; sdrmm_channels::array_processor::MAX_LANES],
+        devices: [0; sdrmm_array::MAX_LANES],
     };
     let shape = ArrayShape {
         positions: geometry.positions(5).expect("kraken positions"),
@@ -462,7 +542,7 @@ fn df_yaw_gate_fires_on_derived_rates() {
         tuning: ArrayTuningMode::Together,
     };
     let ctx = shape.ctx("df-yaw", &frame);
-    let params = ProcessorParams::Df(DfParams {
+    let params = Params::new(DfParams {
         report_ms: 100,
         ..DfParams::default()
     });
@@ -479,12 +559,11 @@ fn df_yaw_gate_fires_on_derived_rates() {
         let sample = track.sample(Some(&fix(at_ms, heading, None)), host_ns(at_ms));
         ring.push(sample);
     }
-    let mut report = ProcessorReading::empty("df");
-    let mut events = vec![DecoderEvent::Rds(RdsUpdate::default()); 2];
+    let mut report = sdrmm_array::reserved_reading(&params);
+    let mut bearings = vec![sdrmm_array::df::reserved_bearing(8); 2];
     let mut readings: Vec<DfReading> = Vec::new();
-    let mut seed = 7;
     for index in 0..200i64 {
-        let rendered = noise(5, &mut seed);
+        let rendered = noise(5, index as u32);
         let views: Vec<&[Complex<f32>]> = rendered.iter().map(Vec::as_slice).collect();
         let capture_ns = host_ns(0) + index * BLOCK_NS;
         let block = ArrayBlock {
@@ -506,12 +585,12 @@ fn df_yaw_gate_fires_on_derived_rates() {
         let mut out = ProcessorOutput::new(OutputSlots {
             report: report.as_mut(),
             surface: None,
-            events: &mut events,
+            bearings: &mut bearings,
             lanes: &mut [],
         });
         df.process(&block, &mut out);
         if out.tally().report
-            && let Some(ProcessorReading::Df(reading)) = &report
+            && let Some(reading) = report.as_ref().and_then(Reading::get::<DfReading>)
         {
             readings.push(reading.clone());
         }
@@ -532,7 +611,7 @@ fn probe_spec(node: &str) -> ProcessorSpec {
     ProcessorSpec {
         node: node.to_owned(),
         array: ARRAY.to_owned(),
-        params: ProcessorParams::Df(DfParams::default()),
+        params: wire(&DfParams::default()),
         lane_ports: Vec::new(),
         steer_from: None,
     }
@@ -540,16 +619,16 @@ fn probe_spec(node: &str) -> ProcessorSpec {
 
 #[cfg(feature = "probe")]
 fn probe_params(lane_ports: u8) -> ProcessorParams {
-    ProcessorParams::Probe(sdrmm_wire::processor::ProbeParams {
+    wire(&sdrmm_array::probe::ProbeParams {
         lane_ports,
-        ..sdrmm_wire::processor::ProbeParams::default()
+        ..sdrmm_array::probe::ProbeParams::default()
     })
 }
 
 #[cfg(feature = "probe")]
 #[test]
 fn processor_action_reaches_the_runner() {
-    use sdrmm_channels::array_processor::probe::take_probe_log;
+    use sdrmm_array::probe::take_probe_log;
 
     use crate::array::ProcessorAction;
 
@@ -561,7 +640,7 @@ fn processor_action_reaches_the_runner() {
         params: probe_params(0),
         ..probe_spec("probe-action")
     };
-    engine.apply_processor(spec).expect("the probe starts");
+    engine.apply_processor(&spec).expect("the probe starts");
     let mut log = take_probe_log("probe-action").expect("the probe logs its blocks");
     wait_for("a block", || log.pop());
     engine
@@ -575,11 +654,11 @@ fn processor_action_reaches_the_runner() {
         Err(EngineError::ProcessorNotFound(node)) if node == "ghost"
     ));
     engine
-        .apply_processor(probe_spec("df-action"))
+        .apply_processor(&probe_spec("df-action"))
         .expect("a df starts");
     assert!(matches!(
         engine.processor_action("df-action", ProcessorAction::ClearTracks),
-        Err(EngineError::Processor(text)) if text == "No tracks here"
+        Err(EngineError::Processor(text)) if text == "Not supported here"
     ));
     engine.remove_array(ARRAY).expect("the array stops");
     assert!(matches!(
@@ -606,7 +685,7 @@ fn a_refused_pose_is_an_error_and_counted() {
     entered.recv_timeout(WAIT).expect("the aggregator is held");
     let refused = (0..=COMMAND_SLOTS as i64).find_map(|at| {
         engine
-            .update_array_pose(ARRAY, Some(fix(at, 90.0, None)), host_ns(at))
+            .update_array_pose(ARRAY, Some(&fix(at, 90.0, None)), host_ns(at))
             .err()
     });
     assert!(
@@ -621,7 +700,7 @@ fn a_refused_pose_is_an_error_and_counted() {
     release.send(()).expect("the aggregator lets go");
     wait_for("room for poses", || {
         engine
-            .update_array_pose(ARRAY, Some(fix(100, 90.0, None)), host_ns(100))
+            .update_array_pose(ARRAY, Some(&fix(100, 90.0, None)), host_ns(100))
             .ok()
     });
     engine
@@ -643,9 +722,7 @@ fn an_applied_array_holds_its_lanes_and_serves_lane_outputs() {
         lane_ports: vec!["out".to_owned()],
         ..probe_spec("probe-lanes")
     };
-    engine
-        .apply_processor(spec.clone())
-        .expect("the probe starts");
+    engine.apply_processor(&spec).expect("the probe starts");
     let set = engine.snapshot().device_sets.remove(0);
     assert_eq!(set.held.len(), 5);
     assert!(set.held.iter().all(|lane| lane.array == ARRAY));
@@ -669,7 +746,7 @@ fn an_applied_array_holds_its_lanes_and_serves_lane_outputs() {
         "the snapshot carries the array"
     );
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             params: probe_params(0),
             lane_ports: Vec::new(),
             ..spec
@@ -764,7 +841,7 @@ fn tuning_an_array_moves_every_held_lane() {
 #[cfg(feature = "probe")]
 #[test]
 fn a_rate_change_keeps_the_array_and_rebuilds_its_processors() {
-    use sdrmm_channels::array_processor::probe::take_probe_log;
+    use sdrmm_array::probe::take_probe_log;
 
     let (engine, ds) = bench();
     engine
@@ -775,7 +852,7 @@ fn a_rate_change_keeps_the_array_and_rebuilds_its_processors() {
         lane_ports: vec!["out".to_owned()],
         ..probe_spec("probe-rate")
     };
-    engine.apply_processor(spec).expect("the probe starts");
+    engine.apply_processor(&spec).expect("the probe starts");
     let first = take_probe_log("probe-rate").expect("the probe logs");
     drop(first);
     engine
@@ -805,7 +882,7 @@ fn a_rate_change_keeps_the_array_and_rebuilds_its_processors() {
 #[cfg(feature = "probe")]
 #[test]
 fn replugging_the_anchor_keeps_the_array_and_its_lane_outputs() {
-    use sdrmm_channels::array_processor::probe::take_probe_log;
+    use sdrmm_array::probe::take_probe_log;
     use sdrmm_wire::ArrayFailure;
 
     let (engine, ds) = bench();
@@ -817,7 +894,7 @@ fn replugging_the_anchor_keeps_the_array_and_its_lane_outputs() {
         lane_ports: vec!["out".to_owned()],
         ..probe_spec("probe-replug")
     };
-    engine.apply_processor(spec).expect("the probe starts");
+    engine.apply_processor(&spec).expect("the probe starts");
     let mut log = take_probe_log("probe-replug").expect("the probe logs");
     let lane = engine.snapshot().device_sets[0].virtual_lanes[0].clone();
     let channel = engine
@@ -849,16 +926,140 @@ fn replugging_the_anchor_keeps_the_array_and_its_lane_outputs() {
 }
 
 #[cfg(feature = "probe")]
+fn sent_by(engine: &Engine, radio: u32) -> sdrmm_wire::TransmitStatus {
+    engine
+        .snapshot()
+        .device_sets
+        .into_iter()
+        .find(|set| set.id == radio)
+        .and_then(|set| set.transmit)
+        .expect("an armed transmitter")
+}
+
+#[cfg(feature = "probe")]
+fn sends_on(engine: &Engine, radio: u32, what: &str) -> sdrmm_wire::TransmitStatus {
+    let before = sent_by(engine, radio).samples;
+    wait_for(what, || {
+        let now = sent_by(engine, radio);
+        assert_eq!(now.error, None, "{what}");
+        (now.samples > before + 500_000).then_some(now)
+    })
+}
+
+#[cfg(feature = "probe")]
+#[test]
+fn a_transmitter_fed_from_a_lane_output_waits_out_a_replug_of_the_anchor() {
+    use crate::transmit::{TransmitRequest, TransmitSource};
+
+    const SENT_HZ: f64 = 446_000_000.0;
+    let (engine, ds) = bench();
+    engine
+        .apply_array(kraken_spec(ds))
+        .expect("the array starts");
+    let spec = ProcessorSpec {
+        params: probe_params(1),
+        lane_ports: vec!["out".to_owned()],
+        ..probe_spec("probe-feed")
+    };
+    engine.apply_processor(&spec).expect("the probe starts");
+    let lane = engine.snapshot().device_sets[0].virtual_lanes[0].clone();
+    let radio = engine
+        .create_device_set("virtual:halfduplex")
+        .expect("a radio to send from");
+    let tuned = DeviceSettings {
+        center_hz: Some(SENT_HZ),
+        tuning: Some(sdrmm_wire::Tuning::Manual),
+        ..DeviceSettings::default()
+    };
+    engine.patch_device(radio, tuned).expect("tuned");
+    let request = TransmitRequest {
+        node: "tx".to_owned(),
+        source: TransmitSource::Lane {
+            device_set: ds,
+            stream: lane.stream,
+        },
+        settings: sdrmm_wire::TransmitSettings {
+            frequency_hz: Some(SENT_HZ),
+            ..sdrmm_wire::TransmitSettings::default()
+        },
+    };
+    engine.arm_transmitter(radio, &request).expect("armed");
+    let before = sends_on(&engine, radio, "before the replug");
+
+    engine.mark_device_fault(ds, sdrmm_device::DeviceError::Io("pulled".to_owned()));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        sent_by(&engine, radio).error,
+        None,
+        "the outage ended the transmitter"
+    );
+    engine.reconnect(ds);
+    let after = sends_on(&engine, radio, "after the replug");
+    assert!(
+        after.underruns > before.underruns,
+        "the outage counts as an underrun"
+    );
+
+    engine.remove_array(ARRAY).expect("the array stops");
+    wait_for("the transmitter to hear its lane closed", || {
+        sent_by(&engine, radio)
+            .error
+            .filter(|said| said == "its source stopped")
+    });
+    engine.remove_device_set(radio).expect("closes");
+    engine.remove_device_set(ds).expect("closes");
+}
+
+#[cfg(feature = "probe")]
+#[test]
+fn a_hunt_on_a_lane_output_waits_out_a_replug_of_the_anchor() {
+    let (engine, ds) = bench();
+    engine
+        .apply_array(kraken_spec(ds))
+        .expect("the array starts");
+    let spec = ProcessorSpec {
+        params: probe_params(1),
+        lane_ports: vec!["out".to_owned()],
+        ..probe_spec("probe-hunt")
+    };
+    engine.apply_processor(&spec).expect("the probe starts");
+    let lane = engine.snapshot().device_sets[0].virtual_lanes[0].clone();
+    let channel = engine
+        .add_channel(ds, lane.stream, nfm_at(lane.center_hz))
+        .expect("a channel on the lane output");
+    engine
+        .start_hunt(ds, sdrmm_wire::HuntSettings::for_channel(channel))
+        .expect("hunting");
+    let hunt = |engine: &Engine| engine.snapshot().device_sets[0].hunts[0].clone();
+    let read = wait_for("a reading", || {
+        Some(hunt(&engine).readings).filter(|n| *n > 2)
+    });
+
+    engine.mark_device_fault(ds, sdrmm_device::DeviceError::Io("pulled".to_owned()));
+    assert_eq!(
+        hunt(&engine).error.as_deref(),
+        Some(crate::reattach::AWAITING_RADIO)
+    );
+    engine.reconnect(ds);
+    wait_for("a reading after the replug", || {
+        let now = hunt(&engine);
+        (now.error.is_none() && now.readings > read + 2).then_some(())
+    });
+    engine.remove_array(ARRAY).expect("the array stops");
+    engine.remove_device_set(ds).expect("closes");
+}
+
+#[cfg(feature = "probe")]
 #[test]
 fn a_rewired_lane_swaps_in_place() {
-    use sdrmm_channels::array_processor::probe::take_probe_log;
+    use sdrmm_array::probe::take_probe_log;
 
     let (engine, ds) = bench();
     let mut spec = kraken_spec(ds);
     spec.lanes = lanes(ds, 0..4);
     engine.apply_array(spec.clone()).expect("the array starts");
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             params: probe_params(0),
             ..probe_spec("probe-slot")
         })
@@ -908,11 +1109,11 @@ fn an_array_recording_lands_as_a_collection() {
         name: Some(name.to_owned()),
     };
     assert!(matches!(
-        engine.start_array_recording(ARRAY, named("a/b")),
+        engine.start_array_recording(ARRAY, &named("a/b")),
         Err(EngineError::Recording(text)) if text == "Bad name"
     ));
     let stem = engine
-        .start_array_recording(ARRAY, named("bank"))
+        .start_array_recording(ARRAY, &named("bank"))
         .expect("the array records");
     assert_eq!(stem, "bank");
     let recording = engine.array_statuses()[0]
@@ -921,7 +1122,7 @@ fn an_array_recording_lands_as_a_collection() {
         .expect("the status shows the recording");
     assert_eq!(recording.stem, "bank");
     assert!(matches!(
-        engine.start_array_recording(ARRAY, named("bank")),
+        engine.start_array_recording(ARRAY, &named("bank")),
         Err(EngineError::Recording(_))
     ));
     engine
@@ -933,7 +1134,7 @@ fn an_array_recording_lands_as_a_collection() {
         Err(EngineError::Recording(_))
     ));
     let again = engine
-        .start_array_recording(ARRAY, named("bank"))
+        .start_array_recording(ARRAY, &named("bank"))
         .expect("a second take records");
     assert_eq!(again, "bank-2", "a taken name gets a suffix");
     engine
@@ -960,12 +1161,12 @@ fn removing_an_array_never_blocks_the_engine() {
     engine
         .apply_array(kraken_spec(ds))
         .expect("the array starts");
-    let slow = ProcessorParams::Probe(sdrmm_wire::processor::ProbeParams {
+    let slow = wire(&sdrmm_array::probe::ProbeParams {
         block_drop_ms: 500,
-        ..sdrmm_wire::processor::ProbeParams::default()
+        ..sdrmm_array::probe::ProbeParams::default()
     });
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             params: slow,
             ..probe_spec("probe-slow")
         })
@@ -1005,12 +1206,12 @@ fn a_failed_processor_build_leaves_the_array_running() {
         .apply_array(kraken_spec(ds))
         .expect("the array starts");
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             params: probe_params(0),
             ..probe_spec("probe-ok")
         })
         .expect("the probe starts");
-    let refused = engine.apply_processor(ProcessorSpec {
+    let refused = engine.apply_processor(&ProcessorSpec {
         params: probe_params(1),
         lane_ports: vec!["nope".to_owned()],
         ..probe_spec("probe-bad")
@@ -1063,7 +1264,7 @@ fn a_failed_processor_build_leaves_the_array_running() {
 #[cfg(feature = "probe")]
 #[test]
 fn a_tuning_mode_change_spreads_the_lanes_and_rebuilds_the_processors() {
-    use sdrmm_channels::array_processor::probe::take_probe_log;
+    use sdrmm_array::probe::take_probe_log;
 
     let (engine, ds) = bench();
     let mut spec = kraken_spec(ds);
@@ -1073,7 +1274,7 @@ fn a_tuning_mode_change_spreads_the_lanes_and_rebuilds_the_processors() {
     });
     engine.apply_array(spec.clone()).expect("the array starts");
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             params: probe_params(0),
             ..probe_spec("probe-mode")
         })
@@ -1086,7 +1287,7 @@ fn a_tuning_mode_change_spreads_the_lanes_and_rebuilds_the_processors() {
     let centers: Vec<f64> = (0..5)
         .filter_map(|stream| held_lane_center(&engine, ds, stream))
         .collect();
-    let offsets = sdrmm_dsp::stitch::auto_offsets(5, status.sample_rate);
+    let offsets = sdrmm_dsp::measure::stitch::auto_offsets(5, status.sample_rate);
     assert_eq!(centers.len(), 5);
     assert!(offsets[0] < 0.0 && offsets[4] > 0.0);
     for (center, offset) in centers.iter().zip(&offsets) {
@@ -1186,10 +1387,10 @@ fn a_processor_whose_retune_failed_is_rebuilt() {
         .apply_array(kraken_spec(ds))
         .expect("the array starts");
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             node: "df-rebuild".to_owned(),
             array: ARRAY.to_owned(),
-            params: ProcessorParams::Df(DfParams::default()),
+            params: wire(&DfParams::default()),
             lane_ports: Vec::new(),
             steer_from: None,
         })
@@ -1219,14 +1420,14 @@ fn a_processor_whose_retune_failed_is_rebuilt() {
 #[cfg(feature = "probe")]
 #[test]
 fn a_probe_whose_retune_failed_comes_back_as_a_new_build() {
-    use sdrmm_channels::array_processor::probe::take_probe_log;
+    use sdrmm_array::probe::take_probe_log;
 
     let (engine, ds) = bench();
     engine
         .apply_array(kraken_spec(ds))
         .expect("the array starts");
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             params: probe_params(0),
             ..probe_spec("probe-rebuild")
         })
@@ -1292,7 +1493,7 @@ struct Watching {
 }
 
 impl sdrmm_device::DeviceDriver for Watching {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         self.inner.id()
     }
 
@@ -1398,10 +1599,10 @@ fn a_processor_the_array_had_no_room_to_drop_stays_until_it_can() {
         .apply_array(kraken_spec(ds))
         .expect("the array starts");
     engine
-        .apply_processor(ProcessorSpec {
+        .apply_processor(&ProcessorSpec {
             node: "df-busy".to_owned(),
             array: ARRAY.to_owned(),
-            params: ProcessorParams::Df(DfParams::default()),
+            params: wire(&DfParams::default()),
             lane_ports: Vec::new(),
             steer_from: None,
         })
@@ -1417,7 +1618,7 @@ fn a_processor_the_array_had_no_room_to_drop_stays_until_it_can() {
     entered.recv_timeout(WAIT).expect("the aggregator is held");
     let full = (0..=COMMAND_SLOTS as i64).any(|at| {
         engine
-            .update_array_pose(ARRAY, Some(fix(at, 90.0, None)), host_ns(at))
+            .update_array_pose(ARRAY, Some(&fix(at, 90.0, None)), host_ns(at))
             .is_err()
     });
     assert!(full, "the command queue fills");
@@ -1488,7 +1689,7 @@ struct Stalling {
 }
 
 impl sdrmm_device::DeviceDriver for Stalling {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         self.inner.id()
     }
 

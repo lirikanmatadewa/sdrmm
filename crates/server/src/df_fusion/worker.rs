@@ -167,7 +167,7 @@ fn fix_record(sighting: &Sighting, estimate: DfEstimate) -> DecodedRecord {
         channel: NO_CHANNEL,
         at: sighting.at.clone(),
         freq_hz: sighting.bearing.freq_hz.unwrap_or(0.0),
-        event: DecoderEvent::DfFix(estimate),
+        event: DecoderEvent::of(&estimate),
         sinks: Vec::new(),
         callsign: None,
         view: None,
@@ -184,7 +184,7 @@ fn nav_record(node: &str, guide: NavGuide) -> DecodedRecord {
         channel: NO_CHANNEL,
         at: format!("{:.9}", jiff::Timestamp::now()),
         freq_hz: 0.0,
-        event: DecoderEvent::Nav(guide),
+        event: DecoderEvent::of(&guide),
         sinks: Vec::new(),
         view: None,
         callsign: None,
@@ -192,10 +192,7 @@ fn nav_record(node: &str, guide: NavGuide) -> DecodedRecord {
 }
 
 fn emit(engine: &Engine, node: &str, state: DfFusionState) {
-    engine.emit_event(ServerEvent::DfFusionUpdate {
-        node: node.to_owned(),
-        state: Box::new(state),
-    });
+    engine.emit_event(ServerEvent::fusion_update(node.to_owned(), state));
 }
 
 fn publish_frame(surfaces: Option<&SurfaceHub>, node: &str, frame: FusionGridOwned) {

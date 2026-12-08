@@ -1,36 +1,46 @@
-use std::{
-    f64::consts::{PI, TAU},
-    sync::LazyLock,
-};
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{ClickProfile, Control, KindSpec, NumberSpec, SettingField};
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+mod encoder;
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub(crate) use encoder::ssb_encoder;
+pub use encoder::{SsbEncoderSettings, SsbModulator};
+pub use model::*;
+use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{Agc, FirC, RealDecimator, design_bandpass, design_lowpass};
+use sdrmm_dsp::Agc;
 use sdrmm_modem::analog::{
     Sideband as EngineSideband, SsbDemod, SsbDetector, SsbMethod, SsbParams as SsbWaveform,
 };
-use sdrmm_wire::{
-    CallGate, ChannelDescriptor, ChannelParams, ChannelSettings, DecoderFamily, Sideband, SsbParams,
-};
+use sdrmm_wire::{CallGate, ChannelDescriptor, ChannelSettings, DecoderFamily, Sideband};
 
-use crate::{
-    AUDIO_RATE, ChannelCtx, ChannelError, ChannelOutputs, ChannelRx, ChannelTx, TxPayload,
-    check_input_rate, clamp_full_scale,
-    tx::{Burst, TxQueue},
+use sdrmm_decoder::{
+    AUDIO_RATE, Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, check_input_rate,
     voice_leveller,
 };
+use sdrmm_dsp::audio::clip::clamp_full_scale;
 
 pub(crate) const PASSBAND_LOW_HZ: f64 = 100.0;
 const FILTER_TAPS: usize = 257;
+const AUDIO_TAPS: usize = FILTER_TAPS;
 
 static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescriptor {
     type_id: "ssb".to_owned(),
     name: "SSB".to_owned(),
     summary: "Single sideband voice, USB or LSB".to_owned(),
-    family: DecoderFamily::AnalogVoice,
+    family: DecoderFamily::ANALOG_VOICE,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: 3_000.0,
     input_rate_hz: 48_000.0,
     has_audio: true,
     calls: Some(CallGate::Squelch),
+    click: ClickProfile::Detector,
+    levels_audio: true,
+    analog_voice: true,
     ..ChannelDescriptor::default()
 });
 
@@ -39,29 +49,13 @@ pub struct SsbChannel {
     leveller: Agc,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&SsbParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Ssb(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "ssb channel got {} params",
-            other.type_id()
-        ))),
-    }
+fn params(settings: &ChannelSettings) -> Result<SsbParams, ChannelError> {
+    sdrmm_decoder::settings_within(settings, ssb_form)
 }
 
-pub(crate) fn waveform(p: &SsbParams) -> Result<SsbWaveform, ChannelError> {
+pub(crate) fn waveform(p: &SsbParams) -> SsbWaveform {
     let rate = DESCRIPTOR.input_rate_hz;
-    if !(p.bandwidth_hz.is_finite()
-        && p.bandwidth_hz > PASSBAND_LOW_HZ
-        && p.bandwidth_hz < rate / 2.0)
-    {
-        return Err(ChannelError::InvalidSettings(format!(
-            "ssb bandwidth must be in ({PASSBAND_LOW_HZ}, {}) Hz, got {}",
-            rate / 2.0,
-            p.bandwidth_hz
-        )));
-    }
-    Ok(SsbWaveform {
+    SsbWaveform {
         sideband: match p.sideband {
             Sideband::Usb => EngineSideband::Upper,
             Sideband::Lsb => EngineSideband::Lower,
@@ -71,37 +65,35 @@ pub(crate) fn waveform(p: &SsbParams) -> Result<SsbWaveform, ChannelError> {
         bandwidth: p.bandwidth_hz / rate,
         band_taps: FILTER_TAPS,
         audio_taps: FILTER_TAPS,
-    })
+    }
 }
 
-pub(crate) fn sideband_filter(p: &SsbParams) -> Result<FirC, ChannelError> {
-    let band = waveform(p)?.band();
-    let half_width = (band.high - band.low) / 2.0;
-    let prototype = design_lowpass(band.taps, half_width);
-    Ok(FirC::from_lowpass(&prototype, (band.high + band.low) / 2.0))
+fn demodulator(p: &SsbParams) -> SsbDemod {
+    SsbDemod::new(&waveform(p), SsbDetector::Filter, false)
 }
 
-fn demodulator(p: &SsbParams) -> Result<SsbDemod, ChannelError> {
-    Ok(SsbDemod::new(&waveform(p)?, SsbDetector::Filter, false))
-}
-
-impl ChannelRx for SsbChannel {
+impl NativeChannel for SsbChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let p = params(&settings)?;
         Ok(Self {
-            demod: demodulator(p)?,
+            demod: demodulator(&p).holding(ctx.largest_block),
             leveller: voice_leveller(),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for SsbChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         let p = params(&settings)?;
-        self.demod = demodulator(p)?;
+        self.demod = demodulator(&p);
         Ok(())
     }
 
@@ -115,124 +107,73 @@ impl ChannelRx for SsbChannel {
     }
 }
 
-const HILBERT_TAPS: usize = 257;
-const AUDIO_TAPS: usize = FILTER_TAPS;
-
-fn hilbert_taps() -> Vec<f32> {
-    let center = (HILBERT_TAPS / 2) as i64;
-    (0..HILBERT_TAPS)
-        .map(|k| {
-            let n = k as i64 - center;
-            if n.unsigned_abs().is_multiple_of(2) {
-                return 0.0;
-            }
-            let phase = TAU * k as f64 / (HILBERT_TAPS - 1) as f64;
-            let window = 0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos();
-            (window * 2.0 / (PI * n as f64)) as f32
-        })
-        .collect()
-}
-
-fn delay_taps() -> Vec<f32> {
-    let mut taps = vec![0.0; HILBERT_TAPS];
-    taps[HILBERT_TAPS / 2] = 1.0;
-    taps
-}
-
-fn audio_bandpass(p: &SsbParams) -> Result<RealDecimator, ChannelError> {
+fn channel_filter(p: &SsbParams) -> FilterSpec {
+    let band = waveform(p).band();
     let rate = DESCRIPTOR.input_rate_hz;
-    sideband_filter(p)?;
-    Ok(RealDecimator::new(
-        &design_bandpass(AUDIO_TAPS, PASSBAND_LOW_HZ / rate, p.bandwidth_hz / rate),
-        1,
-    ))
+    FilterSpec::band(band.taps, band.low * rate, band.high * rate)
 }
 
-pub struct SsbTx {
-    queue: TxQueue<Complex<f32>>,
-    sideband: Sideband,
-    audio_bp: RealDecimator,
-    hilbert: RealDecimator,
-    delay: RealDecimator,
-    shaped: Vec<f32>,
-    in_phase: Vec<f32>,
-    quadrature: Vec<f32>,
-    burst: Burst,
+fn ssb_signatures() -> Vec<SignalSignature> {
+    vec![SignalSignature::new(
+        "SSB voice",
+        &[Modulation::Ssb],
+        HzRange::new(1_500.0, 4_000.0),
+        "one sideband, no carrier",
+    )]
 }
 
-impl ChannelTx for SsbTx {
-    fn descriptor() -> &'static ChannelDescriptor {
-        &DESCRIPTOR
+/// Takes the heard sideband and width, and tunes to the suppressed carrier at the band edge.
+fn ssb_tune(signal: &sdrmm_wire::IdentSignal, p: &mut SsbParams) -> f64 {
+    p.sideband = signal.sideband.unwrap_or(Sideband::Usb);
+    p.bandwidth_hz = signal.bandwidth_hz.clamp(1500.0, 6000.0);
+    match p.sideband {
+        Sideband::Usb => -p.bandwidth_hz / 2.0,
+        Sideband::Lsb => p.bandwidth_hz / 2.0,
     }
+}
 
-    fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
-        check_input_rate(ctx, &DESCRIPTOR)?;
-        let p = params(&settings)?;
-        Ok(Self {
-            queue: TxQueue::new(DESCRIPTOR.type_id.as_str(), f64::from(AUDIO_RATE)),
-            sideband: p.sideband,
-            audio_bp: audio_bandpass(p)?,
-            hilbert: RealDecimator::new(&hilbert_taps(), 1),
-            delay: RealDecimator::new(&delay_taps(), 1),
-            shaped: Vec::new(),
-            in_phase: Vec::new(),
-            quadrature: Vec::new(),
-            burst: Burst::new(ctx.input_rate),
-        })
+pub(crate) fn ssb_decoder() -> Native<SsbParams> {
+    let decoder = Native::new::<SsbChannel>(|p: &SsbParams| match p.sideband {
+        Sideband::Usb => (PASSBAND_LOW_HZ, p.bandwidth_hz),
+        Sideband::Lsb => (-p.bandwidth_hz, -PASSBAND_LOW_HZ),
+    })
+    .lossless("analog audio carries no frames")
+    .filter(|p| Ok(channel_filter(p)))
+    .signatures(ssb_signatures)
+    .tune(ssb_tune)
+    .form(ssb_form)
+    .kinds(ssb_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
-        let p = params(&settings)?;
-        self.audio_bp = audio_bandpass(p)?;
-        self.sideband = p.sideband;
-        Ok(())
-    }
+pub(crate) fn ssb_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new("sideband", "Side", Control::choice::<Sideband>()).title("Sideband"),
+        SettingField::new("bandwidth_hz", "BW", NumberSpec::hz(200.0, 10_000.0, 100.0))
+            .title("SSB bandwidth"),
+    ]
+}
 
-    fn submit(&mut self, payload: TxPayload) -> Result<(), ChannelError> {
-        let TxPayload::Audio(pcm) = payload else {
-            return Err(ChannelError::InvalidPayload(
-                "ssb carries audio, not frames".to_owned(),
-            ));
-        };
-        self.queue.accept(pcm.len())?;
-        self.audio_bp.process(&pcm, &mut self.shaped);
-        self.hilbert.process(&self.shaped, &mut self.quadrature);
-        self.delay.process(&self.shaped, &mut self.in_phase);
-        let sign = match self.sideband {
-            Sideband::Usb => 1.0,
-            Sideband::Lsb => -1.0,
-        };
-        for (&i, &q) in self.in_phase.iter().zip(self.quadrature.iter()) {
-            let sample = Complex::new(i, sign * q);
-            let norm = sample.norm();
-            self.queue
-                .push(if norm > 1.0 { sample / norm } else { sample });
-        }
-        Ok(())
-    }
-
-    fn generate(&mut self, out: &mut [Complex<f32>]) -> usize {
-        let mut written = 0;
-        for slot in out {
-            let Some(envelope) = self.burst.next(!self.queue.is_empty()) else {
-                break;
-            };
-            *slot = self.queue.pop().unwrap_or_default() * envelope;
-            written += 1;
-        }
-        written
-    }
+fn ssb_kinds() -> Vec<KindSpec> {
+    vec![]
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests {
-    use sdrmm_wire::NfmParams;
+    use sdrmm_wire::ChannelParams;
 
     use super::*;
-    use crate::{
-        synth::{burst, tone_audio},
-        testutil::{complex_tone, component, dominant_tone, rms, run_ragged, settings, tone_power},
+    use sdrmm_decoder::encoder::burst;
+    use sdrmm_decoder::encoder::{Carries, EncoderError, Modulator, NativeModulator, TxPayload};
+    use sdrmm_decoder_test_support::{
+        complex_tone, component, dominant_tone, rms, run_ragged, settings, tone_power,
     };
+    use sdrmm_modem::synth::tone_audio;
 
     const RATE: f64 = 48_000.0;
 
@@ -245,22 +186,33 @@ mod tests {
     }
 
     const fn ctx() -> ChannelCtx {
-        ChannelCtx { input_rate: RATE }
+        ChannelCtx::at(RATE)
     }
 
     fn voice_settings(sideband: Sideband) -> ChannelSettings {
-        settings(ChannelParams::Ssb(SsbParams {
-            sideband,
-            bandwidth_hz: 2_700.0,
-        }))
+        settings(
+            ChannelParams::of(&SsbParams {
+                sideband,
+                bandwidth_hz: 2_700.0,
+            })
+            .expect("ssb settings"),
+        )
     }
 
     fn channel(sideband: Sideband) -> SsbChannel {
         SsbChannel::new(ctx(), voice_settings(sideband)).unwrap()
     }
 
+    fn modulator(sideband: Sideband) -> SsbModulator {
+        SsbModulator::new(&SsbEncoderSettings {
+            sideband,
+            bandwidth_hz: 2_700.0,
+        })
+        .unwrap()
+    }
+
     fn excite(sideband: Sideband, audio: Vec<f32>) -> Vec<Complex<f32>> {
-        let mut tx = SsbTx::new(ctx(), voice_settings(sideband)).unwrap();
+        let mut tx = modulator(sideband);
         tx.submit(TxPayload::Audio(audio)).unwrap();
         burst(&mut tx)
     }
@@ -338,10 +290,16 @@ mod tests {
     #[test]
     fn apply_narrower_bandwidth_keeps_demodulating() {
         let mut chan = channel(Sideband::Usb);
-        chan.apply(settings(ChannelParams::Ssb(SsbParams {
-            sideband: Sideband::Usb,
-            bandwidth_hz: 2_000.0,
-        })))
+        chan.apply(
+            settings(
+                ChannelParams::of(&SsbParams {
+                    sideband: Sideband::Usb,
+                    bandwidth_hz: 2_000.0,
+                })
+                .expect("ssb settings"),
+            ),
+            &mut ChannelOutputs::default(),
+        )
         .unwrap();
         let audio = run_ragged(&mut chan, &complex_tone(1_000.0 / RATE, 48_000));
         let (freq, ratio) = dominant_tone(&audio[2_000..14_000], RATE);
@@ -352,7 +310,10 @@ mod tests {
     #[test]
     fn mismatched_params_variant_is_rejected() {
         let mut chan = channel(Sideband::Usb);
-        let err = chan.apply(settings(ChannelParams::Nfm(NfmParams::default())));
+        let err = chan.apply(
+            settings(ChannelParams::bare("nfm")),
+            &mut ChannelOutputs::default(),
+        );
         assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
     }
 
@@ -406,9 +367,8 @@ mod tests {
     }
 
     #[test]
-    fn tx_apply_switches_the_sideband() {
-        let mut tx = SsbTx::new(ctx(), voice_settings(Sideband::Usb)).unwrap();
-        tx.apply(voice_settings(Sideband::Lsb)).unwrap();
+    fn tx_sends_the_lower_sideband_below_the_carrier() {
+        let mut tx = modulator(Sideband::Lsb);
         tx.submit(TxPayload::Audio(tone_audio(1_500.0, 1.0, RATE, 48_000)))
             .unwrap();
         let iq = burst(&mut tx);
@@ -419,7 +379,7 @@ mod tests {
 
     #[test]
     fn tx_radiates_nothing_until_audio_is_submitted() {
-        let mut tx = SsbTx::new(ctx(), voice_settings(Sideband::Usb)).unwrap();
+        let mut tx = modulator(Sideband::Usb);
         let mut block = [Complex::new(9.0, 9.0); 64];
         assert_eq!(tx.generate(&mut block), 0);
         assert_eq!(block[0], Complex::new(9.0, 9.0));
@@ -427,38 +387,34 @@ mod tests {
 
     #[test]
     fn tx_rejects_a_frame_payload_and_a_backlog_past_the_bound() {
-        let mut tx = SsbTx::new(ctx(), voice_settings(Sideband::Usb)).unwrap();
+        let mut tx = modulator(Sideband::Usb);
         assert!(matches!(
             tx.submit(TxPayload::Frame(vec![0x7E])),
-            Err(ChannelError::InvalidPayload(_))
+            Err(EncoderError::WrongPayload {
+                takes: Carries::Audio,
+                ..
+            })
         ));
-        let over = (crate::tx::MAX_QUEUE_S * f64::from(AUDIO_RATE)) as usize + 1;
+        let over = (sdrmm_modem::keying::MAX_QUEUE_S * f64::from(AUDIO_RATE)) as usize + 1;
         assert!(matches!(
             tx.submit(TxPayload::Audio(vec![0.0; over])),
-            Err(ChannelError::InvalidPayload(_))
+            Err(EncoderError::Backlog(_))
         ));
         let mut block = [Complex::new(0.0, 0.0); 16];
         assert_eq!(tx.generate(&mut block), 0);
     }
 
     #[test]
-    fn tx_rejects_mismatched_params_and_out_of_range_bandwidth() {
-        let built = SsbTx::new(ctx(), settings(ChannelParams::Nfm(NfmParams::default())));
-        assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
-        let built = SsbTx::new(
-            ctx(),
-            settings(ChannelParams::Ssb(SsbParams {
+    fn tx_refuses_a_bandwidth_off_its_form() {
+        for bandwidth_hz in [50.0, 24_000.0, f64::NAN] {
+            let built = SsbModulator::new(&SsbEncoderSettings {
                 sideband: Sideband::Usb,
-                bandwidth_hz: 50.0,
-            })),
-        );
-        assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
-        let built = SsbTx::new(
-            ChannelCtx {
-                input_rate: 240_000.0,
-            },
-            voice_settings(Sideband::Usb),
-        );
-        assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
+                bandwidth_hz,
+            });
+            assert!(
+                matches!(built, Err(EncoderError::Settings { .. })),
+                "{bandwidth_hz}"
+            );
+        }
     }
 }

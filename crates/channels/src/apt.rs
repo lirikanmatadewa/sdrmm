@@ -1,9 +1,15 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Control, KindSpec, SettingField};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 mod envelope;
 pub(crate) mod geometry;
 mod picture;
 mod sync;
 mod telemetry;
-mod track;
 
 use std::sync::LazyLock;
 
@@ -11,20 +17,17 @@ use envelope::{CHUNK, Envelope, track_rate};
 use geometry::LINE_SECONDS;
 use num_complex::Complex;
 use picture::Picture;
-use sdrmm_dsp::{Decimator, design_lowpass};
-use sdrmm_wire::{
-    AptImage, AptParams, ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent,
-    DecoderFamily, EventKind,
-};
+use sdrmm_dsp::SampleHistory;
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily, EventKind};
 use sync::{Acquisition, LineClock, SyncDetector};
-use track::Track;
 
-use crate::{
-    ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, DecodedImage,
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, DecodedImage, NativeChannel, VideoPicture,
     check_input_rate,
 };
 
 pub(crate) const INPUT_RATE_HZ: f64 = 60_000.0;
+pub(crate) const TRACK_CAPACITY: usize = 1 << 16;
 const FILTER_TAPS: usize = 127;
 const LOST_SYNC_LIMIT: u16 = 16;
 const MIN_KEPT_LINES: usize = 16;
@@ -36,36 +39,28 @@ static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescrip
     type_id: "apt".to_owned(),
     name: "NOAA APT".to_owned(),
     summary: "NOAA weather satellite pictures".to_owned(),
-    family: DecoderFamily::Weather,
+    family: DecoderFamily::WEATHER,
+    verification: sdrmm_wire::Verification::OwnModulator,
     bandwidth_hz: 40_000.0,
     input_rate_hz: INPUT_RATE_HZ,
     has_audio: false,
     has_video: true,
-    emits: vec![EventKind::Apt],
+    emits: vec![EventKind::named("apt")],
     ..ChannelDescriptor::default()
 });
 
-pub(crate) fn occupied_band(_p: &AptParams) -> (f64, f64) {
+pub(crate) fn occupied_band() -> (f64, f64) {
     let half = DESCRIPTOR.bandwidth_hz / 2.0;
     (-half, half)
 }
 
-pub(crate) fn channel_filter(p: &AptParams) -> Result<ChannelFilter, ChannelError> {
-    let (_, half) = occupied_band(p);
-    Ok(ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(FILTER_TAPS, half / INPUT_RATE_HZ),
-        1,
-    )))
+pub(crate) fn channel_filter() -> FilterSpec {
+    let (_, half) = occupied_band();
+    FilterSpec::lowpass(FILTER_TAPS, half)
 }
 
-fn params(settings: &ChannelSettings) -> Result<&AptParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::Apt(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "apt channel got {} params",
-            other.type_id()
-        ))),
-    }
+fn params(settings: &ChannelSettings) -> Result<AptParams, ChannelError> {
+    sdrmm_decoder::settings_of::<AptParams>(settings)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +72,7 @@ enum Ending {
 
 pub struct AptChannel {
     envelope: Envelope,
-    track: Track,
+    track: SampleHistory,
     detector: SyncDetector,
     acquisition: Acquisition,
     clock: LineClock,
@@ -85,7 +80,6 @@ pub struct AptChannel {
     rate: f64,
     line: f64,
     keep_partial: bool,
-    abandoned: bool,
     seq: u32,
 }
 
@@ -141,9 +135,7 @@ impl AptChannel {
         self.picture
             .store_line(&self.track, self.clock.start, self.clock.len, synced);
         self.clock.next_line();
-        if self.picture.progress_due() {
-            out.video.push(self.picture.snapshot(self.picture.lines));
-        }
+        self.picture.redraw(out);
         if self.picture.full() {
             self.finish(Ending::Capped, out);
             self.picture.begin(self.clock.start);
@@ -175,8 +167,8 @@ impl AptChannel {
         }
         self.seq = self.seq.wrapping_add(1);
         let duration_ms = (lines as f64 * self.clock.len / self.rate * 1_000.0) as u32;
-        let picture = self.picture.snapshot(lines);
-        out.events.push(DecoderEvent::Apt(AptImage {
+        let picture = VideoPicture::drawn(|picture| self.picture.draw(lines, picture));
+        out.events.push(DecoderEvent::of(&AptImage {
             seq: self.seq,
             lines: picture.height,
             complete,
@@ -184,30 +176,20 @@ impl AptChannel {
             channel_a: self.picture.channel_a,
             channel_b: self.picture.channel_b,
         }));
-        out.video.push(picture.clone());
-        out.images.push(DecodedImage {
-            source: SOURCE,
+        out.publish(DecodedImage {
+            source: SOURCE.into(),
             mode: self.picture.mode(),
             complete,
             lines: picture.height,
             picture,
         });
     }
-
-    fn flush_abandoned(&mut self, out: &mut ChannelOutputs) {
-        if !self.abandoned {
-            return;
-        }
-        self.abandoned = false;
-        self.emit(Ending::Aborted, out);
-    }
 }
 
-impl ChannelRx for AptChannel {
+impl NativeChannel for AptChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
         let p = params(&settings)?;
@@ -215,7 +197,7 @@ impl ChannelRx for AptChannel {
         let line = LINE_SECONDS * rate;
         Ok(Self {
             envelope: Envelope::new(ctx.input_rate),
-            track: Track::new(),
+            track: SampleHistory::new(TRACK_CAPACITY),
             detector: SyncDetector::new(rate),
             acquisition: Acquisition::default(),
             clock: LineClock::new(line),
@@ -223,27 +205,29 @@ impl ChannelRx for AptChannel {
             rate,
             line,
             keep_partial: p.keep_partial,
-            abandoned: false,
             seq: 0,
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
+impl Channel for AptChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
         self.keep_partial = params(&settings)?.keep_partial;
         Ok(())
     }
 
-    fn retuned(&mut self) {
+    fn retuned(&mut self, out: &mut ChannelOutputs) {
         if self.picture.active {
             self.picture.active = false;
-            self.abandoned = true;
+            self.emit(Ending::Aborted, out);
         }
-        self.envelope.reset();
-        self.acquisition.restart(self.track.head());
     }
 
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
-        self.flush_abandoned(out);
         for chunk in iq.chunks(CHUNK) {
             self.envelope.process(chunk, &mut self.track);
             self.advance(out);
@@ -251,5 +235,31 @@ impl ChannelRx for AptChannel {
     }
 }
 
+pub(crate) fn apt_decoder() -> Native<AptParams> {
+    let decoder = Native::new::<AptChannel>(|_| occupied_band())
+        .lossless("an analog picture carries no check")
+        .filter(|_| Ok(channel_filter()))
+        .home(137_100_000.0)
+        .form(apt_form)
+        .kinds(apt_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn apt_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new("keep_partial", "Partial", Control::Toggle)
+            .title("Keep unfinished passes"),
+    ]
+}
+
+fn apt_kinds() -> Vec<KindSpec> {
+    vec![crate::apt::apt_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

@@ -358,9 +358,9 @@ impl Timeline {
         if !std::mem::take(&mut self.overflowed) {
             return None;
         }
-        match (time_ns, self.next_ns) {
-            (Some(at), Some(expected)) if self.rate > 0.0 => {
-                let missing = ((at - expected) as f64 * self.rate / 1e9).round();
+        match self.since_expected(time_ns) {
+            Some(elapsed_ns) if self.rate > 0.0 => {
+                let missing = (elapsed_ns as f64 * self.rate / 1e9).round();
                 Some(if missing < 0.0 {
                     Gap::Backwards
                 } else {
@@ -369,6 +369,10 @@ impl Timeline {
             }
             _ => Some(Gap::Estimated(self.estimate(samples, now))),
         }
+    }
+
+    fn since_expected(&self, time_ns: Option<i64>) -> Option<i64> {
+        time_ns?.checked_sub(self.next_ns?)
     }
 
     fn estimate(&self, samples: usize, now: Instant) -> u64 {
@@ -387,7 +391,7 @@ impl Timeline {
         }
         self.next_ns = time_ns
             .filter(|_| self.rate > 0.0)
-            .map(|at| at + (samples as f64 * 1e9 / self.rate).round() as i64);
+            .and_then(|at| at.checked_add((samples as f64 * 1e9 / self.rate).round() as i64));
     }
 }
 
@@ -445,21 +449,12 @@ impl Reader {
 
     fn take(&mut self, result: Result<ReadResult, soapy::Error>, identity: &ProbeIdentity) -> Read {
         match result {
-            Ok(read) => {
+            Ok(read) if read.samples > 0 => {
                 self.watchdog.delivered(Instant::now());
-                if read.samples > 0 {
-                    Read::Samples(read)
-                } else {
-                    Read::Nothing
-                }
+                Read::Samples(read)
             }
-            Err(error) if error.code == ErrorCode::Timeout => {
-                match stalled(&mut self.watchdog, identity, self.lane) {
-                    Stall::Wait => Read::Nothing,
-                    Stall::Gone(reason) => Read::End(Outcome::Gone(reason)),
-                    Stall::Failed(reason) => Read::End(Outcome::Failed(reason)),
-                }
-            }
+            Ok(_) => self.stall(identity),
+            Err(error) if error.code == ErrorCode::Timeout => self.stall(identity),
             Err(error) if error.code == ErrorCode::Overflow => {
                 self.overflows += 1;
                 log_overflow(self.lane, self.overflows);
@@ -470,6 +465,15 @@ impl Reader {
                 self.lane,
                 &format!("read failed: {error}"),
             ))),
+        }
+    }
+
+    /// A read that brought nothing, whether the driver timed out or returned no samples.
+    fn stall(&mut self, identity: &ProbeIdentity) -> Read {
+        match stalled(&mut self.watchdog, identity, self.lane) {
+            Stall::Wait => Read::Nothing,
+            Stall::Gone(reason) => Read::End(Outcome::Gone(reason)),
+            Stall::Failed(reason) => Read::End(Outcome::Failed(reason)),
         }
     }
 
@@ -704,7 +708,10 @@ mod tests {
             {
                 self.running.store(false, Ordering::Release);
             }
-            thread::sleep(Duration::from_millis(1));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.running.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -807,7 +814,7 @@ mod tests {
     }
 
     fn identity() -> ProbeIdentity {
-        ProbeIdentity::from_args(&Args::from("driver=fake, serial=1"))
+        ProbeIdentity::from_args(&Args::from("driver=fake, serial=1"), &[])
     }
 
     fn run_combined(steps: &[Step], lanes: usize) -> (Outcome, Vec<Log>) {
@@ -916,6 +923,24 @@ mod tests {
         timeline.advance(None, BLOCK, 300, at(500));
         timeline.overflowed = true;
         assert_eq!(timeline.gap(None, BLOCK, at(600)), Some(Gap::Estimated(0)));
+    }
+
+    #[test]
+    fn a_wild_hardware_timestamp_is_estimated_instead_of_overflowing() {
+        let now = Instant::now();
+        let mut timeline = Timeline::new(RATE, GapScope::Device);
+        timeline.advance(Some(i64::MAX - 1_000), BLOCK, 0, now);
+        timeline.overflowed = true;
+        assert!(matches!(
+            timeline.gap(Some(i64::MIN), BLOCK, now),
+            Some(Gap::Estimated(_))
+        ));
+        timeline.advance(Some(i64::MAX), BLOCK, 0, now);
+        timeline.overflowed = true;
+        assert!(matches!(
+            timeline.gap(Some(0), BLOCK, now),
+            Some(Gap::Estimated(_))
+        ));
     }
 
     #[test]
@@ -1029,7 +1054,9 @@ mod tests {
     #[test]
     fn a_restart_estimates_the_samples_it_missed() {
         let (mut sinks, logs) = sinks(2);
-        let since = Instant::now() - Duration::from_millis(10);
+        let since = Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap();
         rearmed(&mut sinks, since, RATE);
         for log in &logs {
             let events = uncertain(log);
@@ -1095,6 +1122,52 @@ mod tests {
         let paused = quiesce.pause(true).expect("a capturing radio pauses");
         assert!(started.elapsed() >= RELEASE_TIMEOUT);
         drop(paused);
+    }
+
+    #[test]
+    fn reads_of_no_samples_do_not_keep_a_stalled_stream_alive() {
+        let mut reader = Reader::new(RATE, None);
+        let quiet_since = Instant::now()
+            .checked_sub(sdrmm_device::SILENT_STREAM_TIMEOUT)
+            .unwrap();
+        reader.watchdog = Watchdog::new(quiet_since);
+        let nothing = ReadResult {
+            samples: 0,
+            flags: 0,
+            time_ns: None,
+        };
+        assert!(matches!(
+            reader.take(Ok(nothing), &identity()),
+            Read::End(Outcome::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_read_with_samples_feeds_the_watchdog() {
+        let mut reader = Reader::new(RATE, None);
+        let quiet_since = Instant::now()
+            .checked_sub(sdrmm_device::SILENT_STREAM_TIMEOUT)
+            .unwrap();
+        reader.watchdog = Watchdog::new(quiet_since);
+        let samples = ReadResult {
+            samples: BLOCK,
+            flags: 0,
+            time_ns: None,
+        };
+        assert!(matches!(
+            reader.take(Ok(samples), &identity()),
+            Read::Samples(_)
+        ));
+        assert!(matches!(
+            reader.take(
+                Ok(ReadResult {
+                    samples: 0,
+                    ..samples
+                }),
+                &identity()
+            ),
+            Read::Nothing
+        ));
     }
 
     #[test]

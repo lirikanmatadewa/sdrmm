@@ -1,13 +1,19 @@
+use sdrmm_decoder::registry::Native;
+use sdrmm_wire::FilterSpec;
+use sdrmm_wire::{Control, EventContract, KindSpec, SettingField};
+use sdrmm_wire::{HzRange, Modulation, SignalSignature};
+mod model;
+#[cfg(any(test, feature = "synth"))]
+pub mod synth;
+pub use model::*;
 use std::sync::LazyLock;
 
 use num_complex::Complex;
-use sdrmm_dsp::{Decimator, design_lowpass};
-use sdrmm_wire::{
-    ChannelDescriptor, ChannelParams, ChannelSettings, DecoderEvent, DecoderFamily, EventKind,
-    RadioClockFrame, RadioClockParams, RadioClockStandard,
-};
+use sdrmm_wire::{ChannelDescriptor, ChannelSettings, DecoderEvent, DecoderFamily};
 
-use crate::{ChannelCtx, ChannelError, ChannelFilter, ChannelOutputs, ChannelRx, check_input_rate};
+use sdrmm_decoder::{
+    Channel, ChannelCtx, ChannelError, ChannelOutputs, NativeChannel, Tally, check_input_rate,
+};
 
 const RATE: f64 = 2_000.0;
 const CHANNEL_TAPS: usize = 257;
@@ -15,16 +21,20 @@ const SECOND: u32 = RATE as u32;
 const BEAT_SLIP: u32 = SECOND / 20;
 const DEBOUNCE: u32 = SECOND / 50;
 const MIN_CONTRAST: f32 = 0.2;
+const ENVELOPE_BLOCK: u32 = SECOND / 10;
+const ENVELOPE_BLOCKS: usize = 30;
+const ENVELOPE_SMOOTHING: f32 = 0.05;
 
 static DESCRIPTOR: LazyLock<ChannelDescriptor> = LazyLock::new(|| ChannelDescriptor {
     type_id: "radio_clock".to_owned(),
     name: "Radio clock (DCF77 / WWVB / MSF / JJY)".to_owned(),
     summary: "Time from DCF77, WWVB, MSF or JJY".to_owned(),
-    family: DecoderFamily::Paging,
+    family: DecoderFamily::PAGING,
+    verification: sdrmm_wire::Verification::OnAir,
     bandwidth_hz: 200.0,
     input_rate_hz: RATE,
     has_audio: false,
-    emits: vec![EventKind::RadioClock],
+    emits: vec![RadioClockFrame::KIND],
     ..ChannelDescriptor::default()
 });
 
@@ -36,11 +46,68 @@ struct Second {
     b: bool,
 }
 
+/// The carrier's full and reduced levels: the extremes of a 10 ms smoothed envelope over the
+/// last three seconds, so a static crash leaves the window instead of blinding the slicer.
+struct Envelope {
+    smoothed: Option<f32>,
+    block_low: f32,
+    block_high: f32,
+    block_samples: u32,
+    lows: [f32; ENVELOPE_BLOCKS],
+    highs: [f32; ENVELOPE_BLOCKS],
+    next: usize,
+    low: f32,
+    high: f32,
+}
+
+impl Default for Envelope {
+    fn default() -> Self {
+        Self {
+            smoothed: None,
+            block_low: f32::INFINITY,
+            block_high: 0.0,
+            block_samples: 0,
+            lows: [f32::INFINITY; ENVELOPE_BLOCKS],
+            highs: [0.0; ENVELOPE_BLOCKS],
+            next: 0,
+            low: f32::INFINITY,
+            high: 0.0,
+        }
+    }
+}
+
+impl Envelope {
+    /// Takes one magnitude and returns the window's (low, high).
+    fn push(&mut self, magnitude: f32) -> (f32, f32) {
+        let smoothed = self
+            .smoothed
+            .map_or(magnitude, |s| s + (magnitude - s) * ENVELOPE_SMOOTHING);
+        self.smoothed = Some(smoothed);
+        self.block_low = self.block_low.min(smoothed);
+        self.block_high = self.block_high.max(smoothed);
+        self.block_samples += 1;
+        if self.block_samples == ENVELOPE_BLOCK {
+            self.close_block();
+        }
+        (self.low.min(self.block_low), self.high.max(self.block_high))
+    }
+
+    fn close_block(&mut self) {
+        self.lows[self.next] = self.block_low;
+        self.highs[self.next] = self.block_high;
+        self.next = (self.next + 1) % ENVELOPE_BLOCKS;
+        self.block_low = f32::INFINITY;
+        self.block_high = 0.0;
+        self.block_samples = 0;
+        self.low = self.lows.iter().copied().fold(f32::INFINITY, f32::min);
+        self.high = self.highs.iter().copied().fold(0.0, f32::max);
+    }
+}
+
 pub struct RadioClockChannel {
     standard: RadioClockStandard,
     invert: bool,
-    low: f32,
-    high: f32,
+    envelope: Envelope,
     last_active: bool,
     held: bool,
     reduced: bool,
@@ -53,40 +120,29 @@ pub struct RadioClockChannel {
     decoder: Decoder,
 }
 
-fn params(settings: &ChannelSettings) -> Result<&RadioClockParams, ChannelError> {
-    match &settings.params {
-        ChannelParams::RadioClock(p) => Ok(p),
-        other => Err(ChannelError::InvalidSettings(format!(
-            "radio-clock channel got {} params",
-            other.type_id()
-        ))),
-    }
+fn params(settings: &ChannelSettings) -> Result<RadioClockParams, ChannelError> {
+    sdrmm_decoder::settings_of::<RadioClockParams>(settings)
 }
 
 pub(crate) fn occupied_band() -> (f64, f64) {
     (-100.0, 100.0)
 }
 
-pub(crate) fn channel_filter() -> ChannelFilter {
-    ChannelFilter::Symmetric(Decimator::new(
-        &design_lowpass(CHANNEL_TAPS, 100.0 / RATE),
-        1,
-    ))
+pub(crate) fn channel_filter() -> FilterSpec {
+    FilterSpec::lowpass(CHANNEL_TAPS, 100.0)
 }
 
-impl ChannelRx for RadioClockChannel {
+impl NativeChannel for RadioClockChannel {
     fn descriptor() -> &'static ChannelDescriptor {
         &DESCRIPTOR
     }
-
     fn new(ctx: ChannelCtx, settings: ChannelSettings) -> Result<Self, ChannelError> {
         check_input_rate(ctx, &DESCRIPTOR)?;
-        let p = *params(&settings)?;
+        let p = params(&settings)?;
         Ok(Self {
             standard: p.standard,
             invert: p.invert,
-            low: f32::INFINITY,
-            high: 0.0,
+            envelope: Envelope::default(),
             last_active: false,
             held: false,
             reduced: false,
@@ -99,9 +155,15 @@ impl ChannelRx for RadioClockChannel {
             decoder: Decoder::new(p.standard),
         })
     }
+}
 
-    fn apply(&mut self, settings: ChannelSettings) -> Result<(), ChannelError> {
-        let p = *params(&settings)?;
+impl Channel for RadioClockChannel {
+    fn apply(
+        &mut self,
+        settings: ChannelSettings,
+        _out: &mut ChannelOutputs,
+    ) -> Result<(), ChannelError> {
+        let p = params(&settings)?;
         if p.standard != self.standard || p.invert != self.invert {
             self.standard = p.standard;
             self.invert = p.invert;
@@ -110,21 +172,16 @@ impl ChannelRx for RadioClockChannel {
         Ok(())
     }
 
-    fn retuned(&mut self) {
-        self.reset();
-    }
-
     fn process(&mut self, iq: &[Complex<f32>], out: &mut ChannelOutputs) {
         for sample in iq {
-            self.push(sample.norm(), out);
+            self.push(sample.norm_sqr().sqrt(), out);
         }
     }
 }
 
 impl RadioClockChannel {
     fn reset(&mut self) {
-        self.low = f32::INFINITY;
-        self.high = 0.0;
+        self.envelope = Envelope::default();
         self.last_active = false;
         self.held = false;
         self.reduced = false;
@@ -149,15 +206,14 @@ impl RadioClockChannel {
     }
 
     fn debounce(&mut self, raw: bool) -> bool {
-        if raw == self.held {
-            self.disagreeing = 0;
+        let disagreeing = if raw == self.held {
+            0
         } else {
-            self.disagreeing += 1;
-            if self.disagreeing >= DEBOUNCE {
-                self.held = raw;
-                self.disagreeing = 0;
-            }
-        }
+            self.disagreeing + 1
+        };
+        let flip = disagreeing >= DEBOUNCE;
+        self.held ^= flip;
+        self.disagreeing = if flip { 0 } else { disagreeing };
         self.held
     }
 
@@ -173,29 +229,19 @@ impl RadioClockChannel {
         if !magnitude.is_finite() {
             return;
         }
-        self.low = if magnitude < self.low {
-            magnitude
-        } else {
-            self.low + (magnitude - self.low) * 0.000_001
-        };
-        self.high = if magnitude > self.high {
-            magnitude
-        } else {
-            self.high + (magnitude - self.high) * 0.000_001
-        };
+        let (low, high) = self.envelope.push(magnitude);
         let (enter, leave) = match self.standard {
             RadioClockStandard::Jjy => (0.2, 0.35),
             _ => (0.35, 0.6),
         };
-        let span = self.high - self.low;
-        if span > self.high * MIN_CONTRAST {
-            let level = (magnitude - self.low) / span;
-            self.reduced = if self.reduced {
-                level < leave
-            } else {
-                level < enter
-            };
-        }
+        let span = high - low;
+        let threshold = if self.reduced { leave } else { enter };
+        let level = (magnitude - low) / span;
+        self.reduced = if span > high * MIN_CONTRAST {
+            level < threshold
+        } else {
+            self.reduced
+        };
         let normally_active = match self.standard {
             RadioClockStandard::Jjy => !self.reduced,
             _ => self.reduced,
@@ -232,8 +278,8 @@ impl RadioClockChannel {
                 a: self.bins[1] >= half_bin,
                 b: self.bins[2] >= half_bin,
             };
-            if let Some(frame) = self.decoder.feed(second) {
-                out.events.push(DecoderEvent::RadioClock(frame));
+            if let Some(frame) = self.decoder.feed(second, out.losses_mut()) {
+                out.events.push(DecoderEvent::of(&frame));
             }
         }
         self.have_boundary = true;
@@ -286,7 +332,9 @@ impl Decoder {
         }
     }
 
-    fn feed(&mut self, second: Second) -> Option<RadioClockFrame> {
+    /// Takes one second, and at a minute's end its frame; a whole minute that fails its checks
+    /// is booked in `losses`.
+    fn feed(&mut self, second: Second, losses: &mut Tally) -> Option<RadioClockFrame> {
         let symbol = classify(self.standard, second);
         if self.standard == RadioClockStandard::Dcf77 && second.spacing_ms > 1_500.0 {
             if self.symbols.len() < 59 {
@@ -295,7 +343,7 @@ impl Decoder {
             if self.symbols.len() == 59 {
                 self.symbols.push(Symbol::Marker);
             }
-            let completed = self.decode();
+            let completed = self.complete(losses);
             self.symbols.clear();
             self.msf_b.clear();
             return completed;
@@ -309,7 +357,7 @@ impl Decoder {
                     && second.spacing_ms < 1_200.0
             }
         };
-        let completed = start.then(|| self.decode()).flatten();
+        let completed = start.then(|| self.complete(losses)).flatten();
         if start {
             self.symbols.clear();
             self.msf_b.clear();
@@ -322,10 +370,20 @@ impl Decoder {
         completed
     }
 
-    fn decode(&self) -> Option<RadioClockFrame> {
+    /// The frame of a whole minute, booking one that fails its checks. A minute heard only in
+    /// part is no loss: the decoder joined it late.
+    fn complete(&self, losses: &mut Tally) -> Option<RadioClockFrame> {
         if self.symbols.len() != 60 {
             return None;
         }
+        let frame = self.decode();
+        if frame.is_none() {
+            losses.reject(1);
+        }
+        frame
+    }
+
+    fn decode(&self) -> Option<RadioClockFrame> {
         match self.standard {
             RadioClockStandard::Dcf77 => decode_dcf77(&self.symbols),
             RadioClockStandard::Wwvb => decode_wwvb(&self.symbols),
@@ -697,8 +755,61 @@ fn ordinal_date(year: u16, ordinal: u16) -> Option<(u16, u16)> {
     None
 }
 
+const TIME_SIGNALS: &[HzRange] = &[
+    HzRange::spot_khz(40.0, 0.5),
+    HzRange::spot_khz(60.0, 0.5),
+    HzRange::spot_khz(68.5, 0.5),
+    HzRange::spot_khz(77.5, 0.5),
+    HzRange::spot_khz(162.0, 0.5),
+];
+
+fn radio_clock_signatures() -> Vec<SignalSignature> {
+    vec![
+        SignalSignature::new(
+            "Time signal (DCF77 / MSF / WWVB / JJY)",
+            &[Modulation::Carrier, Modulation::Ook, Modulation::Am],
+            HzRange::new(0.0, 400.0),
+            "a longwave carrier dipped once a second on a standard-time frequency",
+        )
+        .on(TIME_SIGNALS),
+    ]
+}
+
+pub(crate) fn radio_clock_decoder() -> Native<RadioClockParams> {
+    let decoder = Native::new::<RadioClockChannel>(|_| occupied_band())
+        .filter(|_| Ok(channel_filter()))
+        .home(77_500.0)
+        .signatures(radio_clock_signatures)
+        .form(radio_clock_form)
+        .kinds(radio_clock_kinds);
+    cfg_select! {
+        any(test, feature = "synth") => decoder.synth(synth::SIGNALS).recipes(synth::RECIPES),
+        _ => decoder,
+    }
+}
+
+pub(crate) fn radio_clock_form() -> Vec<SettingField> {
+    vec![
+        SettingField::new(
+            "standard",
+            "Service",
+            Control::choice::<RadioClockStandard>(),
+        )
+        .title("Radio clock service"),
+        SettingField::invert(),
+    ]
+}
+
+fn radio_clock_kinds() -> Vec<KindSpec> {
+    vec![radio_clock_kind()]
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
+    use sdrmm_wire::ChannelParams;
+
     use super::*;
 
     fn set(bits: &mut [Symbol], fields: &[(usize, u16)], value: u16) {
@@ -1039,34 +1150,43 @@ mod tests {
     }
 
     fn decode(standard: RadioClockStandard, iq: &[Complex<f32>]) -> Vec<RadioClockFrame> {
+        decode_counted(standard, iq).0
+    }
+
+    fn decode_counted(
+        standard: RadioClockStandard,
+        iq: &[Complex<f32>],
+    ) -> (Vec<RadioClockFrame>, u32) {
         let settings = ChannelSettings {
             frequency_hz: 0.0,
             squelch: sdrmm_wire::Squelch::Off,
-            params: ChannelParams::RadioClock(RadioClockParams {
+            params: ChannelParams::of(&RadioClockParams {
                 standard,
                 invert: false,
-            }),
+            })
+            .expect("radio_clock settings"),
             blanker: Default::default(),
+            if_filter: Default::default(),
         };
-        let mut channel = RadioClockChannel::new(ChannelCtx { input_rate: RATE }, settings)
-            .expect("valid fixture channel");
+        let mut channel =
+            RadioClockChannel::new(ChannelCtx::at(RATE), settings).expect("valid fixture channel");
         let mut output = ChannelOutputs::default();
         for chunk in iq.chunks(997) {
             channel.process(chunk, &mut output);
         }
-        output
+        let rejected = output.losses().rejected();
+        let frames = output
             .events
             .into_iter()
-            .filter_map(|event| match event {
-                DecoderEvent::RadioClock(frame) => Some(frame),
-                _ => None,
-            })
-            .collect()
+            .filter_map(|event| event.read::<RadioClockFrame>())
+            .collect();
+        (frames, rejected)
     }
 
     fn off_air(bytes: &[u8]) -> Vec<Complex<f32>> {
         let mut filtered = Vec::new();
-        channel_filter().process(&crate::testutil::cf32_le(bytes), &mut filtered);
+        sdrmm_decoder_test_support::built_filter(channel_filter(), RATE)
+            .process(&sdrmm_decoder_test_support::cf32_le(bytes), &mut filtered);
         filtered
     }
 
@@ -1084,12 +1204,47 @@ mod tests {
     }
 
     #[test]
+    fn a_minute_with_a_parity_flip_is_booked_as_rejected() {
+        let clean = decode_counted(
+            RadioClockStandard::Dcf77,
+            &dcf77_iq(&golden_dcf77_minute(), &[]),
+        );
+        assert_eq!((clean.0.len(), clean.1), (1, 0), "{:?}", clean.0);
+        let mut flipped = golden_dcf77_minute();
+        flipped[22] = match flipped[22] {
+            Symbol::Zero => Symbol::One,
+            _ => Symbol::Zero,
+        };
+        let (frames, rejected) =
+            decode_counted(RadioClockStandard::Dcf77, &dcf77_iq(&flipped, &[]));
+        assert!(frames.is_empty(), "{frames:?}");
+        assert_eq!(rejected, 1);
+    }
+
+    #[test]
     fn fades_between_pulses_do_not_split_seconds() {
         let fades = [(250, 15), (700, 30), (1_300, 25), (1_950, 20)];
         let frames = decode(
             RadioClockStandard::Dcf77,
             &dcf77_iq(&golden_dcf77_minute(), &fades),
         );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.datetime == "2026-08-15T12:34:00+01:00"),
+            "{frames:?}"
+        );
+    }
+
+    #[test]
+    fn a_static_crash_blinds_the_slicer_for_seconds_not_minutes() {
+        let mut iq = dcf77_iq(&golden_dcf77_minute(), &[]);
+        let crash = 2_000 + 10 * 2_000 + 1_000;
+        for sample in &mut iq[crash..crash + 20] {
+            *sample = Complex::new(10.0, 0.0);
+        }
+        iq.extend((0..2_000).map(|n| Complex::new(if n < 200 { 0.1 } else { 1.0 }, 0.0)));
+        let frames = decode(RadioClockStandard::Dcf77, &iq);
         assert!(
             frames
                 .iter()
@@ -1117,6 +1272,8 @@ mod tests {
         let frames = decode(RadioClockStandard::Wwvb, &iq);
         assert_eq!(frames.len(), 1, "{frames:?}");
         assert_eq!(frames[0].datetime, "2021-03-14T05:35:00Z");
+        assert_eq!(&frames[0].symbols[57..59], "10");
+        assert!(!frames[0].dst, "daylight time starts later that morning");
     }
 
     #[test]

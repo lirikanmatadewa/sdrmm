@@ -1,4 +1,13 @@
-use super::*;
+use sdrmm_wire::{ChannelBand, ChannelParams};
+
+use crate::workspace::Turned;
+
+use super::{
+    ApiError, AppError, AppState, ChannelSettings, ChannelTypesResponse, CreatedRowId,
+    DeviceSettings, DevicesResponse, EncoderTypesResponse, Json, Path, SaveRadioRequest,
+    SavedRadio, SerialDevicesResponse, State, StateScope, StateSnapshot, StatusCode,
+    WriteSerialRequest, WrittenSerial, calibration, lock_gate, workspace,
+};
 
 #[utoipa::path(
     get, path = "/api/state",
@@ -16,20 +25,45 @@ pub(super) async fn get_devices(
     State(state): State<AppState>,
 ) -> Result<Json<DevicesResponse>, AppError> {
     let engine = state.engine.clone();
-    let devices = tokio::task::spawn_blocking(move || engine.probe_devices()).await?;
+    let (devices, unreached) = tokio::task::spawn_blocking(move || {
+        let unreached = engine.registry().unreached(&sdrmm_device::usb::attached());
+        (engine.probe_devices(), unreached)
+    })
+    .await?;
     let claims = sdrmm_wire::device_claims(&state.resolved.current().graph, &devices);
-    Ok(Json(DevicesResponse { devices, claims }))
+    Ok(Json(DevicesResponse {
+        devices,
+        backends: state.engine.registry().specs(),
+        claims,
+        adopted: state.engine.adopted_devices(),
+        synthetic: sdrmm_engine::synthetic_devices_offered(),
+        unreached,
+    }))
 }
 
 #[utoipa::path(
     get, path = "/api/position/nmea-devices",
     responses(
-        (status = 200, description = "Serial devices available to NMEA GPS nodes", body = NmeaDevicesResponse),
+        (status = 200, description = "Serial devices available to NMEA GPS nodes", body = SerialDevicesResponse),
         (status = 500, description = "Serial device discovery failed", body = ApiError),
     ),
 )]
-pub(super) async fn get_nmea_devices() -> Result<Json<NmeaDevicesResponse>, AppError> {
+pub(super) async fn get_nmea_devices() -> Result<Json<SerialDevicesResponse>, AppError> {
     let devices = tokio::task::spawn_blocking(crate::gps::nmea_devices)
+        .await?
+        .map_err(AppError::internal)?;
+    Ok(Json(devices))
+}
+
+#[utoipa::path(
+    get, path = "/api/serial/ports",
+    responses(
+        (status = 200, description = "Every serial port a node can open", body = SerialDevicesResponse),
+        (status = 500, description = "Serial device discovery failed", body = ApiError),
+    ),
+)]
+pub(super) async fn get_serial_ports() -> Result<Json<SerialDevicesResponse>, AppError> {
+    let devices = tokio::task::spawn_blocking(crate::gps::serial_ports)
         .await?
         .map_err(AppError::internal)?;
     Ok(Json(devices))
@@ -65,15 +99,14 @@ pub(crate) fn patch_device_live(
     author: Option<&str>,
 ) -> Result<(), AppError> {
     let _serialized = lock_gate(&state.apply_gate);
-    let edit = workspace::begin_edit(state, ds, None, author);
     let calibrates = settings.ppm.is_some() || settings.offset_hz.is_some();
-    state.engine.patch_device(ds, settings)?;
-    if calibrates {
-        calibration::remember_live(&state.engine, &state.store, ds);
-    }
-    if let Some(edit) = edit {
-        workspace::finish_edit(state, edit);
-    }
+    workspace::recorded(state, Turned::Radio(ds), author, || {
+        state.engine.patch_device(ds, settings)?;
+        if calibrates {
+            calibration::remember_live(&state.engine, &state.store, ds);
+        }
+        Ok::<_, AppError>(())
+    })?;
     crate::placement::settle_active(state);
     Ok(())
 }
@@ -85,11 +118,13 @@ pub(super) fn patch_channel_locked(
     settings: ChannelSettings,
     author: Option<&str>,
 ) -> Result<(), AppError> {
-    let edit = workspace::begin_edit(state, ds, Some(ch), author);
-    state.engine.patch_channel(ds, ch, settings)?;
-    if let Some(edit) = edit {
-        workspace::finish_edit(state, edit);
-    }
+    let turned = Turned::Channel {
+        set: ds,
+        channel: ch,
+    };
+    workspace::recorded(state, turned, author, || {
+        state.engine.patch_channel(ds, ch, settings)
+    })?;
     crate::placement::settle_active(state);
     Ok(())
 }
@@ -101,6 +136,32 @@ pub(super) fn patch_channel_locked(
 pub(super) async fn get_channel_types(State(state): State<AppState>) -> Json<ChannelTypesResponse> {
     Json(ChannelTypesResponse {
         types: state.engine.channel_types(),
+    })
+}
+
+#[utoipa::path(
+    post, path = "/api/channeltypes/band",
+    request_body = ChannelParams,
+    responses(
+        (status = 200, description = "Where these settings put a channel around its frequency", body = ChannelBand),
+        (status = 400, description = "Settings the decoder refuses"),
+    ),
+)]
+pub(super) async fn post_channel_band(
+    Json(params): Json<ChannelParams>,
+) -> Result<Json<ChannelBand>, AppError> {
+    sdrmm_decoder::channel_band(&params)
+        .map(Json)
+        .map_err(|error| AppError::bad_request(error.to_string()))
+}
+
+#[utoipa::path(
+    get, path = "/api/encodertypes",
+    responses((status = 200, description = "Available encoder types", body = EncoderTypesResponse)),
+)]
+pub(super) async fn get_encoder_types(State(state): State<AppState>) -> Json<EncoderTypesResponse> {
+    Json(EncoderTypesResponse {
+        types: state.engine.encoder_types(),
     })
 }
 

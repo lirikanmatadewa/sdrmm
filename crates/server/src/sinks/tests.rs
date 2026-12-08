@@ -1,10 +1,12 @@
+use sdrmm_channels::AdsbMessage;
 use sdrmm_wire::{
-    AdsbMessage, ChannelNode, DecoderEvent, EventAudio, EventFilterNode, EventOrigin, FilterMode,
-    NodeBody, PatchEdge, PatchGraph, PatchNode, PortRef, Position, StateSnapshot, VoiceCall,
+    ChannelNode, DecoderEvent, EventAudio, EventFilterNode, EventOrigin, FilterMode, NodeBody,
+    PatchEdge, PatchGraph, PatchNode, PortRef, Position, StateSnapshot, VoiceCall,
 };
 use tokio::sync::broadcast::error::TryRecvError;
 
 use super::*;
+use crate::events::{RouteOutcome, Stations};
 
 fn node(id: &str, body: NodeBody) -> PatchNode {
     PatchNode {
@@ -22,6 +24,7 @@ fn channel(id: &str, channel_type: &str) -> PatchNode {
         NodeBody::Channel(ChannelNode {
             channel_type: channel_type.to_owned(),
             tuning_locked: false,
+            audio: Default::default(),
         }),
     )
 }
@@ -61,9 +64,9 @@ fn from(source: &str, event: DecoderEvent) -> DecodedRecord {
 }
 
 fn aircraft(icao: &str, callsign: &str) -> DecoderEvent {
-    DecoderEvent::Adsb(AdsbMessage {
+    DecoderEvent::of(&AdsbMessage {
         icao: icao.to_owned(),
-        df: 17,
+        df: Some(17),
         callsign: Some(callsign.to_owned()),
         lat: Some(52.5),
         lon: Some(13.4),
@@ -72,7 +75,8 @@ fn aircraft(icao: &str, callsign: &str) -> DecoderEvent {
 }
 
 fn call(node: &str) -> DecoderEvent {
-    DecoderEvent::Call(VoiceCall {
+    DecoderEvent::of(&VoiceCall {
+        talkgroup_name: None,
         id: 7,
         node: node.to_owned(),
         started_at: "2026-09-21T10:00:00Z".to_owned(),
@@ -94,7 +98,28 @@ fn call(node: &str) -> DecoderEvent {
             media_type: "audio/wav".to_owned(),
         }),
         audio_error: None,
+        talker_alias: None,
+        key_id: None,
+        transcript: None,
     })
+}
+
+/// Routes `record` over `resolved` and hands it to the sinks it reached.
+fn route_to(hub: &SinkHub, resolved: &Resolved, mut record: DecodedRecord) -> RouteOutcome {
+    let outcome = resolved.events.route(&mut record, &mut Stations::default());
+    let routed = Routed {
+        workspace: resolved.events.workspace,
+        ..Routed::unattributed(record)
+    };
+    hub.deliver(&routed, Instant::now());
+    outcome
+}
+
+fn in_workspace(id: i64, graph: PatchGraph) -> Resolved {
+    let mut resolved = Resolved::of(graph, &StateSnapshot::default());
+    resolved.patch.workspace = Some(id);
+    resolved.events.workspace = Some(id);
+    resolved
 }
 
 struct Bench {
@@ -111,11 +136,7 @@ impl Bench {
     }
 
     fn send(&self, record: DecodedRecord) {
-        let mut record = record;
-        self.resolved
-            .events
-            .route(&mut record, &mut crate::events::Stations::default());
-        self.hub.deliver(&record, Instant::now());
+        route_to(&self.hub, &self.resolved, record);
     }
 
     fn feed(&self, sink: &str) -> SinkFeed {
@@ -230,6 +251,47 @@ fn removing_a_wire_drops_what_it_brought() {
     );
 }
 
+fn decoder_and_readout(channel_type: &str) -> PatchGraph {
+    PatchGraph {
+        nodes: vec![
+            channel("ch", channel_type),
+            node("readout", NodeBody::Readout),
+        ],
+        edges: vec![events("ch", "readout")],
+    }
+}
+
+#[test]
+fn a_sink_starts_empty_in_the_workspace_switched_to() {
+    let before = in_workspace(1, decoder_and_readout("adsb"));
+    let hub = SinkHub::default();
+    hub.rewire(&before, |_| None);
+    route_to(&hub, &before, from("ch", aircraft("3c6444", "DLH123")));
+    let (_, mut watched) = hub.subscribe("readout").expect("readout is a sink");
+    assert_eq!(hub.feed("readout").expect("a sink").entities.len(), 1);
+
+    let after = in_workspace(2, decoder_and_readout("wfm"));
+    hub.rewire(&after, |_| None);
+
+    let feed = hub.feed("readout").expect("a sink");
+    assert!(feed.entities.is_empty(), "{:?}", feed.entities);
+    assert!(feed.records.is_empty());
+    let told = watched.try_recv().expect("the watcher is told");
+    let event: ServerEvent = serde_json::from_str(told.as_str()).expect("snapshot json");
+    let ServerEvent::SinkSnapshot { node, feed } = event else {
+        panic!("a switched sink sends what it holds now");
+    };
+    assert_eq!(node, "readout");
+    assert!(feed.entities.is_empty() && feed.records.is_empty());
+
+    route_to(&hub, &before, from("ch", aircraft("3c6444", "DLH123")));
+    let feed = hub.feed("readout").expect("a sink");
+    assert!(
+        feed.entities.is_empty() && feed.records.is_empty(),
+        "a record routed before the switch reached the new workspace"
+    );
+}
+
 #[test]
 fn a_clip_stays_only_in_a_sink_that_keeps_clips() {
     let graph = PatchGraph {
@@ -246,9 +308,10 @@ fn a_clip_stays_only_in_a_sink_that_keeps_clips() {
 
     let clip = |sink: &str| {
         let record = bench.feed(sink).records.remove(0);
-        let DecoderEvent::Call(call) = record.event else {
-            panic!("the call reached {sink}");
-        };
+        let call = record
+            .event
+            .read::<sdrmm_wire::VoiceCall>()
+            .unwrap_or_else(|| panic!("the call reached {sink}"));
         (
             call.audio.is_some(),
             record.view.and_then(|view| view.clip).is_some(),
@@ -281,6 +344,7 @@ fn berlin() -> PositionFix {
         speed_mps: None,
         track_deg: None,
         time: "2026-09-21T10:00:00Z".to_owned(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude::default(),
     }
 }
@@ -323,7 +387,7 @@ fn a_gps_wired_into_a_map_becomes_a_track() {
 }
 
 fn satellite_fix() -> DecoderEvent {
-    DecoderEvent::Satellite(sdrmm_wire::SatelliteFix {
+    DecoderEvent::of(&sdrmm_wire::SatelliteFix {
         name: Some("ISS (ZARYA)".to_owned()),
         catalog: Some("25544".to_owned()),
         ground: Some(sdrmm_wire::SatelliteGround {
@@ -379,7 +443,7 @@ fn a_satellite_wired_to_a_map_is_an_entity_with_footprint_and_track() {
         sdrmm_wire::present::Shape::Circle { .. }
     ));
     assert!(matches!(shapes[1], sdrmm_wire::present::Shape::Line { .. }));
-    assert_eq!(entities[0].symbol, Some(sdrmm_wire::Symbol::Satellite));
+    assert_eq!(entities[0].symbol, Some(sdrmm_wire::Symbol::SATELLITE));
 }
 
 #[test]
@@ -389,7 +453,7 @@ fn a_lost_satellite_leaves_the_map() {
     assert_eq!(bench.feed("map").entities.len(), 1);
 
     let lost = sdrmm_wire::SatelliteFix::of(&sdrmm_wire::SatelliteStatus::default());
-    bench.send(from("sat", DecoderEvent::Satellite(lost)));
+    bench.send(from("sat", DecoderEvent::of(&lost)));
 
     assert!(bench.feed("map").entities.is_empty());
 }
@@ -397,15 +461,9 @@ fn a_lost_satellite_leaves_the_map() {
 #[test]
 fn an_unwired_satellite_reaches_no_map() {
     let bench = Bench::over(satellite_and_map(false));
-    let mut record = from("sat", satellite_fix());
+    let outcome = route_to(&bench.hub, &bench.resolved, from("sat", satellite_fix()));
 
-    let outcome = bench
-        .resolved
-        .events
-        .route(&mut record, &mut crate::events::Stations::default());
-    bench.hub.deliver(&record, Instant::now());
-
-    assert_eq!(outcome, crate::events::RouteOutcome::Unrouted);
+    assert_eq!(outcome, RouteOutcome::Unrouted);
     assert!(bench.feed("map").entities.is_empty());
 }
 
@@ -417,7 +475,7 @@ fn broadcast_status_reaches_a_filtered_readout_only_through_its_wire() {
             node(
                 "status-only",
                 NodeBody::EventFilter(EventFilterNode {
-                    kinds: vec![sdrmm_wire::EventKind::Broadcast],
+                    kinds: vec![sdrmm_wire::EventKind::named("broadcast")],
                     ..EventFilterNode::default()
                 }),
             ),
@@ -447,7 +505,7 @@ fn broadcast_status_reaches_a_filtered_readout_only_through_its_wire() {
         .iter()
         .map(|record| record.event.kind())
         .collect();
-    assert_eq!(kinds, [sdrmm_wire::EventKind::Broadcast]);
+    assert_eq!(kinds, [sdrmm_wire::EventKind::named("broadcast")]);
     assert!(bench.feed("loose").records.is_empty());
 }
 
@@ -473,18 +531,23 @@ fn a_propagation_node_turns_wired_spots_into_cells_from_its_receiver() {
         speed_mps: None,
         track_deg: None,
         time: "2026-09-21T10:00:00Z".to_owned(),
+        time_synced: false,
         attitude: sdrmm_wire::Attitude::default(),
     };
     bench.hub.position("gps", Some(&fix));
     let mut record = from(
         "ft8",
-        DecoderEvent::Ft8(sdrmm_wire::WsjtMessage {
-            text: "CQ W1AW FN42".to_owned(),
-            snr_db: -12.0,
-            audio_hz: 1_500.0,
-            time_offset_s: 0.0,
-            hard_errors: 0,
-        }),
+        DecoderEvent::tagged(
+            sdrmm_wire::EventKind::named("ft8"),
+            &sdrmm_channels::WsjtMessage {
+                text: "CQ W1AW FN42".to_owned(),
+                snr_db: -12.0,
+                audio_hz: 1_500.0,
+                time_offset_s: 0.0,
+                hard_errors: 0,
+                slot: None,
+            },
+        ),
     );
     record.at = jiff::Timestamp::now().to_string();
 
@@ -563,16 +626,18 @@ fn a_record_its_station_let_through_survives_a_rewire() {
     };
     let bench = Bench::over(graph);
     let mut stations = crate::events::Stations::default();
-    let ident = DecoderEvent::Adsb(AdsbMessage {
+    let ident = DecoderEvent::of(&AdsbMessage {
         icao: "3c6444".to_owned(),
-        df: 17,
+        df: Some(17),
         callsign: Some("DLH123".to_owned()),
         ..AdsbMessage::default()
     });
     for event in [aircraft("3c6444", "DLH123"), ident] {
         let mut record = from("adsb", event);
         bench.resolved.events.route(&mut record, &mut stations);
-        bench.hub.deliver(&record, Instant::now());
+        bench
+            .hub
+            .deliver(&Routed::unattributed(record), Instant::now());
     }
     assert_eq!(bench.feed("readout").records.len(), 2);
 

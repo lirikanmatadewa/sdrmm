@@ -11,23 +11,15 @@ updates:
     groups:
       cargo-minor:
         update-types: [minor, patch]
-    ignore:
-      - dependency-name: tauri
-        update-types: [version-update:semver-major]
-      - dependency-name: tauri-build
-        update-types: [version-update:semver-major]
-      - dependency-name: tokio-tungstenite
 
   - package-ecosystem: npm
-    directories: [/web, /site]
+    directories: [/web, /site, /codegen]
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
     groups:
       npm-minor:
         update-types: [minor, patch]
-    ignore:
-      - dependency-name: "@typescript/native-preview"
 
   - package-ecosystem: github-actions
     directories: [/, /.github/actions/*]

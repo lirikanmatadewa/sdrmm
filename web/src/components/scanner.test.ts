@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { MAX_SCAN_TARGETS } from "../lib/limits";
 import type {
   BandAllocation,
   BandPlan,
@@ -8,14 +9,18 @@ import type {
   TemplateInfo,
 } from "../lib/types";
 import { rankDevices } from "./devices";
+import { BACKENDS } from "./devices.fixture";
 import {
   applyPreset,
   channelName,
   formatDb,
   formatMhz,
+  formatRound,
   liveStatus,
   presetIn,
+  rangeNeed,
   rangeProblem,
+  recentHeard,
   scanPresets,
   stateLabel,
   sweepKind,
@@ -37,9 +42,17 @@ describe("rangeProblem", () => {
 
   it("names the reversed line when there is more than one", () => {
     const reversed = { start_hz: 2, stop_hz: 1, step_hz: 1 };
-    expect(rangeProblem({ ranges: [reversed] })).toMatch(/^the stop frequency/);
-    expect(rangeProblem({ ranges: [...(SETTINGS.ranges ?? []), reversed] })).toMatch(/^range 2: /);
-    expect(rangeProblem({ ranges: [] })).toMatch(/add a range/);
+    expect(rangeProblem({ ranges: [reversed] })).toMatch(/^The stop frequency/);
+    expect(rangeProblem({ ranges: [...(SETTINGS.ranges ?? []), reversed] })).toMatch(/^Range 2: /);
+  });
+});
+
+describe("rangeNeed", () => {
+  it("asks for a range only while there is nothing to sweep", () => {
+    expect(rangeNeed({ ranges: [] })).toBe("Add a range");
+    expect(rangeNeed(SETTINGS)).toBeNull();
+    expect(rangeNeed({ ranges: [], frequencies: [227_360_000] })).toBeNull();
+    expect(rangeProblem({ ranges: [] })).toBeNull();
   });
 });
 
@@ -53,6 +66,34 @@ describe("targetCount", () => {
         frequencies: [300, 400],
       }),
     ).toBe(5);
+  });
+
+  it("counts nothing for a step that cannot advance", () => {
+    expect(targetCount({ ranges: [{ start_hz: 100, stop_hz: 200, step_hz: 0 }] })).toBe(0);
+    expect(targetCount({ ranges: [{ start_hz: 100, stop_hz: 200, step_hz: -5 }] })).toBe(0);
+    expect(
+      targetCount({ ranges: [{ start_hz: 0, stop_hz: 6e9, step_hz: 0 }], frequencies: [1] }),
+    ).toBe(1);
+  });
+});
+
+describe("the engine's target cap", () => {
+  it("refuses a sweep the engine would reject", () => {
+    const wide = { start_hz: 0, stop_hz: MAX_SCAN_TARGETS * 100, step_hz: 100 };
+    expect(targetCount({ ranges: [wide] })).toBe(MAX_SCAN_TARGETS + 1);
+    expect(rangeProblem({ ranges: [wide] })).toContain(String(MAX_SCAN_TARGETS));
+  });
+
+  it("accepts a sweep that lands exactly on the cap", () => {
+    const edge = { start_hz: 0, stop_hz: (MAX_SCAN_TARGETS - 1) * 100, step_hz: 100 };
+    expect(targetCount({ ranges: [edge] })).toBe(MAX_SCAN_TARGETS);
+    expect(rangeProblem({ ranges: [edge] })).toBeNull();
+  });
+
+  it("names the line whose step cannot advance", () => {
+    expect(rangeProblem({ ranges: [{ start_hz: 1, stop_hz: 2, step_hz: 0 }] })).toMatch(
+      /^The step has to be above zero/,
+    );
   });
 });
 
@@ -81,7 +122,7 @@ function plan(allocations: BandAllocation[]): BandPlan {
 
 describe("scanPresets", () => {
   const dab = allocation({
-    id: "dab",
+    id: "ensemble",
     name: "VHF Band III: DAB",
     start_hz: 174e6,
     stop_hz: 230e6,
@@ -146,7 +187,6 @@ const STATUS: ScannerStatus = {
     node: "scan",
     ranges: [],
     frequencies: [],
-    dwell_ms: 250,
     resume_ms: 1500,
   },
   targets: 10,
@@ -201,6 +241,15 @@ describe("stateLabel", () => {
   });
 });
 
+describe("formatRound", () => {
+  it("reads in seconds and shows a dash before the first round", () => {
+    expect(formatRound(550)).toBe("0.55 s");
+    expect(formatRound(12_340)).toBe("12.34 s");
+    expect(formatRound(null)).toBe("-");
+    expect(formatRound(undefined)).toBe("-");
+  });
+});
+
 describe("formatDb", () => {
   it("renders a dash rather than a bogus number for an absent level", () => {
     expect(formatDb(-31.5)).toBe("-31.5 dB");
@@ -211,7 +260,7 @@ describe("formatDb", () => {
 });
 
 const TEMPLATE: TemplateInfo = {
-  id: "adsb",
+  id: "plane",
   name: "Aircraft",
   description: "",
   explainer: "",
@@ -253,12 +302,15 @@ describe("templatesHint", () => {
 
 describe("rankDevices", () => {
   it("puts real hardware above the virtual devices", () => {
-    const ranked = rankDevices([
-      { driver: "virtual", key: "band", label: "Test band" },
-      { driver: "rtlsdr", key: "0001", label: "RTL-SDR" },
-      { driver: "virtual", key: "file:a", label: "A recording" },
-      { driver: "hackrf", key: "abcd", label: "HackRF One" },
-    ]);
+    const ranked = rankDevices(
+      [
+        { driver: "virtual", key: "band", label: "Test band" },
+        { driver: "rtlsdr", key: "0001", label: "RTL-SDR" },
+        { driver: "virtual", key: "file:a", label: "A recording" },
+        { driver: "hackrf", key: "abcd", label: "HackRF One" },
+      ],
+      BACKENDS,
+    );
     expect(ranked.map((d) => d.label)).toEqual([
       "HackRF One",
       "RTL-SDR",
@@ -277,11 +329,27 @@ describe("formatMhz", () => {
   });
 });
 
+function heardAt(hz: number[]): ScannerStatus {
+  return { heard: hz.map((at, i) => ({ hz: at, snr_db: 20, at_ms: i })) } as never;
+}
+
+describe("recentHeard", () => {
+  it("keeps the newest few", () => {
+    expect(recentHeard(heardAt([]))).toEqual([]);
+    expect(recentHeard(heardAt([118_100_000, 118_700_000, 119_450_000, 121_500_000]))).toEqual([
+      118_100_000, 118_700_000, 119_450_000,
+    ]);
+  });
+});
+
 describe("sweepKind", () => {
   it("says what is actually doing the sweeping, not what was asked for", () => {
     const radio = { capabilities: { hardware_sweep: true } } as DeviceSet;
     expect(sweepKind(radio, null)).toBe("the radio's own");
     expect(sweepKind(radio, { hardware_sweep: false } as never)).toBe("by retuning");
     expect(sweepKind(null, null)).toBe("by retuning");
+    expect(sweepKind(radio, { hardware_sweep: true, live: true } as never)).toBe(
+      "none, all in view",
+    );
   });
 });

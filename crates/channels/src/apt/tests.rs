@@ -1,18 +1,16 @@
+use crate::apt::AptImage;
+use crate::apt::AptParams;
+use crate::apt::AvhrrChannel;
 use num_complex::Complex;
-use sdrmm_wire::{AptImage, AptParams, AvhrrChannel, ChannelParams, NfmParams};
+use sdrmm_wire::ChannelParams;
 
 use super::{
     geometry::{LINE_WORDS, Side},
     *,
 };
-use crate::{
-    VideoPicture,
-    synth::{
-        self,
-        apt::{doppler, image_a, image_b, transmission},
-    },
-    testutil::{complex_noise, settings},
-};
+use crate::synth::apt::{doppler, image_a, image_b, transmission};
+use sdrmm_decoder::VideoPicture;
+use sdrmm_decoder_test_support::{complex_noise, settings};
 
 const RATE: f64 = INPUT_RATE_HZ;
 const BLOCKS: [usize; 6] = [4_096, 1, 997, 65_536, 33, 12_288];
@@ -20,12 +18,13 @@ const EDGE_GUARD: usize = 12;
 
 fn channel(p: AptParams) -> AptChannel {
     AptChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Apt(p)),
+        ChannelCtx::at(RATE),
+        settings(ChannelParams::of(&p).expect("settings")),
     )
     .expect("builds")
 }
 
+#[derive(Default)]
 struct Received {
     images: Vec<DecodedImage>,
     events: Vec<AptImage>,
@@ -33,35 +32,49 @@ struct Received {
 }
 
 fn run(chan: &mut AptChannel, iq: &[Complex<f32>], lens: &[usize]) -> Received {
-    let mut out = ChannelOutputs::default();
-    let mut received = Received {
-        images: Vec::new(),
-        events: Vec::new(),
-        progress: 0,
-    };
+    run_after(chan, ChannelOutputs::default(), iq, lens)
+}
+
+/// Reads `iq` block by block as the engine does: `out` already holds what a hook between
+/// blocks handed on, and it goes out with the first block.
+fn run_after(
+    chan: &mut AptChannel,
+    mut out: ChannelOutputs,
+    iq: &[Complex<f32>],
+    lens: &[usize],
+) -> Received {
+    let mut received = Received::default();
     let mut at = 0;
     for len in lens.iter().cycle() {
         if at >= iq.len() {
             break;
         }
         let end = (at + len).min(iq.len());
-        out.reset();
         chan.process(&iq[at..end], &mut out);
-        received.progress += out.video.len();
-        received.images.append(&mut out.images);
-        for event in &out.events {
-            match event {
-                DecoderEvent::Apt(image) => received.events.push(*image),
-                other => panic!("unexpected event {other:?}"),
-            }
-        }
+        received.take(&mut out);
+        out.reset();
         at = end;
     }
+    received.take(&mut out);
     received
 }
 
+impl Received {
+    fn take(&mut self, out: &mut ChannelOutputs) {
+        out.drain_live(|_| self.progress += 1);
+        self.images.extend(out.drain_images());
+        for event in out.events.drain(..) {
+            self.events.push(
+                event
+                    .read::<AptImage>()
+                    .unwrap_or_else(|| panic!("unexpected event {event:?}")),
+            );
+        }
+    }
+}
+
 fn tail(seconds: f64) -> Vec<Complex<f32>> {
-    synth::silence((seconds * RATE) as usize)
+    sdrmm_modem::synth::silence((seconds * RATE) as usize)
 }
 
 fn pass(lines: u16) -> Vec<Complex<f32>> {
@@ -141,10 +154,9 @@ fn ragged_block_splits_decode_identically() {
 fn doppler_and_noise_still_decode() {
     let mut iq = transmission(160, AvhrrChannel::Ch2, AvhrrChannel::Ch4, RATE);
     doppler(&mut iq, 3_000.0, 1_000.0, RATE);
-    synth::add_noise(&mut iq, 0x5eed_1234, 0.3);
+    sdrmm_modem::synth::add_noise(&mut iq, 0x5eed_1234, 0.3);
     let mut filtered = Vec::new();
-    channel_filter(&AptParams::default())
-        .expect("filter")
+    sdrmm_decoder_test_support::built_filter(channel_filter(), super::DESCRIPTOR.input_rate_hz)
         .process(&iq, &mut filtered);
     filtered.extend_from_slice(&tail(10.0));
     let (image, event) = decode_one(&filtered);
@@ -158,7 +170,7 @@ fn doppler_and_noise_still_decode() {
 #[test]
 fn a_slanted_clock_still_lands_in_frame() {
     let straight = transmission(160, AvhrrChannel::Ch2, AvhrrChannel::Ch4, RATE);
-    let mut iq = synth::resample(&straight, RATE, RATE * 1.0005);
+    let mut iq = sdrmm_modem::synth::resample(&straight, RATE, RATE * 1.0005);
     iq.extend_from_slice(&tail(10.0));
     let (image, _) = decode_one(&iq);
     let error = pixel_error(&image.picture);
@@ -214,7 +226,7 @@ fn a_full_picture_ends_visibly_and_the_pass_continues() {
     assert!(chan.picture.active);
     chan.picture.lines = picture::MAX_LINES - 4;
     let mut received = run(&mut chan, &iq[quarter..], &BLOCKS);
-    received.images.append(&mut out.images);
+    received.images.extend(out.drain_images());
     assert_eq!(received.images.len(), 2);
     let capped = &received.images[0];
     assert!(!capped.complete);
@@ -228,9 +240,10 @@ fn retune_midway(p: AptParams) -> (AptChannel, Received) {
     let mut out = ChannelOutputs::default();
     chan.process(&iq[..iq.len() / 2], &mut out);
     assert!(chan.picture.active);
-    chan.retuned();
+    out.reset();
+    chan.retuned(&mut out);
     assert!(!chan.picture.active);
-    let received = run(&mut chan, &tail(12.0), &BLOCKS);
+    let received = run_after(&mut chan, out, &tail(12.0), &BLOCKS);
     (chan, received)
 }
 
@@ -256,22 +269,20 @@ fn retuning_keeps_a_partial_when_asked() {
 #[test]
 fn mismatched_params_variant_is_rejected() {
     let mut chan = channel(AptParams::default());
-    let err = chan.apply(settings(ChannelParams::Nfm(NfmParams::default())));
-    assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
-    let built = AptChannel::new(
-        ChannelCtx { input_rate: RATE },
-        settings(ChannelParams::Nfm(NfmParams::default())),
+    let err = chan.apply(
+        settings(ChannelParams::bare("nfm")),
+        &mut ChannelOutputs::default(),
     );
+    assert!(matches!(err, Err(ChannelError::InvalidSettings(_))));
+    let built = AptChannel::new(ChannelCtx::at(RATE), settings(ChannelParams::bare("nfm")));
     assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
 }
 
 #[test]
 fn wrong_input_rate_is_rejected() {
     let built = AptChannel::new(
-        ChannelCtx {
-            input_rate: 48_000.0,
-        },
-        settings(ChannelParams::Apt(AptParams::default())),
+        ChannelCtx::at(48_000.0),
+        settings(ChannelParams::new("apt", &AptParams::default()).expect("apt settings")),
     );
     assert!(matches!(built, Err(ChannelError::InvalidSettings(_))));
 }

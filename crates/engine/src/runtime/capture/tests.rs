@@ -2,13 +2,7 @@ use super::*;
 
 #[test]
 fn every_rate_keeps_the_same_slack_in_seconds() {
-    for rate in [
-        2_048_000.0,
-        2_400_000.0,
-        8_000_000.0,
-        20_000_000.0,
-        245_760_000.0,
-    ] {
+    for rate in [2_048_000.0, 2_400_000.0, 8_000_000.0, 20_000_000.0] {
         let seconds = ring_capacity(rate) as f64 / rate;
         assert!(
             seconds >= RING_SECONDS,
@@ -20,9 +14,9 @@ fn every_rate_keeps_the_same_slack_in_seconds() {
 #[test]
 fn a_fast_radio_is_capped_and_a_slow_one_floored() {
     assert_eq!(ring_capacity(1_000_000_000.0), RING_MAX);
-    assert_eq!(ring_capacity(245_760_000.0), 24_576_000);
+    assert_eq!(ring_capacity(245_760_000.0), RING_MAX);
     assert_eq!(ring_capacity(48_000.0), RING_MIN);
-    assert_eq!(ring_capacity(2_400_000.0), 240_000);
+    assert_eq!(ring_capacity(2_400_000.0), 480_000);
 }
 
 #[test]
@@ -38,7 +32,7 @@ fn a_recording_is_held_for_the_dsp_while_a_radio_is_skipped_past() {
     let mut writer =
         sdrmm_recorder::SigmfWriter::create(&stem, 48_000.0, 100e6, "age policy").expect("open");
     writer
-        .write_block(&[Complex::new(0.0f32, 0.0); 48_000])
+        .write_block(&vec![Complex::new(0.0f32, 0.0); 48_000])
         .expect("write");
     writer.finalize().expect("finalize");
 
@@ -77,7 +71,7 @@ fn open_virtual(key: &str) -> Box<dyn SdrDevice> {
 fn started(key: &str) -> CaptureRuntime {
     let device = open_virtual(key);
     let settings = device.settings().clone();
-    CaptureRuntime::start(device, &settings, false, |_| {}).expect("started")
+    CaptureRuntime::start(device, &settings, false, true, |_| {}).expect("started")
 }
 
 fn wait_until(mut done: impl FnMut() -> bool) {
@@ -167,7 +161,7 @@ fn a_skipped_virtual_block_leaves_a_gap_not_shifted_samples() {
     assert_eq!(sink.next_index(), 250);
     let mut spans = Vec::new();
     while ring.consume(usize::MAX, |samples, index| {
-        spans.push((index, samples.len(), samples[0].re))
+        spans.push((index, samples.len(), samples[0].re));
     }) > 0
     {}
     assert_eq!(spans, [(0, 100, 1.0), (150, 100, 2.0)]);

@@ -1,17 +1,25 @@
 pub mod channel;
 pub mod dsss;
+pub mod mac;
 pub mod ofdm;
+mod points;
 mod receiver;
+mod scrambler;
 pub mod transmit;
 
 use num_complex::Complex;
-use sdrmm_dsp::crc32_ieee;
+use sdrmm_dsp::{crc32_ieee, math::complex::mean_power, power_db};
 
-pub use self::receiver::Receiver;
+pub use self::{
+    points::{Grid, Grids, Points},
+    receiver::Receiver,
+};
 
 pub const RATE_HZ: f64 = 20_000_000.0;
 pub const MAX_MPDU_BYTES: usize = 4_095;
 const FCS_BYTES: usize = 4;
+/// What a silent block reads as.
+const LEVEL_FLOOR_DBFS: f32 = -200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WifiPhy {
@@ -33,6 +41,9 @@ pub struct Frame<'a> {
 pub trait Sink {
     fn accepts(&self, frame_control: u8) -> bool;
     fn frame(&mut self, frame: Frame<'_>);
+
+    /// The decision points of the frame just handed to [`Sink::frame`].
+    fn points(&mut self, _points: Points<'_>) {}
 }
 
 #[must_use]
@@ -52,8 +63,7 @@ pub fn append_fcs(mut mpdu: Vec<u8>) -> Vec<u8> {
 }
 
 pub(crate) fn level_dbfs(samples: &[Complex<f32>]) -> f32 {
-    let mean = samples.iter().map(Complex::norm_sqr).sum::<f32>() / samples.len().max(1) as f32;
-    10.0 * mean.max(1e-20).log10()
+    power_db(mean_power(samples), LEVEL_FLOOR_DBFS)
 }
 
 pub(crate) fn byte(bits: &[bool]) -> u8 {

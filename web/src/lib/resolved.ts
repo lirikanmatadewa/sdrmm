@@ -1,6 +1,6 @@
-import type { QueryClient } from "@tanstack/react-query";
-import { useWorkspaceContext } from "../canvas/context";
-import { RESOLVED_KEY } from "./api";
+import { type QueryClient, queryOptions } from "@tanstack/react-query";
+import { useWorkspaceSelect } from "../canvas/context";
+import { client, RESOLVED_KEY, unwrap } from "./api";
 import { streamSource } from "./ports";
 import type {
   ChannelAddr,
@@ -9,6 +9,7 @@ import type {
   EventKind,
   Feed,
   NodeProblem,
+  NodeStream,
   PortDirection,
   Reach,
   ResolvedNode,
@@ -36,14 +37,61 @@ export function withProblems(
   return { ...(state ?? EMPTY), problems };
 }
 
+interface Heard {
+  patch: number;
+  problems: number;
+}
+
+const HEARD = new WeakMap<QueryClient, Heard>();
+
+function heardOf(queryClient: QueryClient): Heard {
+  let heard = HEARD.get(queryClient);
+  if (heard === undefined) {
+    heard = { patch: 0, problems: 0 };
+    HEARD.set(queryClient, heard);
+  }
+  return heard;
+}
+
 export function observeResolved(queryClient: QueryClient, event: ServerEvent): void {
   if (event.type === "PatchResolved") {
+    heardOf(queryClient).patch += 1;
     queryClient.setQueryData<ResolvedState>(RESOLVED_KEY, (state) => withPatch(state, event.data));
   } else if (event.type === "NodeProblems") {
+    heardOf(queryClient).problems += 1;
     queryClient.setQueryData<ResolvedState>(RESOLVED_KEY, (state) =>
       withProblems(state, event.data.problems),
     );
   }
+}
+
+/** A read can land after a push the server sent later. The push is newer, so what it carried stays. */
+export async function readResolved(
+  queryClient: QueryClient,
+  read: () => Promise<ResolvedState>,
+): Promise<ResolvedState> {
+  const before = { ...heardOf(queryClient) };
+  const fresh = await read();
+  const after = heardOf(queryClient);
+  const held = queryClient.getQueryData<ResolvedState>(RESOLVED_KEY);
+  if (held === undefined) {
+    return fresh;
+  }
+  return {
+    patch: after.patch === before.patch ? fresh.patch : held.patch,
+    problems: after.problems === before.problems ? fresh.problems : held.problems,
+  };
+}
+
+export function resolvedQuery() {
+  return queryOptions({
+    queryKey: RESOLVED_KEY,
+    queryFn: ({ client: queryClient }): Promise<ResolvedState> =>
+      readResolved(queryClient, async () =>
+        unwrap(await client.GET("/api/workspaces/active/resolved")),
+      ),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
 }
 
 export function activePatch(
@@ -55,8 +103,19 @@ export function activePatch(
     : null;
 }
 
+const BY_ID = new WeakMap<ResolvedPatch, ReadonlyMap<string, ResolvedNode>>();
+
+/** Indexed once per patch: every face looks itself up on each change. */
 export function resolvedNode(patch: ResolvedPatch | null, id: string): ResolvedNode | undefined {
-  return patch?.nodes.find((node) => node.id === id);
+  if (patch === null) {
+    return undefined;
+  }
+  let index = BY_ID.get(patch);
+  if (index === undefined) {
+    index = new Map(patch.nodes.map((node) => [node.id, node]));
+    BY_ID.set(patch, index);
+  }
+  return index.get(id);
 }
 
 export function portOn(
@@ -253,9 +312,11 @@ export function channelOwners(patch: ResolvedPatch | null): Map<string, string> 
 export interface Input {
   node: string;
   source: string;
-  deviceSet: number;
-  channel: ChannelInfo;
-  fx: string[];
+  /** Null for a stream the source node makes itself, a voice or an encoder's baseband. */
+  deviceSet: number | null;
+  channel: ChannelInfo | null;
+  /** The sinks on a stream the source node makes itself, once any run. */
+  own: NodeStream | null;
 }
 
 function feedSource(feed: Feed, index: number): string {
@@ -267,34 +328,59 @@ export function inputsOf(
   sets: readonly DeviceSet[],
   node: string,
   port: string,
+  streams: readonly NodeStream[] = [],
 ): Input[] {
   return feedsOf(patch, node, port).flatMap((feed) =>
-    tapChannels(feed.tap).flatMap((addr, index) => {
-      const channel = channelAt(sets, addr);
-      return channel === undefined
-        ? []
-        : [
-            {
-              node: feed.source,
-              source: feedSource(feed, index),
-              deviceSet: addr.device_set,
-              channel,
-              fx: feed.via ?? [],
-            },
-          ];
-    }),
+    feed.tap?.tap === "node"
+      ? [
+          {
+            node: feed.source,
+            source: feedSource(feed, 0),
+            deviceSet: null,
+            channel: null,
+            own: streams.find((stream) => stream.node === feed.source) ?? null,
+          },
+        ]
+      : channelInputs(feed, sets),
   );
 }
 
+function channelInputs(feed: Feed, sets: readonly DeviceSet[]): Input[] {
+  return tapChannels(feed.tap).flatMap((addr, index) => {
+    const channel = channelAt(sets, addr);
+    return channel === undefined
+      ? []
+      : [
+          {
+            node: feed.source,
+            source: feedSource(feed, index),
+            deviceSet: addr.device_set,
+            channel,
+            own: null,
+          },
+        ];
+  });
+}
+
+/** The node whose own stream feeds `port`, a voice or an encoder, if one does. */
+export function ownSourceOf(
+  patch: ResolvedPatch | null,
+  node: string,
+  port: string,
+): string | null {
+  return feedsOf(patch, node, port).find((feed) => feed.tap?.tap === "node")?.source ?? null;
+}
+
 export function useInputs(node: string, port: string): Input[] {
-  const workspace = useWorkspaceContext();
-  return inputsOf(workspace.resolved, workspace.deviceSets, node, port);
+  return useWorkspaceSelect((workspace) =>
+    inputsOf(workspace.resolved, workspace.deviceSets, node, port, workspace.nodeStreams),
+  );
 }
 
 export function useFeeds(node: string, port: string): readonly Feed[] {
-  return feedsOf(useWorkspaceContext().resolved, node, port);
+  return useWorkspaceSelect((workspace) => feedsOf(workspace.resolved, node, port));
 }
 
 export function useNodeProblems(node: string): NodeProblem[] {
-  return problemsOf(useWorkspaceContext().problems, node);
+  return useWorkspaceSelect((workspace) => problemsOf(workspace.problems, node));
 }

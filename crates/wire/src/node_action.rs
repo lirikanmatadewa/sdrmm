@@ -3,19 +3,27 @@ use utoipa::ToSchema;
 
 use crate::{
     ControlAck, HuntAction, NetworkExportAction, NetworkExportStatus, NoticeWire, PlaybackRequest,
-    PlaybackStatus, ScanAction, TimeMachineAction, TimeMachineStatus,
+    PlaybackStatus, ScanAction,
+    transmit::{EncoderMessage, TransmitAction, TransmitStatus},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "action", content = "with", rename_all = "snake_case")]
 pub enum NodeAction {
-    Tune { freq_hz: f64 },
-    Retype { channel_type: String },
+    Tune {
+        freq_hz: f64,
+    },
+    Retype {
+        channel_type: String,
+    },
     Scan(ScanAction),
     Hunt(HuntAction),
-    TimeMachine(TimeMachineAction),
     Playback(PlaybackRequest),
     NetworkExport(NetworkExportAction),
+    Transmit(TransmitAction),
+    Send(EncoderMessage),
+    /// One of the actions a processor declares.
+    Processor(crate::processor::view::ProcessorAction),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -24,9 +32,12 @@ pub enum NodeActed {
     Controlled(Vec<ControlAck>),
     Tuned,
     Retyped { dropped: Vec<NoticeWire> },
-    TimeMachine(TimeMachineStatus),
     Playback(PlaybackStatus),
     NetworkExport(NetworkExportStatus),
+    Armed(TransmitStatus),
+    Disarmed,
+    Sent,
+    Processed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

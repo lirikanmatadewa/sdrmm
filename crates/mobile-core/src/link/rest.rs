@@ -10,6 +10,7 @@ use sdrmm_wire::{
     fusion::DfFusionState,
     mission::{MissionAction, MissionActionResponse, MissionsResponse, SwitchWorkspaceRequest},
     phone::{PairRequest, PairResponse, PhoneSelf},
+    processor::ProcessorReading,
     radar::RadarUpdate,
     rest::ApiError,
     state::StateSnapshot,
@@ -23,6 +24,7 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 const NO_ERROR_BODY: &str = "no error body";
+const MAX_BODY: u64 = 8 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RestError {
@@ -151,7 +153,7 @@ impl RestClient {
     async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, RestError> {
         let response = request.send().await.map_err(|error| classify(&error))?;
         let status = response.status();
-        let body = response.bytes().await.map_err(|error| classify(&error))?;
+        let body = bounded_body(response).await?;
         if !status.is_success() {
             return Err(status_error(status.as_u16(), &body));
         }
@@ -169,9 +171,27 @@ impl RestClient {
         if status.is_success() {
             return Ok(());
         }
-        let body = response.bytes().await.map_err(|error| classify(&error))?;
+        let body = bounded_body(response).await?;
         Err(status_error(status.as_u16(), &body))
     }
+}
+
+async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, RestError> {
+    if response.content_length().is_some_and(|len| len > MAX_BODY) {
+        return Err(too_long());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| classify(&error))? {
+        if body.len() + chunk.len() > MAX_BODY as usize {
+            return Err(too_long());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn too_long() -> RestError {
+    RestError::Decode(format!("the reply is longer than {MAX_BODY} bytes"))
 }
 
 impl Api for RestClient {
@@ -205,7 +225,12 @@ impl Api for RestClient {
     }
 
     fn radar(&self, node: String) -> BoxFuture<'_, Result<RadarUpdate, RestError>> {
-        Box::pin(async move { self.get(&["api", "radar", &node]).await })
+        Box::pin(async move {
+            let reading: ProcessorReading = self.get(&["api", "processors", &node]).await?;
+            reading
+                .parse::<RadarUpdate>()
+                .map_err(|error| RestError::Decode(format!("{node} is not a radar: {error}")))
+        })
     }
 
     fn survey(&self, node: String) -> BoxFuture<'_, Result<SurveyGrid, RestError>> {
@@ -237,8 +262,7 @@ fn classify(error: &reqwest::Error) -> RestError {
 
 fn status_error(status: u16, body: &[u8]) -> RestError {
     let message = serde_json::from_slice::<ApiError>(body)
-        .map(|error| error.error)
-        .unwrap_or_else(|_| NO_ERROR_BODY.to_owned());
+        .map_or_else(|_| NO_ERROR_BODY.to_owned(), |error| error.error);
     RestError::Status { status, message }
 }
 
@@ -296,6 +320,24 @@ mod tests {
             serde_json::json!({"action": "calibrate"})
         );
         assert!(seen.iter().all(|request| !request.target.contains('?')));
+    }
+
+    #[tokio::test]
+    async fn a_reply_past_the_size_limit_is_refused_instead_of_buffered() {
+        let stub = StubServer::start(|_: &StubRequest| StubResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: vec![b' '; MAX_BODY as usize + 1],
+            delay: Duration::ZERO,
+        })
+        .await;
+        let configs = tls::pinned(&stub.pin).expect("tls");
+        let client = RestClient::new(&stub.host(), &configs, None).expect("client");
+        let refused = client.about().await.expect_err("too long");
+        let RestError::Decode(message) = refused else {
+            panic!("an oversized reply is refused, got {refused:?}");
+        };
+        assert!(message.contains("longer than"), "{message}");
     }
 
     #[tokio::test]

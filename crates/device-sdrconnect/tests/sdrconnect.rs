@@ -31,6 +31,7 @@ struct Behaviour {
     both_tuners: bool,
     push_readouts: bool,
     unsolicited_audio: bool,
+    stray_primary: bool,
 }
 
 impl Default for Behaviour {
@@ -43,6 +44,7 @@ impl Default for Behaviour {
             both_tuners: false,
             push_readouts: false,
             unsolicited_audio: false,
+            stray_primary: false,
         }
     }
 }
@@ -120,7 +122,16 @@ fn field(message: &serde_json::Value, name: &str) -> String {
         .to_string()
 }
 
+/// Plays `SDRconnect` on one connection. Whatever the client sent before the connection went away
+/// still counts as heard, so a stop raced by a failed IQ write is not lost.
 fn serve(peer: &WebSocketPeer, behaviour: Behaviour, nth: usize, observed: &Observed) {
+    exchange(peer, behaviour, nth, observed);
+    while let Some(text) = peer.next_message(Duration::from_millis(50)) {
+        lock(observed).entry(nth).or_default().push(text);
+    }
+}
+
+fn exchange(peer: &WebSocketPeer, behaviour: Behaviour, nth: usize, observed: &Observed) {
     let mut values = properties(behaviour);
     let mut streaming = false;
     let started = Instant::now();
@@ -136,12 +147,28 @@ fn serve(peer: &WebSocketPeer, behaviour: Behaviour, nth: usize, observed: &Obse
             let device = field(&message, "device");
             let sent = match event.as_str() {
                 "get_property" if behaviour.answer_nothing => Ok(()),
-                "get_property" => peer.send_text(&envelope(
-                    "get_property_response",
-                    &property,
-                    values.get(&property).map_or("", String::as_str),
-                    &device,
-                )),
+                "get_property" => peer
+                    .send_text(&envelope(
+                        "get_property_response",
+                        &property,
+                        values.get(&property).map_or("", String::as_str),
+                        &device,
+                    ))
+                    .and_then(|()| {
+                        if behaviour.stray_primary
+                            && device == "secondary"
+                            && property == "device_center_frequency"
+                        {
+                            peer.send_text(&envelope(
+                                "property_changed",
+                                &property,
+                                "433000000",
+                                "primary",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }),
                 "set_property" => {
                     values.insert(property.clone(), value.clone());
                     peer.send_text(&envelope("property_changed", &property, &value, &device))
@@ -440,6 +467,17 @@ fn a_device_takes_only_the_binary_payloads_of_the_tuner_it_is() {
 }
 
 #[test]
+fn a_secondary_tuner_opens_on_its_own_properties_not_the_primary_ones() {
+    let (server, _) = fake_sdrconnect(Behaviour {
+        stray_primary: true,
+        ..Behaviour::default()
+    });
+    let driver = SdrConnectDriver::new();
+    let device = open(&driver, &format!("{}/secondary", server.endpoint())).expect("opens");
+    assert_eq!(device.settings().center_hz, Some(100e6));
+}
+
+#[test]
 fn a_retune_while_streaming_reaches_the_server() {
     let (server, observed) = fake_sdrconnect(Behaviour::default());
     let driver = SdrConnectDriver::new();
@@ -559,7 +597,7 @@ fn stopping_asks_the_server_for_no_more_iq_and_leaves_the_receiver_as_it_found_i
         )
         .then_some(())
     });
-    eventually("a receiver SDR-- started to be stopped again", || {
+    eventually("a receiver SDRmm started to be stopped again", || {
         saw(
             &observed,
             CAPTURING,

@@ -5,7 +5,7 @@ use sdrmm_device::{
     net::{Adopted, WebSocket},
     single_rx_sink,
 };
-use sdrmm_wire::{Capabilities, DeviceInfo as WireDeviceInfo, DeviceSettings};
+use sdrmm_wire::{Capabilities, DeviceBackend, DeviceInfo as WireDeviceInfo, DeviceSettings};
 
 use crate::{
     caps::Remote,
@@ -14,11 +14,13 @@ use crate::{
 };
 
 mod caps;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod proto;
 mod session;
 mod stream;
 
-const DRIVER_ID: &str = "sdrconnect";
+const DRIVER_ID: DeviceBackend = DeviceBackend::SDRCONNECT;
 
 #[derive(Debug, Default)]
 pub struct SdrConnectDriver {
@@ -34,7 +36,7 @@ impl SdrConnectDriver {
 
 fn device_info(address: &Address) -> WireDeviceInfo {
     WireDeviceInfo {
-        driver: DRIVER_ID.to_string(),
+        driver: DRIVER_ID,
         key: address.to_string(),
         label: format!("SDRconnect {address}"),
         serial: None,
@@ -43,8 +45,13 @@ fn device_info(address: &Address) -> WireDeviceInfo {
 }
 
 impl DeviceDriver for SdrConnectDriver {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> DeviceBackend {
         DRIVER_ID
+    }
+
+    fn spec(&self) -> sdrmm_wire::BackendSpec {
+        sdrmm_wire::BackendSpec::new(DRIVER_ID, "SDRconnect", sdrmm_wire::BackendReach::Network)
+            .address_hint("192.168.1.5:5454")
     }
 
     fn probe(&self) -> Vec<WireDeviceInfo> {
@@ -66,6 +73,14 @@ impl DeviceDriver for SdrConnectDriver {
             return None;
         }
         Some(device_info(&address))
+    }
+
+    fn adopted(&self) -> Vec<String> {
+        self.adopted.keys()
+    }
+
+    fn forget(&self, key: &str) -> bool {
+        self.adopted.forget(key)
     }
 }
 
@@ -169,7 +184,7 @@ impl SdrDevice for SdrConnectDevice {
             self.radio.clone(),
             IqConverter::default(),
             single_rx_sink(sinks)?,
-            CaptureConfig::new("sdrmm-sdrconnect-rx", DRIVER_ID)
+            CaptureConfig::new("sdrmm-sdrconnect-rx", DRIVER_ID.as_str())
                 .with_sample_rate(self.settings.sample_rate),
         )
     }

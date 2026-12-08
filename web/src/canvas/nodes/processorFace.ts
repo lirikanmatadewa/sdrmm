@@ -1,26 +1,130 @@
 import { GATE_TEXT, processorStatusOf } from "../../lib/arrays";
+import { BLANK } from "../../lib/blank";
 import { isStale, type ProcessorState } from "../../lib/processors";
-import { clearAction, useRefusalStore } from "../../lib/refusals";
 import type {
   ArrayStatus,
+  ArrayTuningMode,
+  PatchCatalog,
+  PatchGraph,
   PatchNode,
-  PatchNodeOf,
+  ProcessorFacets,
   ProcessorGate,
   ProcessorStatus,
   ResolvedPatch,
 } from "../../lib/types";
-import { useWorkspaceContext } from "../context";
-import { patchNode } from "../graph";
+import { nodeOf, patchNode } from "../graph";
 import { arrayOf, wiredLaneCount } from "../lanes";
-import { type SettingsKind, type SettingsOf, settingsOf } from "../newNode";
+import { processorTypeOf } from "../newNode";
+import type { Chip } from "./ProcessorHealth";
 
 export const NO_ARRAY = "no array";
 export const STALE = "stale";
 export const NO_CATALOG = "Node types not loaded";
 export const SETTINGS_ACTION = "Settings";
+export const NOT_LOADED = "Not loaded";
+const FALLBACK_TITLE = "Processor";
+const NO_FACETS: ProcessorFacets = { views: [], actions: [], tuning: null };
+
+export const STALE_CHIP: Chip = {
+  label: "Stale",
+  title: "No reading for three report periods",
+};
+
+export interface ProcessorKindInfo {
+  title: string;
+  facets: ProcessorFacets;
+  loaded: boolean;
+}
+
+/** What the catalog says a processor node draws: the processor type it runs. */
+export function processorKindOf(catalog: PatchCatalog, node: PatchNode): ProcessorKindInfo {
+  const typeId = node.kind === "processor" ? (node.data?.processor_type ?? "") : "";
+  const type = processorTypeOf(catalog, typeId);
+  return {
+    title: type?.name ?? (typeId === "" ? FALLBACK_TITLE : typeId),
+    facets: type?.facets ?? NO_FACETS,
+    loaded: type !== undefined,
+  };
+}
+
+const TUNING_ASK: Readonly<Record<ArrayTuningMode, { chip: Chip; label: string; title: string }>> =
+  {
+    spread: {
+      chip: {
+        label: "Needs spread",
+        title: "Needs the array's lanes tuned side by side",
+        danger: true,
+      },
+      label: "Spread array",
+      title: "Tune the wired array's lanes side by side",
+    },
+    together: {
+      chip: {
+        label: "Needs together",
+        title: "Needs the array's lanes on one frequency",
+        danger: true,
+      },
+      label: "Tune together",
+      title: "Tune the wired array's lanes to one frequency",
+    },
+  };
+
+export function tuningAskOf(mode: ArrayTuningMode) {
+  return TUNING_ASK[mode];
+}
+
+/** The tuning the processor needs when its wired array tunes otherwise. */
+export function tuningAsk(
+  graph: PatchGraph,
+  array: string | null,
+  tuning: ArrayTuningMode | null | undefined,
+): ArrayTuningMode | null {
+  if (tuning == null || array === null) {
+    return null;
+  }
+  const node = nodeOf(graph, array);
+  if (node?.kind !== "array") {
+    return null;
+  }
+  return (node.data.tuning ?? "together") === tuning ? null : tuning;
+}
+
+export function tuneArrayEdit(
+  graph: PatchGraph,
+  array: string | null,
+  tuning: ArrayTuningMode,
+): PatchGraph | null {
+  if (array === null) {
+    return null;
+  }
+  return patchNode(graph, array, (node) =>
+    node.kind === "array" ? { ...node, data: { ...node.data, tuning } } : node,
+  );
+}
+
+export function faceChips(
+  state: ProcessorState | undefined,
+  stale: boolean,
+  ask: ArrayTuningMode | null,
+): Chip[] {
+  return [
+    ...(ask === null ? [] : [TUNING_ASK[ask].chip]),
+    ...(stale ? [STALE_CHIP] : []),
+    ...(state?.view.flags ?? []),
+  ];
+}
+
+export function processorStale(state: ProcessorState | undefined, now: number): boolean {
+  return state !== undefined && isStale(state.receivedAt, now, state.periodMs);
+}
 
 export function processorGate(status: ArrayStatus | undefined, node: string): ProcessorGate | null {
   return processorStatusOf(status, node)?.gated ?? null;
+}
+
+export interface Subtitle {
+  text: string;
+  warn: boolean;
 }
 
 export function processorSubtitle(
@@ -29,21 +133,27 @@ export function processorSubtitle(
   status: ArrayStatus | undefined,
   state: ProcessorState | undefined,
   now: number,
-  periodMs: number,
-): string {
+): Subtitle {
   const array = arrayOf(resolved, node);
   if (array === null) {
-    return NO_ARRAY;
+    return { text: NO_ARRAY, warn: false };
   }
   const gate = processorGate(status, node);
   if (gate !== null) {
-    return GATE_TEXT[gate].toLowerCase();
+    return { text: GATE_TEXT[gate].toLowerCase(), warn: true };
   }
-  if (state !== undefined && isStale(state.receivedAt, now, periodMs)) {
-    return STALE;
+  const headline = state?.view.headline ?? null;
+  if (headline?.warn === true) {
+    return { text: headline.text, warn: true };
+  }
+  if (processorStale(state, now)) {
+    return { text: STALE, warn: true };
+  }
+  if (headline !== null) {
+    return { text: headline.text, warn: false };
   }
   const lanes = processorLanes(resolved, array, status);
-  return `${lanes} ${lanes === 1 ? "lane" : "lanes"}`;
+  return { text: `${lanes} ${lanes === 1 ? "lane" : "lanes"}`, warn: false };
 }
 
 export function processorLanes(
@@ -82,7 +192,7 @@ export function processorFaults(status: ProcessorStatus | null): FaultRow[] {
 
 export function ageLabel(receivedAt: number | undefined, now: number): string {
   if (receivedAt === undefined) {
-    return "-";
+    return BLANK;
   }
   const seconds = Math.max(0, now - receivedAt) / 1_000;
   if (seconds < 10) {
@@ -92,42 +202,4 @@ export function ageLabel(receivedAt: number | undefined, now: number): string {
     return `${Math.floor(seconds)} s`;
   }
   return `${Math.floor(seconds / 60)} min`;
-}
-
-type ProcessorNode = PatchNodeOf<SettingsKind>;
-
-export function withSettings<K extends SettingsKind>(
-  stored: PatchNodeOf<K>,
-  base: SettingsOf<K>,
-  next: Partial<SettingsOf<K>>,
-): PatchNode {
-  const typed = stored as unknown as ProcessorNode;
-  return { ...typed, data: { ...typed.data, settings: { ...base, ...next } } } as PatchNode;
-}
-
-export function useProcessorEdit<K extends SettingsKind>(
-  node: PatchNodeOf<K>,
-): (next: Partial<SettingsOf<K>>) => void {
-  const workspace = useWorkspaceContext();
-  const typed = node as unknown as ProcessorNode;
-  return (next) => {
-    const catalog = workspace.context.catalog;
-    if (settingsOf(node, catalog) === null) {
-      useRefusalStore.getState().flag(typed.id, NO_CATALOG, "action", SETTINGS_ACTION);
-      return;
-    }
-    clearAction(typed.id, SETTINGS_ACTION);
-    workspace.edit((snapshot) => ({
-      ...snapshot,
-      graph: patchNode(snapshot.graph, typed.id, (stored) => {
-        if (stored.kind !== typed.kind) {
-          return stored;
-        }
-        const current = stored as unknown as PatchNodeOf<K>;
-        const base = settingsOf(current, catalog);
-        return base === null ? stored : withSettings(current, base, next);
-      }),
-    }));
-    workspace.apply();
-  };
 }

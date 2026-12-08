@@ -5,17 +5,21 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
-    thread::JoinHandle,
     time::Duration,
 };
 
 use arc_swap::ArcSwapOption;
 use num_complex::Complex;
 use rtrb::{Consumer, Producer, RingBuffer};
+use sdrmm_device::{Latency, Stop};
 use sdrmm_recorder::{BYTES_PER_SAMPLE, SigmfError, SigmfWriter};
 use sdrmm_wire::PositionFix;
 
-use crate::EngineError;
+use crate::{
+    EngineError,
+    armed::{Armed, Writer},
+    relay::{Follow, Refeed, Relay, Spent, lasting_relay},
+};
 
 const FEED_SECONDS: f64 = 0.5;
 const MIN_FEED_CAPACITY: usize = 1 << 16;
@@ -30,14 +34,35 @@ fn feed_capacity(sample_rate: f64) -> usize {
 #[repr(u8)]
 enum FeedFault {
     Overflow = 1,
-    RetuneOverflow = 2,
+    MarkOverflow = 2,
     KeeperStopped = 3,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CenterMark {
-    at: u64,
-    center_hz: f64,
+enum FeedMark {
+    Center { at: u64, center_hz: f64 },
+    Gap { at: u64, missing: u64 },
+}
+
+impl FeedMark {
+    const fn at(&self) -> u64 {
+        match *self {
+            Self::Center { at, .. } | Self::Gap { at, .. } => at,
+        }
+    }
+
+    const fn shifted(self, by: u64) -> Self {
+        match self {
+            Self::Center { at, center_hz } => Self::Center {
+                at: at + by,
+                center_hz,
+            },
+            Self::Gap { at, missing } => Self::Gap {
+                at: at + by,
+                missing,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -81,8 +106,8 @@ impl TimeMachineShared {
                     "history feed overflowed: {} samples never reached the buffer",
                     self.lost.load(Ordering::Relaxed)
                 )),
-                code if code == FeedFault::RetuneOverflow as u8 => {
-                    Some("history retune queue overflow: keeper too slow".to_owned())
+                code if code == FeedFault::MarkOverflow as u8 => {
+                    Some("history mark queue overflow: keeper too slow".to_owned())
                 }
                 code if code == FeedFault::KeeperStopped as u8 => {
                     Some("the history keeper stopped".to_owned())
@@ -91,23 +116,64 @@ impl TimeMachineShared {
             })
     }
 
-    fn fail(&self, message: String) {
+    pub(crate) fn fail(&self, message: String) {
         self.error.store(Some(Arc::new(message)));
+    }
+
+    /// A faulted feed takes no samples from any later tap, so the keeper stops waiting for one.
+    fn feed_faulted(&self) -> bool {
+        self.feed_fault.load(Ordering::Acquire) >= FeedFault::MarkOverflow as u8
     }
 }
 
 pub(crate) struct TimeMachineTap {
     samples: Producer<Complex<f32>>,
-    marks: Producer<CenterMark>,
+    marks: Producer<FeedMark>,
     shared: Arc<TimeMachineShared>,
     pushed: u64,
+    expected: Option<u64>,
     center_hz: f64,
 }
 
+pub(crate) struct Feed {
+    samples: Consumer<Complex<f32>>,
+    marks: Consumer<FeedMark>,
+}
+
+impl Spent for Feed {
+    fn spent(&self) -> bool {
+        self.samples.spent()
+    }
+}
+
+fn feed(
+    shared: &Arc<TimeMachineShared>,
+    sample_rate: f64,
+    center_hz: f64,
+) -> (TimeMachineTap, Feed) {
+    let (samples_tx, samples) = RingBuffer::<Complex<f32>>::new(feed_capacity(sample_rate));
+    let (marks_tx, marks) = RingBuffer::<FeedMark>::new(MARK_CAPACITY);
+    let tap = TimeMachineTap {
+        samples: samples_tx,
+        marks: marks_tx,
+        shared: shared.clone(),
+        pushed: 0,
+        expected: None,
+        center_hz,
+    };
+    (tap, Feed { samples, marks })
+}
+
 impl TimeMachineTap {
+    pub(crate) fn feeds(&self, shared: &Arc<TimeMachineShared>) -> bool {
+        Arc::ptr_eq(&self.shared, shared)
+    }
+
+    /// `total` is the lane's sample index of `samples[0]`; a jump in it is a capture loss the
+    /// keeper writes down as a gap.
     #[must_use]
-    pub(crate) fn push(&mut self, samples: &[Complex<f32>], center_hz: f64) -> bool {
-        if self.shared.feed_fault.load(Ordering::Acquire) >= FeedFault::RetuneOverflow as u8 {
+    pub(crate) fn push(&mut self, samples: &[Complex<f32>], total: u64, center_hz: f64) -> bool {
+        if self.shared.feed_fault.load(Ordering::Acquire) >= FeedFault::MarkOverflow as u8 {
             return false;
         }
         if samples.is_empty() {
@@ -119,15 +185,21 @@ impl TimeMachineTap {
                 .store(FeedFault::KeeperStopped as u8, Ordering::Release);
             return false;
         }
+        if let Some(expected) = self.expected.replace(total + samples.len() as u64)
+            && expected != total
+            && !self.mark(FeedMark::Gap {
+                at: self.pushed,
+                missing: total.saturating_sub(expected),
+            })
+        {
+            return false;
+        }
         if center_hz != self.center_hz {
-            let mark = CenterMark {
+            let mark = FeedMark::Center {
                 at: self.pushed,
                 center_hz,
             };
-            if self.marks.push(mark).is_err() {
-                self.shared
-                    .feed_fault
-                    .store(FeedFault::RetuneOverflow as u8, Ordering::Release);
+            if !self.mark(mark) {
                 return false;
             }
             self.center_hz = center_hz;
@@ -142,7 +214,20 @@ impl TimeMachineTap {
         self.shared
             .feed_fault
             .store(FeedFault::Overflow as u8, Ordering::Release);
-        true
+        self.mark(FeedMark::Gap {
+            at: self.pushed,
+            missing: samples.len() as u64,
+        })
+    }
+
+    fn mark(&mut self, mark: FeedMark) -> bool {
+        if self.marks.push(mark).is_ok() {
+            return true;
+        }
+        self.shared
+            .feed_fault
+            .store(FeedFault::MarkOverflow as u8, Ordering::Release);
+        false
     }
 }
 
@@ -165,9 +250,29 @@ impl TimeMachineControl {
     }
 }
 
+/// Hands the keeper a new feed when the runtime behind it restarts. The keeper waits for one
+/// for as long as this lives.
+pub(crate) struct TimeMachineRefeed {
+    feeds: Refeed<Feed>,
+    shared: Arc<TimeMachineShared>,
+    sample_rate: f64,
+}
+
+impl TimeMachineRefeed {
+    /// The keeper drains the current feed, then picks this one up and writes the seam down as
+    /// a gap. Its first block always marks its tuning, since the keeper cannot know it.
+    pub(crate) fn tap(&self) -> Result<TimeMachineTap, EngineError> {
+        let (tap, next) = feed(&self.shared, self.sample_rate, f64::NAN);
+        self.feeds
+            .queue(next)
+            .map_err(|_| EngineError::Recording("the history keeper stopped".to_owned()))?;
+        Ok(tap)
+    }
+}
+
 struct Marks {
     base_hz: f64,
-    list: VecDeque<CenterMark>,
+    list: VecDeque<FeedMark>,
 }
 
 impl Marks {
@@ -178,7 +283,7 @@ impl Marks {
         }
     }
 
-    fn push(&mut self, mark: CenterMark) {
+    fn push(&mut self, mark: FeedMark) {
         self.list.push_back(mark);
     }
 
@@ -186,21 +291,37 @@ impl Marks {
         self.list
             .iter()
             .rev()
-            .find(|mark| mark.at <= at)
-            .map_or(self.base_hz, |mark| mark.center_hz)
+            .find_map(|mark| match *mark {
+                FeedMark::Center {
+                    at: when,
+                    center_hz,
+                } if when <= at => Some(center_hz),
+                _ => None,
+            })
+            .unwrap_or(self.base_hz)
+    }
+
+    fn missing_at(&self, at: u64) -> Option<u64> {
+        self.list
+            .iter()
+            .filter_map(|mark| match *mark {
+                FeedMark::Gap { at: when, missing } if when == at => Some(missing),
+                _ => None,
+            })
+            .reduce(|sum, missing| sum + missing)
     }
 
     fn next_after(&self, at: u64) -> Option<u64> {
         self.list
             .iter()
-            .find(|mark| mark.at > at)
-            .map(|mark| mark.at)
+            .find(|mark| mark.at() > at)
+            .map(FeedMark::at)
     }
 
     fn trim(&mut self, before: u64) {
-        while self.list.front().is_some_and(|mark| mark.at <= before) {
-            if let Some(mark) = self.list.pop_front() {
-                self.base_hz = mark.center_hz;
+        while self.list.front().is_some_and(|mark| mark.at() <= before) {
+            if let Some(FeedMark::Center { center_hz, .. }) = self.list.pop_front() {
+                self.base_hz = center_hz;
             }
         }
     }
@@ -214,13 +335,16 @@ struct Epoch {
 }
 
 impl Epoch {
-    fn time_of(&self, at: u64) -> String {
+    fn instant_of(&self, at: u64) -> jiff::Timestamp {
         let offset = (at as f64 - self.at as f64) / self.rate;
         let nanos = (offset * 1e9).clamp(i64::MIN as f64, i64::MAX as f64) as i64;
         self.time
             .checked_add(jiff::SignedDuration::from_nanos(nanos))
             .unwrap_or(self.time)
-            .to_string()
+    }
+
+    fn time_of(&self, at: u64) -> String {
+        self.instant_of(at).to_string()
     }
 }
 
@@ -229,19 +353,16 @@ struct Capture {
     center_hz: f64,
 }
 
+/// What reaches a running history keeper: its control, its counters and its size. The keeper
+/// thread itself is the writer of the [`Armed`] sink that [`start`] returns, whose first tap
+/// goes with the refeed so rolling back lets go of both before the keeper is joined.
 pub(crate) struct TimeMachineHandle {
-    tap: Option<TimeMachineTap>,
     control: TimeMachineControl,
-    keeper: Option<JoinHandle<()>>,
     shared: Arc<TimeMachineShared>,
     capacity: u64,
 }
 
 impl TimeMachineHandle {
-    pub(crate) fn take_tap(&mut self) -> Option<TimeMachineTap> {
-        self.tap.take()
-    }
-
     pub(crate) fn control(&self) -> TimeMachineControl {
         self.control.clone()
     }
@@ -253,31 +374,19 @@ impl TimeMachineHandle {
     pub(crate) fn capacity(&self) -> u64 {
         self.capacity
     }
-
-    pub(crate) fn join(mut self) {
-        drop(self.tap.take());
-        if let Some(keeper) = self.keeper.take()
-            && keeper.join().is_err()
-        {
-            tracing::error!("time machine keeper thread panicked");
-        }
-    }
-}
-
-impl Drop for TimeMachineHandle {
-    fn drop(&mut self) {
-        drop(self.tap.take());
-        if let Some(keeper) = self.keeper.take() {
-            let _ = keeper.join();
-        }
-    }
 }
 
 pub(crate) fn start(
     capacity: u64,
     sample_rate: f64,
     center_hz: f64,
-) -> Result<TimeMachineHandle, EngineError> {
+) -> Result<
+    (
+        TimeMachineHandle,
+        Armed<(TimeMachineTap, TimeMachineRefeed)>,
+    ),
+    EngineError,
+> {
     let held = usize::try_from(capacity).map_err(|_| {
         EngineError::Recording("the requested history does not fit in this machine".to_owned())
     })?;
@@ -295,21 +404,16 @@ pub(crate) fn start(
     })?;
     ring.resize(held, Complex::new(0.0, 0.0));
 
-    let (samples_tx, mut samples_rx) = RingBuffer::<Complex<f32>>::new(feed_capacity(sample_rate));
-    let (marks_tx, mut marks_rx) = RingBuffer::<CenterMark>::new(MARK_CAPACITY);
     let (control_tx, control_rx) = mpsc::channel();
     let shared = Arc::new(TimeMachineShared::default());
-    let tap = TimeMachineTap {
-        samples: samples_tx,
-        marks: marks_tx,
-        shared: shared.clone(),
-        pushed: 0,
-        center_hz,
-    };
-    let keeper_shared = shared.clone();
-    let keeper = std::thread::Builder::new()
-        .name("sdrmm-timemachine".to_owned())
-        .spawn(move || {
+    let (tap, first) = feed(&shared, sample_rate, center_hz);
+    let (first, feeds) = lasting_relay(first);
+    let (keeper_shared, failed) = (shared.clone(), shared.clone());
+    let keeper = Writer::spawn(
+        "sdrmm-timemachine",
+        Latency::Ordinary,
+        move |fault| failed.fail(fault),
+        move |stop| {
             Keeper {
                 ring,
                 write: 0,
@@ -324,19 +428,28 @@ pub(crate) fn start(
                 capture: None,
                 shared: keeper_shared,
                 position: None,
+                base: 0,
+                seam: false,
             }
-            .run(&mut samples_rx, &mut marks_rx, &control_rx);
-        })
-        .map_err(|error| {
-            EngineError::Recording(format!("spawn time machine keeper thread: {error}"))
-        })?;
-    Ok(TimeMachineHandle {
-        tap: Some(tap),
-        control: TimeMachineControl { tx: control_tx },
-        keeper: Some(keeper),
-        shared,
-        capacity,
-    })
+            .run(first, &control_rx, &stop);
+        },
+    )
+    .map_err(|error| {
+        EngineError::Recording(format!("spawn time machine keeper thread: {error}"))
+    })?;
+    let refeed = TimeMachineRefeed {
+        feeds,
+        shared: shared.clone(),
+        sample_rate,
+    };
+    Ok((
+        TimeMachineHandle {
+            control: TimeMachineControl { tx: control_tx },
+            shared,
+            capacity,
+        },
+        Armed::new((tap, refeed), keeper),
+    ))
 }
 
 struct Keeper {
@@ -349,26 +462,60 @@ struct Keeper {
     capture: Option<Capture>,
     shared: Arc<TimeMachineShared>,
     position: Option<PositionFix>,
+    base: u64,
+    seam: bool,
 }
 
 impl Keeper {
     fn run(
         mut self,
-        samples: &mut Consumer<Complex<f32>>,
-        marks: &mut Consumer<CenterMark>,
+        mut relay: Relay<Feed>,
         control: &mpsc::Receiver<TimeMachineCommand>,
+        stop: &Stop,
     ) {
         loop {
             self.drain_control(control);
-            if self.drain_samples(samples, marks) {
+            let feed = relay.feed_mut();
+            if self.drain_samples(&mut feed.samples, &mut feed.marks) {
                 continue;
             }
-            if samples.is_abandoned() {
+            if !feed.spent() {
+                if stop.sleep(IDLE_SLEEP) {
+                    continue;
+                }
                 self.close();
                 return;
             }
-            std::thread::sleep(IDLE_SLEEP);
+            self.drain_control(control);
+            self.drain_marks(&mut relay.feed_mut().marks);
+            match relay.follow() {
+                Follow::Reading => {}
+                Follow::Moved => {
+                    self.base = self.next;
+                    self.seam = true;
+                }
+                Follow::Waiting if !self.shared.feed_faulted() && stop.sleep(IDLE_SLEEP) => {}
+                Follow::Waiting | Follow::Ended => {
+                    self.close();
+                    return;
+                }
+            }
         }
+    }
+
+    /// Marks where the next feed joins on, once its first samples are in. The samples the swap
+    /// cost are estimated from the wall clock, and a capture opens a new segment there.
+    fn splice(&mut self) {
+        let now = jiff::Timestamp::now();
+        let lost = (now - self.epoch.instant_of(self.next))
+            .as_secs_f64()
+            .max(0.0);
+        self.marks.push(FeedMark::Gap {
+            at: self.next,
+            missing: (lost * self.epoch.rate).round() as u64,
+        });
+        self.epoch.at = self.next;
+        self.epoch.time = now;
     }
 
     fn drain_control(&mut self, control: &mpsc::Receiver<TimeMachineCommand>) {
@@ -386,16 +533,16 @@ impl Keeper {
         }
     }
 
-    fn drain_marks(&mut self, marks: &mut Consumer<CenterMark>) {
+    fn drain_marks(&mut self, marks: &mut Consumer<FeedMark>) {
         while let Ok(mark) = marks.pop() {
-            self.marks.push(mark);
+            self.marks.push(mark.shifted(self.base));
         }
     }
 
     fn drain_samples(
         &mut self,
         samples: &mut Consumer<Complex<f32>>,
-        marks: &mut Consumer<CenterMark>,
+        marks: &mut Consumer<FeedMark>,
     ) -> bool {
         let available = samples.slots();
         if available == 0 {
@@ -404,6 +551,9 @@ impl Keeper {
         let Ok(chunk) = samples.read_chunk(available) else {
             return false;
         };
+        if std::mem::take(&mut self.seam) {
+            self.splice();
+        }
         self.drain_marks(marks);
         let (first, second) = chunk.as_slices();
         let mut written = Ok(());
@@ -532,6 +682,9 @@ fn emit(
     let mut offset = 0usize;
     while offset < samples.len() {
         let position = at + offset as u64;
+        if let Some(missing) = marks.missing_at(position) {
+            capture.writer.skip(missing, &epoch.time_of(position));
+        }
         let center_hz = marks.center_at(position);
         if center_hz != capture.center_hz {
             capture.writer.add_capture(center_hz);
@@ -561,7 +714,7 @@ mod tests {
     fn feed(
         capacity: usize,
         marks_capacity: usize,
-    ) -> (TimeMachineTap, Consumer<Complex<f32>>, Consumer<CenterMark>) {
+    ) -> (TimeMachineTap, Consumer<Complex<f32>>, Consumer<FeedMark>) {
         let (samples, reader) = RingBuffer::new(capacity);
         let (marks, marker) = RingBuffer::new(marks_capacity);
         (
@@ -570,11 +723,19 @@ mod tests {
                 marks,
                 shared: Arc::new(TimeMachineShared::default()),
                 pushed: 0,
+                expected: None,
                 center_hz: 100e6,
             },
             reader,
             marker,
         )
+    }
+
+    impl TimeMachineTap {
+        fn push_on(&mut self, samples: &[Complex<f32>], center_hz: f64) -> bool {
+            let total = self.expected.unwrap_or(0);
+            self.push(samples, total, center_hz)
+        }
     }
 
     fn keeper(capacity: usize, shared: Arc<TimeMachineShared>) -> Keeper {
@@ -592,6 +753,8 @@ mod tests {
             capture: None,
             shared,
             position: None,
+            base: 0,
+            seam: false,
         }
     }
 
@@ -602,7 +765,7 @@ mod tests {
             let block = [Complex::new(0.25, -0.5); 2048];
             let total = (rate * 0.2) as usize;
             for at in (0..total).step_by(block.len()) {
-                assert!(tap.push(&block[..block.len().min(total - at)], 100e6));
+                assert!(tap.push_on(&block[..block.len().min(total - at)], 100e6));
             }
             assert_eq!(tap.shared.lost.load(Ordering::Relaxed), 0, "{rate} S/s");
             assert!(tap.shared.error().is_none());
@@ -611,7 +774,7 @@ mod tests {
             let (first, second) = chunk.as_slices();
             assert!(first.iter().chain(second).all(|sample| *sample == block[0]));
             chunk.commit_all();
-            assert!(tap.push(&block, 100e6));
+            assert!(tap.push_on(&block, 100e6));
             assert_eq!(samples.slots(), block.len());
         }
     }
@@ -628,12 +791,12 @@ mod tests {
     fn history_feed_failures_report_without_allocating_on_the_producer() {
         let (mut tap, reader, _) = feed(4, 1);
         let samples = ramp(0, 3);
-        assert!(tap.push(&samples, 100e6));
-        assert_no_alloc("history overflow", || assert!(tap.push(&samples, 100e6)));
+        assert!(tap.push_on(&samples, 100e6));
+        assert_no_alloc("history overflow", || assert!(tap.push_on(&samples, 100e6)));
         assert_eq!(tap.shared.lost.load(Ordering::Relaxed), 3);
         assert!(tap.shared.error().expect("overflow").contains("3 samples"));
         drop(reader);
-        assert_no_alloc("history stopped", || assert!(!tap.push(&samples, 100e6)));
+        assert_no_alloc("history stopped", || assert!(!tap.push_on(&samples, 100e6)));
         assert!(tap.shared.error().expect("stopped").contains("stopped"));
     }
 
@@ -641,14 +804,111 @@ mod tests {
     fn history_retune_overflow_stops_without_allocating_or_restarting() {
         let (mut tap, reader, mut marks) = feed(16, 1);
         let samples = ramp(0, 3);
-        assert!(tap.push(&samples, 101e6));
+        assert!(tap.push_on(&samples, 101e6));
         assert_no_alloc("history retune overflow", || {
-            assert!(!tap.push(&samples, 102e6))
+            assert!(!tap.push_on(&samples, 102e6));
         });
         marks.pop().expect("first retune");
-        assert!(!tap.push(&samples, 103e6));
+        assert!(!tap.push_on(&samples, 103e6));
         assert_eq!(reader.slots(), 3);
-        assert!(tap.shared.error().expect("overflow").contains("retune"));
+        assert!(tap.shared.error().expect("overflow").contains("mark"));
+    }
+
+    #[test]
+    fn an_overflowing_feed_marks_the_gap_it_spliced_over() {
+        let dir = TempDir::new().expect("tempdir");
+        let stem = dir.path().join("spliced-history");
+        let (mut tap, mut samples, mut marks) = feed(4, 4);
+        let mut keeper = keeper(16, tap.shared.clone());
+        keeper.begin(SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer"));
+        assert!(tap.push_on(&ramp(0, 4), 100e6));
+        assert!(tap.push_on(&ramp(4, 3), 100e6));
+        assert!(keeper.drain_samples(&mut samples, &mut marks));
+        assert!(tap.push_on(&ramp(7, 2), 100e6));
+        assert!(keeper.drain_samples(&mut samples, &mut marks));
+        keeper.close();
+        let reader = SigmfReader::open(&stem).expect("recording");
+        let captures = &reader.meta().captures;
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[1].sample_start, 4);
+        assert_eq!(captures[1].global_index, Some(7));
+        assert!(captures[1].datetime.is_some());
+        assert_eq!(reader.total_samples(), 6);
+        assert!(tap.shared.error().expect("overflow").contains("3 samples"));
+    }
+
+    #[test]
+    fn a_capture_loss_in_the_lane_marks_a_gap_without_allocating() {
+        let dir = TempDir::new().expect("tempdir");
+        let stem = dir.path().join("lossy-history");
+        let (mut tap, mut samples, mut marks) = feed(16, 4);
+        let mut keeper = keeper(16, tap.shared.clone());
+        keeper.begin(SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer"));
+        let (first, second) = (ramp(0, 4), ramp(10, 3));
+        assert!(tap.push(&first, 0, 100e6));
+        assert_no_alloc("history capture loss", || {
+            assert!(tap.push(&second, 10, 100e6));
+        });
+        assert!(keeper.drain_samples(&mut samples, &mut marks));
+        keeper.close();
+        let reader = SigmfReader::open(&stem).expect("recording");
+        let captures = &reader.meta().captures;
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[1].sample_start, 4);
+        assert_eq!(captures[1].global_index, Some(10));
+        assert!(captures[1].datetime.is_some());
+        assert_eq!(reader.total_samples(), 7);
+        assert!(
+            tap.shared.error().is_none(),
+            "a capture loss is no feed fault"
+        );
+    }
+
+    #[test]
+    fn a_keeper_waits_out_a_lost_feed_and_marks_the_seam() {
+        let dir = TempDir::new().expect("tempdir");
+        let stem = dir.path().join("refed");
+        let (handle, armed) = start(1_024, RATE, 100e6).expect("armed");
+        let ((mut tap, refeed), mut keeper) = armed.commit();
+        let control = handle.control();
+        assert!(tap.push(&ramp(0, 256), 0, 100e6));
+        settle(&handle, 256);
+        let writer = SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer");
+        control
+            .send(TimeMachineCommand::Capture(Box::new(writer)))
+            .expect("capture");
+        wait_capture(&handle, 256);
+
+        drop(tap);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !keeper.is_finished(),
+            "the keeper took a lost feed for its end"
+        );
+        let mut refed = refeed.tap().expect("refeed");
+        assert!(refed.push(&ramp(256, 128), 0, 101e6));
+        wait_capture(&handle, 384);
+        assert!(handle.shared().capturing(), "the capture survived the swap");
+        control.send(TimeMachineCommand::Stop).expect("stop");
+        drop(refed);
+        drop(refeed);
+        keeper.finish();
+
+        let reader = SigmfReader::open(&stem).expect("read back");
+        assert_eq!(reader.total_samples(), 384);
+        let captures = &reader.meta().captures;
+        assert_eq!(captures.len(), 2, "{captures:?}");
+        assert_eq!(captures[1].sample_start, 256);
+        assert_eq!(captures[1].frequency, Some(101e6));
+        let global = captures[1]
+            .global_index
+            .expect("the seam has a global index");
+        assert!(
+            global >= 256 + (0.04 * RATE) as u64,
+            "50 ms of swap left only {} samples",
+            global - 256
+        );
+        assert!(captures[1].datetime.is_some());
     }
 
     #[test]
@@ -659,7 +919,7 @@ mod tests {
         let mut keeper = keeper(16, tap.shared.clone());
         keeper.begin(SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer"));
         keeper.drain_marks(&mut marks);
-        assert!(tap.push(&ramp(0, 3), 101e6));
+        assert!(tap.push_on(&ramp(0, 3), 101e6));
         assert!(keeper.drain_samples(&mut samples, &mut marks));
         keeper.close();
         let reader = SigmfReader::open(&stem).expect("recording");
@@ -674,8 +934,8 @@ mod tests {
         let (mut tap, mut samples, mut marks) = feed(16, 4);
         let mut keeper = keeper(4, tap.shared.clone());
         keeper.begin(SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer"));
-        assert!(tap.push(&ramp(0, 2), 100e6));
-        assert!(tap.push(&ramp(2, 6), 101e6));
+        assert!(tap.push_on(&ramp(0, 2), 100e6));
+        assert!(tap.push_on(&ramp(2, 6), 101e6));
         assert!(keeper.drain_samples(&mut samples, &mut marks));
         keeper.close();
         let mut reader = SigmfReader::open(&stem).expect("recording");
@@ -758,25 +1018,25 @@ mod tests {
 
     #[test]
     fn the_window_keeps_only_the_last_n_samples() {
-        let mut handle = start(1_024, RATE, 100e6).expect("armed");
-        let mut tap = handle.take_tap().expect("tap");
-        assert!(tap.push(&ramp(0, 4_096), 100e6));
+        let (handle, armed) = start(1_024, RATE, 100e6).expect("armed");
+        let ((mut tap, _), mut keeper) = armed.commit();
+        assert!(tap.push_on(&ramp(0, 4_096), 100e6));
         settle(&handle, 1_024);
         assert_eq!(handle.shared().held(), 1_024);
         assert_eq!(handle.capacity(), 1_024);
         drop(tap);
-        handle.join();
+        keeper.finish();
     }
 
     #[test]
     fn a_capture_lays_down_the_buffered_past_then_keeps_recording() {
         let dir = TempDir::new().expect("tempdir");
         let stem = dir.path().join("tm");
-        let mut handle = start(1_024, RATE, 100e6).expect("armed");
-        let mut tap = handle.take_tap().expect("tap");
+        let (handle, armed) = start(1_024, RATE, 100e6).expect("armed");
+        let ((mut tap, _), mut keeper) = armed.commit();
         let control = handle.control();
 
-        assert!(tap.push(&ramp(0, 1_024), 100e6));
+        assert!(tap.push_on(&ramp(0, 1_024), 100e6));
         settle(&handle, 1_024);
         let writer = SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer");
         control
@@ -785,11 +1045,11 @@ mod tests {
         wait_capture(&handle, 1_024);
         assert!(handle.shared().capturing());
 
-        assert!(tap.push(&ramp(1_024, 512), 100e6));
+        assert!(tap.push_on(&ramp(1_024, 512), 100e6));
         wait_capture(&handle, 1_536);
         control.send(TimeMachineCommand::Stop).expect("stop");
         drop(tap);
-        handle.join();
+        keeper.finish();
 
         let reader = SigmfReader::open(&stem).expect("read back");
         assert_eq!(reader.total_samples(), 1_536);
@@ -800,12 +1060,12 @@ mod tests {
     fn a_retune_inside_the_window_lands_as_its_own_capture_segment() {
         let dir = TempDir::new().expect("tempdir");
         let stem = dir.path().join("retuned");
-        let mut handle = start(1_024, RATE, 100e6).expect("armed");
-        let mut tap = handle.take_tap().expect("tap");
+        let (handle, armed) = start(1_024, RATE, 100e6).expect("armed");
+        let ((mut tap, _), mut keeper) = armed.commit();
         let control = handle.control();
 
-        assert!(tap.push(&ramp(0, 256), 100e6));
-        assert!(tap.push(&ramp(256, 256), 101e6));
+        assert!(tap.push_on(&ramp(0, 256), 100e6));
+        assert!(tap.push_on(&ramp(256, 256), 101e6));
         settle(&handle, 512);
         let writer = SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer");
         control
@@ -814,7 +1074,7 @@ mod tests {
         wait_capture(&handle, 512);
         control.send(TimeMachineCommand::Stop).expect("stop");
         drop(tap);
-        handle.join();
+        keeper.finish();
 
         let reader = SigmfReader::open(&stem).expect("read back");
         let captures = &reader.meta().captures;
@@ -829,10 +1089,10 @@ mod tests {
     fn the_oldest_sample_is_stamped_before_the_capture_was_asked_for() {
         let dir = TempDir::new().expect("tempdir");
         let stem = dir.path().join("stamped");
-        let mut handle = start(48_000, RATE, 100e6).expect("armed");
-        let mut tap = handle.take_tap().expect("tap");
+        let (handle, armed) = start(48_000, RATE, 100e6).expect("armed");
+        let ((mut tap, _), mut keeper) = armed.commit();
         let control = handle.control();
-        assert!(tap.push(&ramp(0, 48_000), 100e6));
+        assert!(tap.push_on(&ramp(0, 48_000), 100e6));
         settle(&handle, 48_000);
         let asked = jiff::Timestamp::now();
         let writer = SigmfWriter::create(&stem, RATE, 100e6, "test").expect("writer");
@@ -842,7 +1102,7 @@ mod tests {
         wait_capture(&handle, 48_000);
         control.send(TimeMachineCommand::Stop).expect("stop");
         drop(tap);
-        handle.join();
+        keeper.finish();
 
         let reader = SigmfReader::open(&stem).expect("read back");
         let stamp: jiff::Timestamp = reader.meta().captures[0]
@@ -851,7 +1111,7 @@ mod tests {
             .expect("stamped")
             .parse()
             .expect("a timestamp");
-        let back = (asked - stamp).total(jiff::Unit::Second).expect("seconds");
+        let back = (asked - stamp).as_secs_f64();
         assert!(
             (0.5..2.0).contains(&back),
             "one second of history was stamped {back} s before the press"

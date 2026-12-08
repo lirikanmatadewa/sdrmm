@@ -12,11 +12,12 @@ function row(over: Partial<LogRow> = {}): LogRow {
     callsign: null,
     summary: "2620001 → TG 9",
     freqHz: 439_000_000,
-    source: "dmr",
+    source: "digital",
     live: true,
     fields: [
-      { label: "Talkgroup", value: { type: "text", value: "9" } },
+      { key: "talkgroup", label: "Talkgroup", value: { type: "text", value: "9" } },
       {
+        key: "duration",
         label: "Duration",
         value: { type: "number", value: { value: 2.5, unit: "seconds", digits: 1 } },
       },

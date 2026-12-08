@@ -1,12 +1,13 @@
 use std::sync::LazyLock;
 
+use sdrmm_dsp::coding::fec::ldpc::{MinSum, ParityCheck, Schedule};
+
 pub(crate) const N: usize = 174;
 pub(crate) const K: usize = 91;
 const M: usize = 83;
 const PAYLOAD: usize = 77;
 const CRC_POLY: u16 = 0x2757;
 const CRC_BITS: u32 = 14;
-const MAX_CHECK_DEGREE: usize = 7;
 const WORDS: usize = 3;
 const SYNDROMES: usize = 1 << CRC_BITS;
 const NO_ROW: u8 = u8::MAX;
@@ -193,29 +194,58 @@ const COLUMN_CHECKS: [[u8; 3]; N] = [
 
 type Bits = [u64; WORDS];
 
-struct Code {
-    checks: [[u8; MAX_CHECK_DEGREE]; M],
-    degrees: [u8; M],
+/// A (174, k) LDPC code and the CRC that guards its message: how a payload becomes a codeword
+/// and how a codeword is read back. Codeword bits are in the order the symbols carry them.
+pub(crate) trait Code: Sync {
+    /// The parity checks each codeword bit takes part in.
+    fn column_checks(&self) -> &[[u8; 3]; N];
+
+    fn checks(&self) -> usize;
+
+    fn encode(&self, payload: u128) -> [u8; N];
+
+    /// The payload of a codeword whose CRC holds.
+    fn payload_of(&self, codeword: &[u8; N]) -> Option<u128>;
+
+    /// Whether ordered statistics decoding may search this code.
+    fn ordered_statistics(&self) -> bool;
+}
+
+/// The (174, 91) code FT8 and FT4 share, with its 14-bit CRC.
+pub(crate) struct Ft;
+
+impl Code for Ft {
+    fn column_checks(&self) -> &[[u8; 3]; N] {
+        &COLUMN_CHECKS
+    }
+
+    fn checks(&self) -> usize {
+        M
+    }
+
+    fn encode(&self, payload: u128) -> [u8; N] {
+        encode(payload)
+    }
+
+    fn payload_of(&self, codeword: &[u8; N]) -> Option<u128> {
+        payload_of(codeword)
+    }
+
+    fn ordered_statistics(&self) -> bool {
+        true
+    }
+}
+
+struct FtTables {
     parity: [u128; M],
     crc_syndrome: [u16; K],
 }
 
-static CODE: LazyLock<Code> = LazyLock::new(Code::build);
+static CODE: LazyLock<FtTables> = LazyLock::new(FtTables::build);
 
-impl Code {
+impl FtTables {
     fn build() -> Self {
-        let mut checks = [[0u8; MAX_CHECK_DEGREE]; M];
-        let mut degrees = [0u8; M];
-        for (bit, rows) in COLUMN_CHECKS.iter().enumerate() {
-            for &row in rows {
-                let row = usize::from(row);
-                checks[row][usize::from(degrees[row])] = bit as u8;
-                degrees[row] += 1;
-            }
-        }
         Self {
-            checks,
-            degrees,
             parity: parity_rows(),
             crc_syndrome: std::array::from_fn(|bit| {
                 if bit < PAYLOAD {
@@ -226,6 +256,16 @@ impl Code {
             }),
         }
     }
+}
+
+pub(crate) fn parity_check(code: &dyn Code) -> ParityCheck {
+    let edges: Vec<(usize, usize)> = code
+        .column_checks()
+        .iter()
+        .enumerate()
+        .flat_map(|(bit, rows)| rows.iter().map(move |&row| (usize::from(row), bit)))
+        .collect();
+    ParityCheck::from_edges(code.checks(), N, &edges)
 }
 
 fn parity_rows() -> [u128; M] {
@@ -303,17 +343,17 @@ pub(crate) struct Decoded {
 }
 
 pub(crate) struct Decoder {
-    posterior: [f32; N],
-    messages: [[f32; MAX_CHECK_DEGREE]; M],
-    osd: Osd,
+    code: &'static dyn Code,
+    min_sum: MinSum,
+    osd: Option<Osd>,
 }
 
 impl Decoder {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(code: &'static dyn Code) -> Self {
         Self {
-            posterior: [0.0; N],
-            messages: [[0.0; MAX_CHECK_DEGREE]; M],
-            osd: Osd::new(),
+            code,
+            min_sum: MinSum::new(parity_check(code), Schedule::Layered, MIN_SUM_SCALE),
+            osd: code.ordered_statistics().then(Osd::new),
         }
     }
 
@@ -324,7 +364,7 @@ impl Decoder {
         osd_order: usize,
     ) -> Option<Decoded> {
         if let Some(codeword) = self.belief_propagation(llr, iterations)
-            && let Some(payload) = payload_of(&codeword)
+            && let Some(payload) = self.code.payload_of(&codeword)
         {
             return Some(Decoded {
                 payload,
@@ -336,9 +376,9 @@ impl Decoder {
         if osd_order == 0 {
             return None;
         }
-        let codeword = self.osd.decode(llr, osd_order)?;
+        let codeword = self.osd.as_mut()?.decode(llr, osd_order)?;
         Some(Decoded {
-            payload: payload_of(&codeword)?,
+            payload: self.code.payload_of(&codeword)?,
             hard_errors: hard_errors(llr, &codeword),
             distance: distance(llr, &codeword),
             osd: true,
@@ -346,21 +386,15 @@ impl Decoder {
     }
 
     fn belief_propagation(&mut self, llr: &[f32; N], iterations: usize) -> Option<[u8; N]> {
-        let code = &*CODE;
-        for (posterior, &value) in self.posterior.iter_mut().zip(llr) {
-            *posterior = -value;
-        }
-        self.messages = [[0.0; MAX_CHECK_DEGREE]; M];
-        let mut fewest = M;
+        let negated = llr.map(|value| -value);
+        self.min_sum.load(&negated);
+        let mut fewest = self.code.checks();
         let mut stale = 0;
         for iteration in 0..iterations {
-            for check in 0..M {
-                self.update_check(code, check);
-            }
-            let hard: [u8; N] = std::array::from_fn(|bit| u8::from(self.posterior[bit] < 0.0));
-            let unsatisfied = unsatisfied_checks(code, &hard);
+            let unsatisfied = self.min_sum.iterate(&negated);
             if unsatisfied == 0 {
-                return Some(hard);
+                let hard = self.min_sum.hard();
+                return Some(std::array::from_fn(|bit| u8::from(hard[bit])));
             }
             if iteration >= HOPELESS_AFTER && unsatisfied > HOPELESS_CHECKS {
                 return None;
@@ -377,48 +411,6 @@ impl Decoder {
         }
         None
     }
-
-    fn update_check(&mut self, code: &Code, check: usize) {
-        let degree = usize::from(code.degrees[check]);
-        let variables = &code.checks[check][..degree];
-        let stored = &mut self.messages[check];
-        let mut incoming = [0f32; MAX_CHECK_DEGREE];
-        let (mut first, mut second, mut weakest, mut negative) = (f32::MAX, f32::MAX, 0, false);
-        for (edge, &variable) in variables.iter().enumerate() {
-            let value = self.posterior[usize::from(variable)] - stored[edge];
-            incoming[edge] = value;
-            negative ^= value < 0.0;
-            let magnitude = value.abs();
-            if magnitude < first {
-                second = first;
-                first = magnitude;
-                weakest = edge;
-            } else if magnitude < second {
-                second = magnitude;
-            }
-        }
-        for (edge, &variable) in variables.iter().enumerate() {
-            let magnitude = MIN_SUM_SCALE * if edge == weakest { second } else { first };
-            let message = if negative ^ (incoming[edge] < 0.0) {
-                -magnitude
-            } else {
-                magnitude
-            };
-            stored[edge] = message;
-            self.posterior[usize::from(variable)] = incoming[edge] + message;
-        }
-    }
-}
-
-fn unsatisfied_checks(code: &Code, hard: &[u8; N]) -> usize {
-    (0..M)
-        .filter(|&check| {
-            code.checks[check][..usize::from(code.degrees[check])]
-                .iter()
-                .fold(0u8, |acc, &bit| acc ^ hard[usize::from(bit)])
-                == 1
-        })
-        .count()
 }
 
 fn distance(llr: &[f32; N], codeword: &[u8; N]) -> f32 {
@@ -647,20 +639,12 @@ mod tests {
         })
     }
 
-    fn noise(seed: &mut u64) -> f32 {
-        let mut total = 0.0;
-        for _ in 0..12 {
-            *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            total += (*seed >> 40) as f32 / (1u64 << 24) as f32;
-        }
-        total - 6.0
-    }
-
     #[test]
     fn every_codeword_satisfies_every_check() {
         for payload in [0u128, 1, 0x1234_5678_9abc_def0_1234, (1 << 77) - 1] {
+            let codeword = encode(payload).map(|bit| bit == 1);
+            assert!(parity_check(&Ft).satisfies(&codeword));
             let codeword = encode(payload);
-            assert_eq!(unsatisfied_checks(&CODE, &codeword), 0);
             assert_eq!(payload_of(&codeword), Some(payload));
         }
     }
@@ -673,7 +657,7 @@ mod tests {
         for bit in [3, 40, 77, 101, 150, 170] {
             llr[bit] = -llr[bit] * 0.3;
         }
-        let decoded = Decoder::new().decode(&llr, 30, 0).unwrap();
+        let decoded = Decoder::new(&Ft).decode(&llr, 30, 0).unwrap();
         assert_eq!(decoded.payload, payload);
         assert!(!decoded.osd);
     }
@@ -682,13 +666,13 @@ mod tests {
     fn ordered_statistics_recovers_what_belief_propagation_cannot() {
         let payload = 0x1f00_ba11_c0ff_ee00_0042u128;
         let codeword = encode(payload);
-        let mut decoder = Decoder::new();
-        let mut seed = 7u64;
+        let mut decoder = Decoder::new(&Ft);
+        let mut rng = sdrmm_modem_test_support::ber::rng::Rng::new(7);
         let mut osd_wins = 0;
         for _ in 0..40 {
             let llr: [f32; N] = std::array::from_fn(|bit| {
                 let sign = if codeword[bit] == 1 { 1.0 } else { -1.0 };
-                2.0 * (sign * 0.9 + 0.95 * noise(&mut seed))
+                2.0 * (sign * 0.9 + 0.95 * rng.normal() as f32)
             });
             let bp = decoder.decode(&llr, 30, 0).map(|decoded| decoded.payload);
             let osd = decoder.decode(&llr, 30, 3).map(|decoded| decoded.payload);

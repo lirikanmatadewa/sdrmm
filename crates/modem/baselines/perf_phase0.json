@@ -8,16 +8,30 @@
   },
   {
     "bench": "symbol_sync_8sps",
-    "msamples_per_s": 466.7206573463778,
-    "realtime_factor": 12154.183785061921,
+    "msamples_per_s": 406.52224954586455,
+    "realtime_factor": 10586.51691525689,
     "config": "8 S/sym, loop_bw 0.01, RRC α=0.35 shaped BPSK",
     "host": "aarch64-macos"
   },
   {
     "bench": "__calibration",
-    "msamples_per_s": 1817.4217187386255,
+    "msamples_per_s": 2041.1907153480188,
     "realtime_factor": 0.0,
     "config": "fixed reference kernel, scales the gate to the host's current speed",
     "host": "aarch64-macos"
+  },
+  {
+    "bench": "symbol_sync_8sps",
+    "msamples_per_s": 235.66737554491172,
+    "realtime_factor": 6137.171238148742,
+    "config": "8 S/sym, loop_bw 0.01, RRC α=0.35 shaped BPSK",
+    "host": "x86_64-linux"
+  },
+  {
+    "bench": "__calibration",
+    "msamples_per_s": 1105.2516465580259,
+    "realtime_factor": 0.0,
+    "config": "fixed reference kernel, scales the gate to the host's current speed",
+    "host": "x86_64-linux"
   }
 ]

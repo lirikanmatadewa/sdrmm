@@ -6,21 +6,18 @@ use std::{
     },
 };
 
-use sdrmm_channels::{
-    ChannelError,
-    array_processor::{
-        ArrayBlock, ArrayCtx, ArrayProcessor, Execution, LaneBuffer, MAX_EVENTS_PER_BLOCK,
-        MAX_LANE_PORTS, OutputSlots, OutputTally, ProcessorAction, ProcessorDescriptor,
-        ProcessorFaults, ProcessorNeeds, ProcessorOutput, ResetCause, Steer, TuningNeed,
-        create_processor, processor_descriptor,
-    },
+use sdrmm_array::{
+    ArrayBlock, ArrayCtx, ArrayProcessor, Descriptor, EventBytes, Execution, LaneBuffer,
+    MAX_EVENTS_PER_BLOCK, MAX_LANE_PORTS, OutputSlots, OutputTally, Params, ProcessorAction,
+    ProcessorFaults, ProcessorNeeds, ProcessorOutput, Reading, ResetCause, Steer, TuningNeed,
+    create_processor, df::reserved_bearing,
 };
-use sdrmm_dsp::manifold::ManifoldTable;
+use sdrmm_decoder::ChannelError;
+use sdrmm_dsp::array::manifold::ManifoldTable;
 use sdrmm_wire::{
-    ArrayGeometry, ArrayTuningMode, BearingSource, Coherence, DecodedRecord, DecoderEvent,
-    DfBearing, EventOrigin, GpuUse, NO_CHANNEL, ProcessorGate, ProcessorParams, ProcessorReading,
-    ProcessorStatus, RangeDopplerOwned, SpatialSpectrumOwned, StreamKind, SurfaceFrame,
-    VisibilityOwned, patch::MAX_NODE_ID_LEN, processor::df::DF_POINTS,
+    ArrayGeometry, ArrayTuningMode, Coherence, DecodedRecord, DecoderEvent, DfBearing, EventOrigin,
+    NO_CHANNEL, ProcessorGate, ProcessorStatus, RangeDopplerOwned, SpatialSpectrumOwned,
+    StreamKind, SurfaceFrame, VisibilityOwned, patch::MAX_NODE_ID_LEN, plugin::read_events,
 };
 use tokio::sync::broadcast;
 
@@ -30,7 +27,7 @@ use super::{
     batch::{BatchRunner, BatchStart},
     board::{gate_code, gate_of},
     correct::CORR_HOP,
-    radar::{DedicatedRunner, Prepared, RadarPlan, build_dedicated},
+    dedicated::{DedicatedPlan, DedicatedRunner, Prepared, build_dedicated},
 };
 use crate::{EngineError, publishing::Publisher, runtime::VirtualLaneSink};
 
@@ -40,12 +37,12 @@ const PUBLISH_SLOTS: usize = 16;
 const SURFACE_CELLS: usize = 1 << 19;
 const STEER_WORDS: usize = 12;
 const STEER_READS: usize = 4;
-const MAX_OTHERS: usize = 3;
 
 pub(crate) struct ProcessorStats {
     pub(crate) gated_samples: AtomicU64,
     pub(crate) dropped_samples: AtomicU64,
     pub(crate) dropped_reports: AtomicU64,
+    pub(crate) dropped_surfaces: AtomicU64,
     pub(crate) lane_overflows: AtomicU64,
     pub(crate) gate: AtomicU8,
     pub(crate) alive: AtomicBool,
@@ -64,6 +61,7 @@ impl Default for ProcessorStats {
             gated_samples: AtomicU64::new(0),
             dropped_samples: AtomicU64::new(0),
             dropped_reports: AtomicU64::new(0),
+            dropped_surfaces: AtomicU64::new(0),
             lane_overflows: AtomicU64::new(0),
             gate: AtomicU8::new(0),
             alive: AtomicBool::new(true),
@@ -139,6 +137,7 @@ impl ProcessorStats {
             gated_samples: self.gated_samples.load(Ordering::Relaxed),
             dropped_samples: self.dropped_samples.load(Ordering::Relaxed),
             dropped_reports: self.dropped_reports.load(Ordering::Relaxed),
+            dropped_surfaces: self.dropped_surfaces.load(Ordering::Relaxed),
             lane_overflows: self.lane_overflows.load(Ordering::Relaxed),
             lane_mismatch: self.lane_mismatch.load(Ordering::Relaxed),
             solver_failures: self.solver_failures.load(Ordering::Relaxed),
@@ -288,57 +287,35 @@ impl ArrayShape {
 
 pub(crate) struct HostPlan {
     pub(crate) node: String,
-    pub(crate) params: ProcessorParams,
+    pub(crate) params: Params,
     pub(crate) shape: ArrayShape,
     pub(crate) sinks: Vec<Option<VirtualLaneSink>>,
     pub(crate) outputs: HostSinks,
     pub(crate) steer_in: SteerInput,
     pub(crate) steer_out: Arc<SteerMailbox>,
     pub(crate) stats: Arc<ProcessorStats>,
-    pub(crate) gpu: GpuUse,
 }
 
 pub(crate) struct BuiltHost {
     pub(crate) host: Box<ProcessorHost>,
-    pub(crate) radar: Option<Arc<RadarPlan>>,
+    pub(crate) dedicated: Option<Arc<dyn DedicatedPlan>>,
 }
 
 enum Out {
     Report,
     Surface,
     Event,
+    Events,
 }
 
 pub(crate) struct Packet {
     out: Out,
-    reading: Option<ProcessorReading>,
+    reading: Option<Reading>,
     surface: Option<SurfaceFrame>,
-    event: DecoderEvent,
+    bearing: DfBearing,
+    events: EventBytes,
     seq: u32,
     freq_hz: f64,
-}
-
-pub(crate) fn event_slot() -> DecoderEvent {
-    DecoderEvent::Df(DfBearing {
-        bearing_deg: 0.0,
-        confidence: 0.0,
-        lat: None,
-        lon: None,
-        station_id: Some(String::with_capacity(MAX_NODE_ID_LEN)),
-        node: String::with_capacity(MAX_NODE_ID_LEN),
-        sigma_deg: 0.0,
-        accuracy_m: None,
-        heading_deg: None,
-        heading_sigma_deg: None,
-        relative_deg: None,
-        mirror_deg: None,
-        freq_hz: None,
-        source: BearingSource::Array,
-        moving: false,
-        others: Vec::with_capacity(MAX_OTHERS),
-        likelihood: Vec::with_capacity(DF_POINTS),
-        snr_db: None,
-    })
 }
 
 fn surface_slot(kind: Option<StreamKind>) -> Option<SurfaceFrame> {
@@ -360,17 +337,11 @@ fn surface_slot(kind: Option<StreamKind>) -> Option<SurfaceFrame> {
     }
 }
 
-fn event_freq(event: &DecoderEvent) -> Option<f64> {
-    match event {
-        DecoderEvent::Df(bearing) => bearing.freq_hz,
-        _ => None,
-    }
-}
-
 pub(crate) struct Outputs {
-    report: Option<ProcessorReading>,
+    report: Option<Reading>,
     surface: Option<SurfaceFrame>,
-    events: Vec<DecoderEvent>,
+    bearings: Vec<DfBearing>,
+    events: Option<EventBytes>,
     lanes: Vec<LaneBuffer>,
     sinks: Vec<Option<VirtualLaneSink>>,
     lane_ratio: [f64; MAX_LANE_PORTS],
@@ -383,16 +354,12 @@ pub(crate) struct Outputs {
 }
 
 impl Outputs {
-    fn new(
-        plan: &mut HostPlan,
-        descriptor: &'static ProcessorDescriptor,
-        ctx: &ArrayCtx<'_>,
-    ) -> io::Result<Self> {
-        let ports = descriptor.lane_ports.len().min(MAX_LANE_PORTS);
+    fn new(plan: &mut HostPlan, descriptor: &Descriptor, ctx: &ArrayCtx<'_>) -> io::Result<Self> {
+        let ports = descriptor.lane_ports().len().min(MAX_LANE_PORTS);
         let mut lanes = Vec::with_capacity(ports);
         let mut lane_ratio = [1.0; MAX_LANE_PORTS];
         for (port, ratio) in lane_ratio.iter_mut().enumerate().take(ports) {
-            let format = (descriptor.lane_format)(&plan.params, ctx, port);
+            let format = descriptor.lane_format(&plan.params, ctx, port);
             lanes.push(LaneBuffer::new(format.capacity));
             if ctx.sample_rate > 0.0 && format.sample_rate > 0.0 {
                 *ratio = format.sample_rate / ctx.sample_rate;
@@ -400,18 +367,21 @@ impl Outputs {
         }
         let mut sinks: Vec<Option<VirtualLaneSink>> = std::mem::take(&mut plan.sinks);
         sinks.resize_with(ports, || None);
-        let type_id = descriptor.type_id;
-        let kind = descriptor.surface;
+        let reading = descriptor.reading();
+        let room = descriptor.event_bytes();
+        let kind = descriptor.surface();
         let node = plan.node.clone();
         let sink = plan.outputs.clone();
+        let maker = Arc::clone(descriptor);
         let publisher = Publisher::new(
             "sdrmm-array-pub",
             PUBLISH_SLOTS,
             || Packet {
                 out: Out::Report,
-                reading: ProcessorReading::empty(type_id),
+                reading: maker.reading(),
                 surface: surface_slot(kind),
-                event: event_slot(),
+                bearing: reserved_bearing(MAX_NODE_ID_LEN),
+                events: EventBytes::with_capacity(room),
                 seq: 0,
                 freq_hz: 0.0,
             },
@@ -419,9 +389,12 @@ impl Outputs {
             || {},
         )?;
         Ok(Self {
-            report: ProcessorReading::empty(type_id),
+            report: reading,
             surface: surface_slot(kind),
-            events: (0..MAX_EVENTS_PER_BLOCK).map(|_| event_slot()).collect(),
+            bearings: (0..MAX_EVENTS_PER_BLOCK)
+                .map(|_| reserved_bearing(MAX_NODE_ID_LEN))
+                .collect(),
+            events: (room > 0).then(|| EventBytes::with_capacity(room)),
             lanes,
             sinks,
             lane_ratio,
@@ -447,9 +420,10 @@ impl Outputs {
             let mut out = ProcessorOutput::new(OutputSlots {
                 report: self.report.as_mut(),
                 surface: self.surface.as_mut(),
-                events: &mut self.events,
+                bearings: &mut self.bearings,
                 lanes: &mut self.lanes,
-            });
+            })
+            .with_events(self.events.as_mut());
             work(&mut out);
             out.tally()
         };
@@ -458,15 +432,16 @@ impl Outputs {
     }
 
     fn deliver(&mut self, tally: OutputTally) {
-        let mut dropped = tally.dropped_reports;
+        let mut reports_lost = tally.dropped_reports;
         if tally.report
             && !self.publisher.submit(|packet| {
                 packet.out = Out::Report;
                 std::mem::swap(&mut packet.reading, &mut self.report);
             })
         {
-            dropped += 1;
+            reports_lost += 1;
         }
+        let mut surfaces_lost = tally.dropped_surfaces;
         if tally.surface {
             self.surface_seq = self.surface_seq.wrapping_add(1);
             let seq = self.surface_seq;
@@ -475,21 +450,36 @@ impl Outputs {
                 packet.seq = seq;
                 std::mem::swap(&mut packet.surface, &mut self.surface);
             }) {
-                dropped += 1;
+                surfaces_lost += 1;
             }
         }
-        if dropped > 0 {
+        if reports_lost > 0 {
             self.stats
                 .dropped_reports
-                .fetch_add(dropped, Ordering::Relaxed);
+                .fetch_add(reports_lost, Ordering::Relaxed);
         }
-        let mut lost = tally.dropped_events;
-        for event in self.events.iter_mut().take(tally.events) {
-            let freq_hz = event_freq(event).unwrap_or(self.freq_hz);
+        if surfaces_lost > 0 {
+            self.stats
+                .dropped_surfaces
+                .fetch_add(surfaces_lost, Ordering::Relaxed);
+        }
+        let mut lost = tally.dropped_bearings + tally.dropped_events;
+        if tally.events
+            && let Some(events) = self.events.as_mut()
+            && !self.publisher.submit(|packet| {
+                packet.out = Out::Events;
+                packet.freq_hz = self.freq_hz;
+                std::mem::swap(&mut packet.events, events);
+            })
+        {
+            lost += 1;
+        }
+        for bearing in self.bearings.iter_mut().take(tally.bearings) {
+            let freq_hz = bearing.freq_hz.unwrap_or(self.freq_hz);
             if !self.publisher.submit(|packet| {
                 packet.out = Out::Event;
                 packet.freq_hz = freq_hz;
-                std::mem::swap(&mut packet.event, event);
+                std::mem::swap(&mut packet.bearing, bearing);
             }) {
                 lost += 1;
             }
@@ -578,25 +568,43 @@ fn publish(node: &str, sinks: &HostSinks, packet: &mut Packet) {
                 });
             }
         }
-        Out::Event => {
-            let record = DecodedRecord {
-                origin: Some(EventOrigin {
-                    node: node.to_owned(),
-                    transmission: 0,
-                }),
-                device_set: sinks.anchor,
-                channel: NO_CHANNEL,
-                at: format!("{:.9}", jiff::Timestamp::now()),
-                freq_hz: packet.freq_hz,
-                event: packet.event.clone(),
-                sinks: Vec::new(),
-                callsign: None,
-                view: None,
-            };
-            if sinks.decoded.send(record).is_err() {
-                tracing::debug!(node, "array event had no listener");
+        Out::Event => send_event(
+            node,
+            sinks,
+            packet.freq_hz,
+            DecoderEvent::of(&packet.bearing),
+        ),
+        Out::Events => match read_events(packet.events.as_slice()) {
+            Ok(events) => {
+                for event in events {
+                    send_event(node, sinks, packet.freq_hz, event);
+                }
             }
-        }
+            Err(error) => {
+                sinks.decoded_lost.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(node, %error, "processor events did not parse");
+            }
+        },
+    }
+}
+
+fn send_event(node: &str, sinks: &HostSinks, freq_hz: f64, event: DecoderEvent) {
+    let record = DecodedRecord {
+        origin: Some(EventOrigin {
+            node: node.to_owned(),
+            transmission: 0,
+        }),
+        device_set: sinks.anchor,
+        channel: NO_CHANNEL,
+        at: format!("{:.9}", jiff::Timestamp::now()),
+        freq_hz,
+        event,
+        sinks: Vec::new(),
+        callsign: None,
+        view: None,
+    };
+    if sinks.decoded.send(record).is_err() {
+        tracing::debug!(node, "array event had no listener");
     }
 }
 
@@ -619,10 +627,11 @@ pub(crate) struct GateInputs {
 
 pub(crate) struct ProcessorHost {
     node: String,
-    descriptor: &'static ProcessorDescriptor,
+    descriptor: Descriptor,
     needs: ProcessorNeeds,
     tuning: TuningNeed,
-    banded: bool,
+    narrow_band: bool,
+    sample_rate: f64,
     runner: Runner,
     outputs: Option<Box<Outputs>>,
     stats: Arc<ProcessorStats>,
@@ -640,11 +649,10 @@ pub(crate) struct ProcessorHost {
 
 impl ProcessorHost {
     pub(crate) fn build(plan: HostPlan, frame: &LiveFrame) -> Result<BuiltHost, EngineError> {
-        let type_id = plan.params.type_id();
-        let descriptor = processor_descriptor(type_id)
-            .ok_or_else(|| ChannelError::UnknownType(type_id.to_owned()))?;
+        let descriptor = sdrmm_array::descriptor(plan.params.type_id())
+            .ok_or_else(|| ChannelError::UnknownType(plan.params.type_id().to_owned()))?;
         let ctx = plan.shape.ctx(&plan.node, frame);
-        let (host, radar) = match (descriptor.execution)(&plan.params, &ctx) {
+        let (host, dedicated) = match descriptor.execution(&plan.params, &ctx) {
             Execution::Inline => {
                 let processor = create_processor(&ctx, &plan.params)?;
                 (
@@ -660,33 +668,31 @@ impl ProcessorHost {
                 )
             }
             Execution::Dedicated => {
-                let (runner, radar) = build_dedicated(&ctx, &plan.params, plan.gpu)?;
+                let (runner, built) = build_dedicated(descriptor.as_ref(), &ctx, &plan.params)?;
                 let runner = Runner::Dedicated(runner);
                 (
                     Self::assemble(plan, frame, descriptor, runner, true)?,
-                    Some(radar),
+                    Some(built),
                 )
             }
         };
-        Ok(BuiltHost { host, radar })
+        Ok(BuiltHost { host, dedicated })
     }
 
     #[cfg(test)]
     pub(crate) fn dedicated(
         plan: HostPlan,
         frame: &LiveFrame,
+        descriptor: Descriptor,
         runner: Box<dyn DedicatedRunner>,
     ) -> Result<Box<Self>, EngineError> {
-        let type_id = plan.params.type_id();
-        let descriptor = processor_descriptor(type_id)
-            .ok_or_else(|| ChannelError::UnknownType(type_id.to_owned()))?;
         Self::assemble(plan, frame, descriptor, Runner::Dedicated(runner), true)
     }
 
     pub(crate) fn with_processor(
         plan: HostPlan,
         frame: &LiveFrame,
-        descriptor: &'static ProcessorDescriptor,
+        descriptor: Descriptor,
         processor: Box<dyn ArrayProcessor>,
     ) -> Result<Box<Self>, EngineError> {
         Self::assemble(plan, frame, descriptor, Runner::Inline(processor), true)
@@ -695,7 +701,7 @@ impl ProcessorHost {
     pub(crate) fn batched(
         mut plan: HostPlan,
         frame: &LiveFrame,
-        descriptor: &'static ProcessorDescriptor,
+        descriptor: Descriptor,
         processor: Box<dyn ArrayProcessor>,
         batch: usize,
     ) -> Result<Box<Self>, EngineError> {
@@ -703,7 +709,7 @@ impl ProcessorHost {
             let shape = plan.shape.clone();
             let node = plan.node.clone();
             let ctx = shape.ctx(&node, frame);
-            Outputs::new(&mut plan, descriptor, &ctx).map_err(publisher_error)?
+            Outputs::new(&mut plan, &descriptor, &ctx).map_err(|error| publisher_error(&error))?
         };
         let runner = BatchRunner::start(
             BatchStart {
@@ -723,7 +729,7 @@ impl ProcessorHost {
     fn assemble(
         mut plan: HostPlan,
         frame: &LiveFrame,
-        descriptor: &'static ProcessorDescriptor,
+        descriptor: Descriptor,
         runner: Runner,
         own_outputs: bool,
     ) -> Result<Box<Self>, EngineError> {
@@ -732,7 +738,8 @@ impl ProcessorHost {
             let node = plan.node.clone();
             let ctx = shape.ctx(&node, frame);
             Some(Box::new(
-                Outputs::new(&mut plan, descriptor, &ctx).map_err(publisher_error)?,
+                Outputs::new(&mut plan, &descriptor, &ctx)
+                    .map_err(|error| publisher_error(&error))?,
             ))
         } else {
             None
@@ -740,9 +747,10 @@ impl ProcessorHost {
         let base = plan.stats.faults();
         let base_dropped = plan.stats.dropped_samples.load(Ordering::Relaxed);
         Ok(Box::new(Self {
-            needs: (descriptor.needs)(&plan.params),
-            tuning: (descriptor.tuning)(&plan.params),
-            banded: (descriptor.band)(&plan.params).is_some(),
+            needs: descriptor.needs(&plan.params),
+            tuning: descriptor.tuning(&plan.params),
+            narrow_band: narrow_band(&descriptor, &plan.params, frame.sample_rate),
+            sample_rate: frame.sample_rate,
             node: plan.node,
             descriptor,
             runner,
@@ -781,7 +789,7 @@ impl ProcessorHost {
     }
 
     pub(crate) const fn needs_corrector(&self) -> bool {
-        (self.needs.time || self.needs.phase) && !self.banded
+        (self.needs.time || self.needs.phase) && !self.narrow_band
     }
 
     fn steered_by(&self, source: &str) -> bool {
@@ -948,28 +956,30 @@ impl ProcessorHost {
         }
     }
 
+    /// A dedicated runner holds plans built for one carrier, so a retune rebuilds it.
     pub(crate) fn retune(&mut self, frame: &LiveFrame) {
-        let result = match &mut self.runner {
+        let retuned = match &mut self.runner {
             Runner::Inline(processor) => {
                 let ctx = self.shape.ctx(&self.node, frame);
-                processor.retune(&ctx)
+                processor.retune(&ctx).is_ok()
             }
             Runner::Batched(batch) => {
                 batch.retune(frame);
-                Ok(())
+                true
             }
-            Runner::Dedicated(_) => Ok(()),
+            Runner::Dedicated(_) => false,
         };
-        match result {
-            Ok(()) => self.reset(ResetCause::Retuned),
-            Err(_) => self.stats.rebuild.store(true, Ordering::Relaxed),
+        if retuned {
+            self.reset(ResetCause::Retuned);
+        } else {
+            self.stats.rebuild.store(true, Ordering::Relaxed);
         }
     }
 
-    pub(crate) fn apply(&mut self, params: Box<ProcessorParams>) -> Option<Box<ProcessorParams>> {
-        let needs = (self.descriptor.needs)(&params);
-        let tuning = (self.descriptor.tuning)(&params);
-        let banded = (self.descriptor.band)(&params).is_some();
+    pub(crate) fn apply(&mut self, params: Box<Params>) -> Option<Box<Params>> {
+        let needs = self.descriptor.needs(&params);
+        let tuning = self.descriptor.tuning(&params);
+        let narrow = narrow_band(&self.descriptor, &params, self.sample_rate);
         let (applied, left) = match &mut self.runner {
             Runner::Inline(processor) => {
                 let applied = processor.apply(&params).is_ok();
@@ -990,7 +1000,7 @@ impl ProcessorHost {
         if applied {
             self.needs = needs;
             self.tuning = tuning;
-            self.banded = banded;
+            self.narrow_band = narrow;
         }
         left
     }
@@ -1018,9 +1028,19 @@ impl ProcessorHost {
             (Runner::Batched(batch), _) => batch.set_sink(port, sink),
             (_, Some(outputs)) => match outputs.set_sink(port, sink) {
                 Ok(previous) => previous,
-                Err(unused) => Some(unused),
+                Err(unused) => {
+                    self.stats.refused.fetch_add(1, Ordering::Relaxed);
+                    Some(unused)
+                }
             },
             (_, None) => Some(sink),
+        }
+    }
+
+    pub(crate) fn returned_sink(&mut self) -> Option<VirtualLaneSink> {
+        match &mut self.runner {
+            Runner::Batched(batch) => batch.returned_sink(),
+            Runner::Inline(_) | Runner::Dedicated(_) => None,
         }
     }
 
@@ -1046,7 +1066,7 @@ impl ProcessorHost {
         if let Runner::Dedicated(runner) = host.runner
             && let Err(error) = runner.retire().join()
         {
-            tracing::error!(%error, "a retired radar runner did not stop cleanly");
+            tracing::error!(%error, "a retired runner did not stop cleanly");
         }
     }
 
@@ -1061,7 +1081,17 @@ impl ProcessorHost {
     }
 }
 
-fn publisher_error(error: io::Error) -> EngineError {
+/// The widest band, as a share of the array rate, that one phase factor at its centre corrects:
+/// the sub-sample delay it leaves bends the phase by at most about 2 degrees at the band edges.
+const NARROW_BAND_SHARE: f64 = 0.025;
+
+fn narrow_band(descriptor: &Descriptor, params: &Params, sample_rate: f64) -> bool {
+    descriptor
+        .band(params)
+        .is_some_and(|(_, width_hz)| width_hz <= NARROW_BAND_SHARE * sample_rate)
+}
+
+fn publisher_error(error: &io::Error) -> EngineError {
     EngineError::Processor(format!("start array publisher: {error}"))
 }
 
@@ -1158,6 +1188,10 @@ impl HostList {
         for host in &mut self.hosts {
             host.poll(freq_hz);
         }
+    }
+
+    pub(crate) fn returned_sink(&mut self) -> Option<VirtualLaneSink> {
+        self.hosts.iter_mut().find_map(|host| host.returned_sink())
     }
 
     pub(crate) fn reset(&mut self, cause: ResetCause) {

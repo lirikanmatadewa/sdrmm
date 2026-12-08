@@ -24,7 +24,7 @@ struct Band {
 
 impl Band {
     fn new(bit: usize, settings: &sdrmm_wire::ChannelSettings) -> Self {
-        let (low, high) = sdrmm_channels::occupied_band(&settings.params);
+        let (low, high) = sdrmm_decoder::occupied_band(&settings.params);
         Self {
             bit,
             frequency: settings.frequency_hz,
@@ -77,7 +77,7 @@ fn options(
     total: usize,
     budget: &Budget,
 ) -> Option<Vec<Coverage>> {
-    let current = center_of(&radio.settings, stream, &radio.capabilities.per_stream);
+    let current = center_of(&radio.settings, stream, radio.capabilities.per_stream);
     let rate = sample_rate_of(&radio.settings);
     let follows = radio.has_stream(stream) && radio.follows(stream);
     let mut centers = vec![current];

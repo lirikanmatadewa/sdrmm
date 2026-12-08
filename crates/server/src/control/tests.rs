@@ -2,8 +2,8 @@ use std::sync::Mutex;
 
 use sdrmm_wire::{
     ChannelNode, NodeBody, PatchEdge, PatchGraph, PatchNode, PortRef, Position, RotatorNode, Runs,
-    SatelliteLook, SatelliteNode, ScannerNode, SkyTrack, Tap,
-    patch::resolve::{ResolveCtx, compile},
+    SatelliteLook, SatelliteNode, ScannerNode, SkyTrack, Tap, patch::resolve::ResolveCtx,
+    patch::resolve::compile,
 };
 
 use super::*;
@@ -78,6 +78,7 @@ fn channel(id: &str) -> PatchNode {
         NodeBody::Channel(ChannelNode {
             channel_type: "nfm".to_owned(),
             tuning_locked: false,
+            audio: Default::default(),
         }),
     )
 }
@@ -99,6 +100,7 @@ fn resolve(nodes: Vec<PatchNode>, edges: Vec<PatchEdge>) -> ResolvedPatch {
 
 fn sky() -> ControlCommand {
     ControlCommand::Point(SkyTrack {
+        name: None,
         look: SatelliteLook {
             azimuth_deg: 90.0,
             elevation_deg: 20.0,
@@ -133,7 +135,12 @@ fn a_rotator_follows_only_its_wired_satellite() {
     assert_eq!(acks.len(), 1);
     assert_eq!(acks[0].target, "dish");
     assert_eq!(acks[0].verb, Some(ControlVerb::Point));
-    assert_eq!(*dish.borrow(), Some(sky()));
+    assert_eq!(
+        dish.borrow()
+            .as_ref()
+            .map(|lead| (lead.from.as_str(), ControlCommand::Point(lead.sky.clone()))),
+        Some(("wired", sky()))
+    );
     let unwired = resolve(nodes(), Vec::new());
     assert!(bus.deliver(&rig, &unwired, "wired", &sky()).is_empty());
     assert_eq!(*dish.borrow(), None, "unwiring releases the rotator");
@@ -253,10 +260,7 @@ fn a_sweep_carries_the_lane_the_scanner_watches() {
         for node in &mut patch.nodes {
             for port in &mut node.ports {
                 for feed in &mut port.feeds {
-                    feed.tap = Some(Tap::Lane {
-                        device_set: 1,
-                        stream,
-                    });
+                    feed.tap = Some(Tap::test_lane(1, stream));
                 }
             }
         }
@@ -294,10 +298,7 @@ fn unwiring_a_scanner_stops_the_scan_it_started() {
     for node in &mut patch.nodes {
         for port in &mut node.ports {
             for feed in &mut port.feeds {
-                feed.tap = Some(Tap::Lane {
-                    device_set: 1,
-                    stream: 2,
-                });
+                feed.tap = Some(Tap::test_lane(1, 2));
             }
         }
     }
@@ -337,10 +338,7 @@ fn removing_a_scanned_channel_still_stops_its_scan() {
         .flat_map(|node| &mut node.ports)
         .flat_map(|port| &mut port.feeds)
     {
-        feed.tap = Some(Tap::Lane {
-            device_set: 1,
-            stream: 2,
-        });
+        feed.tap = Some(Tap::test_lane(1, 2));
     }
     let bus = ControlBus::default();
     let rig = FakeRig::default();
@@ -374,10 +372,7 @@ fn a_satellite_steering_leaves_a_running_scan_alone() {
     for node in &mut patch.nodes {
         for port in &mut node.ports {
             for feed in &mut port.feeds {
-                feed.tap = Some(Tap::Lane {
-                    device_set: 1,
-                    stream: 3,
-                });
+                feed.tap = Some(Tap::test_lane(1, 3));
             }
         }
     }
@@ -402,4 +397,78 @@ fn a_satellite_steering_leaves_a_running_scan_alone() {
         "{:?}",
         rig.calls()
     );
+}
+
+#[test]
+fn a_radio_runs_while_its_satellite_says_on_and_rests_on_release() {
+    let nodes = vec![
+        node("sat", NodeBody::Satellite(SatelliteNode::default())),
+        node("dev", NodeBody::Device(sdrmm_wire::DeviceNode::default())),
+        channel("voice"),
+    ];
+    let edges = vec![
+        wire(("sat", "control"), ("dev", "control")),
+        wire(("sat", "control"), ("voice", "control")),
+    ];
+    let graph = PatchGraph {
+        nodes: nodes.clone(),
+        edges: edges.clone(),
+    };
+    let patch = resolve(nodes, edges);
+    let runs = Arc::new(RunGate::default());
+    let bus = ControlBus::gated_by(runs.clone());
+    let rig = FakeRig::default();
+    let resting = |graph: &PatchGraph| {
+        runs.gated(graph)
+            .node("dev")
+            .is_some_and(|node| matches!(&node.body, NodeBody::Device(device) if device.waiting))
+    };
+    let acks = bus.deliver(&rig, &patch, "sat", &ControlCommand::Run { on: true });
+    assert_eq!(acks.len(), 1, "a decoder takes no run command");
+    assert_eq!(acks[0].target, "dev");
+    assert!(!resting(&graph));
+    bus.deliver(&rig, &patch, "sat", &ControlCommand::Release);
+    assert!(resting(&graph));
+}
+
+#[test]
+fn a_rotator_follows_the_best_pass_and_tells_the_others() {
+    let patch = resolve(
+        vec![
+            node("high", NodeBody::Satellite(SatelliteNode::default())),
+            node("low", NodeBody::Satellite(SatelliteNode::default())),
+            node("dish", NodeBody::Rotator(RotatorNode::default())),
+        ],
+        vec![
+            wire(("high", "control"), ("dish", "control")),
+            wire(("low", "control"), ("dish", "control")),
+        ],
+    );
+    let pass = |peak_deg: f64| {
+        let ControlCommand::Point(mut track) = sky() else {
+            unreachable!("sky points");
+        };
+        track.next_pass = Some(sdrmm_wire::SatellitePass {
+            aos: Some(0),
+            los: Some(600),
+            max_elevation_deg: peak_deg,
+            max_at: 300,
+        });
+        ControlCommand::Point(track)
+    };
+    let bus = ControlBus::default();
+    let rig = FakeRig::default();
+    let dish = bus.follow("dish");
+    let leader = || dish.borrow().as_ref().map(|lead| lead.from.clone());
+    assert!(!bus.deliver(&rig, &patch, "low", &pass(20.0))[0].outranked);
+    let high = bus.deliver(&rig, &patch, "high", &pass(70.0));
+    assert!(high[0].outranked, "the pass already up keeps the dish");
+    bus.deliver(&rig, &patch, "low", &ControlCommand::Release);
+    assert_eq!(
+        leader().as_deref(),
+        Some("high"),
+        "releasing hands the dish on"
+    );
+    assert!(bus.deliver(&rig, &patch, "low", &pass(20.0))[0].outranked);
+    assert!(!bus.deliver(&rig, &patch, "high", &pass(70.0))[0].outranked);
 }

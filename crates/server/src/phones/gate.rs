@@ -123,6 +123,12 @@ impl PhoneGate {
         self.main.get().map(|main| main.record.bound)
     }
 
+    pub(crate) fn main_names(&self) -> &[String] {
+        self.main
+            .get()
+            .map_or(&[], |main| main.record.names.as_slice())
+    }
+
     pub(crate) fn status(&self) -> PhoneAccessStatus {
         let (access, listener, mdns) = {
             let settled = self.settled();

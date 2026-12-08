@@ -1,33 +1,33 @@
+use crate::tetra::TetraParams;
 use num_complex::Complex;
-use sdrmm_wire::{ChannelParams, DecoderEvent, DvFrame, DvFrameKind, DvMode, TetraParams};
+use sdrmm_decoder::NativeChannel;
+use sdrmm_wire::{ChannelParams, DvFrame, DvFrameKind};
 
 use super::{INPUT_RATE_HZ, TetraChannel, cmce, sds::Payload};
-use crate::{
-    ChannelCtx, ChannelRx,
-    synth::tetra::{self as tx, Cell},
-    testutil::{at_snr, frequency_shift, run_events, sample_clock_offset, settings},
+use crate::synth::tetra::{self as tx, Cell};
+use sdrmm_decoder::ChannelCtx;
+use sdrmm_decoder_test_support::{
+    at_snr, frequency_shift, run_events, sample_clock_offset, settings,
 };
 
 fn channel() -> TetraChannel {
     TetraChannel::new(
-        ChannelCtx {
-            input_rate: INPUT_RATE_HZ,
-        },
-        settings(ChannelParams::Tetra(TetraParams::default())),
+        ChannelCtx::at(INPUT_RATE_HZ),
+        settings(ChannelParams::new("tetra", &TetraParams::default()).expect("tetra settings")),
     )
     .unwrap()
 }
 
 fn decode(iq: &[Complex<f32>]) -> (Vec<DvFrame>, u32) {
-    let mut channel = channel();
+    let mut channel = sdrmm_decoder_test_support::Tallied::new(channel());
     let frames = run_events(&mut channel, iq)
         .into_iter()
-        .map(|event| match event {
-            DecoderEvent::Dv(frame) => frame,
-            other => panic!("unexpected event {other:?}"),
+        .map(|event| match event.read::<DvFrame>() {
+            Some(frame) => frame,
+            None => panic!("unexpected event {event:?}"),
         })
         .collect();
-    (frames, channel.rejected())
+    (frames, channel.losses().rejected())
 }
 
 fn opcode<'a>(frames: &'a [DvFrame], name: &str) -> &'a DvFrame {
@@ -43,7 +43,7 @@ fn sample() -> Vec<Complex<f32>> {
 
 fn assert_full_scenario(frames: &[DvFrame]) {
     let cell = Cell::default();
-    assert!(frames.iter().all(|frame| frame.mode == DvMode::Tetra));
+    assert!(frames.iter().all(|frame| frame.mode == "TETRA"));
     let sysinfo = opcode(frames, "SYSINFO");
     assert_eq!(sysinfo.system_id, Some(cell.mcc));
     assert_eq!(sysinfo.network_id, Some(u32::from(cell.mnc)));
@@ -123,7 +123,7 @@ fn an_inverted_spectrum_still_decodes() {
 
 #[test]
 fn noise_yields_nothing() {
-    let iq = crate::testutil::complex_noise(9, 0.3, 200_000);
+    let iq = sdrmm_decoder_test_support::complex_noise(9, 0.3, 200_000);
     let (frames, rejected) = decode(&iq);
     assert!(frames.is_empty(), "{frames:#?}");
     assert_eq!(rejected, 0);
@@ -175,18 +175,11 @@ fn a_status_message_carries_its_code() {
 }
 
 fn recording(bytes: &[u8], rate: f64, offset_hz: f64) -> Vec<Complex<f32>> {
-    let iq: Vec<Complex<f32>> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|s| {
-            Complex::new(
-                f32::from(i16::from_le_bytes([s[0], s[1]])) / 32_768.0,
-                f32::from(i16::from_le_bytes([s[2], s[3]])) / 32_768.0,
-            )
-        })
-        .collect();
-    let iq = crate::synth::resample(&iq, rate, INPUT_RATE_HZ);
+    let iq = sdrmm_modem::synth::resample(
+        &crate::builtin::fixtures::ci16_le(bytes),
+        rate,
+        INPUT_RATE_HZ,
+    );
     frequency_shift(&iq, -offset_hz, INPUT_RATE_HZ)
 }
 

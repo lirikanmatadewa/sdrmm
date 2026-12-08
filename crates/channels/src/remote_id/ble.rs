@@ -1,13 +1,18 @@
-use sdrmm_modem::ble::{Packet, Sink, channel_index};
-use sdrmm_wire::{BlePhy, DecoderEvent, RemoteIdFrame, RemoteIdPhy, RemoteIdTransport};
+use crate::remote_id::RemoteIdFrame;
+use crate::remote_id::RemoteIdPhy;
+use crate::remote_id::RemoteIdTransport;
+use sdrmm_decoder::SymbolTap;
+use sdrmm_modem::ble::{
+    BlePhy, Packet, Sink,
+    ad::{SERVICE_DATA_16, structures},
+    channel_index, pdu,
+};
+use sdrmm_modem::cpm::Mapping;
+use sdrmm_wire::DecoderEvent;
 
 use super::{
     odid::{APP_CODE, SERVICE_UUID},
     tracker::{Heard, Tracker},
-};
-use crate::ble::{
-    ad::{SERVICE_DATA_16, structures},
-    pdu, wire_phy,
 };
 
 pub(crate) fn remote_id_payload(data: &[u8]) -> Option<(u8, &[u8])> {
@@ -24,9 +29,9 @@ pub(crate) fn remote_id_payload(data: &[u8]) -> Option<(u8, &[u8])> {
 
 fn phy(phy: BlePhy) -> RemoteIdPhy {
     match phy {
-        BlePhy::LeCodedS8 => RemoteIdPhy::LeCodedS8,
-        BlePhy::LeCodedS2 => RemoteIdPhy::LeCodedS2,
-        _ => RemoteIdPhy::Le1m,
+        BlePhy::CodedS8 => RemoteIdPhy::LeCodedS8,
+        BlePhy::CodedS2 => RemoteIdPhy::LeCodedS2,
+        BlePhy::Le1m => RemoteIdPhy::Le1m,
     }
 }
 
@@ -39,10 +44,10 @@ pub(crate) fn frame(packet: &Packet<'_>, tracker: &mut Tracker) -> Option<Remote
         } else {
             RemoteIdTransport::BluetoothLegacy
         },
-        phy: phy(wire_phy(packet.phy)),
+        phy: phy(packet.phy),
         address: advert
             .sender
-            .map_or_else(|| "unknown".to_owned(), |sender| sender.text()),
+            .map_or_else(|| "unknown".to_owned(), pdu::Party::text),
         channel: packet.rf.map(channel_index),
         counter: Some(counter),
         ssid: None,
@@ -53,14 +58,21 @@ pub(crate) fn frame(packet: &Packet<'_>, tracker: &mut Tracker) -> Option<Remote
 
 pub(crate) struct Events<'a> {
     pub tracker: &'a mut Tracker,
-    pub events: &'a mut Vec<DecoderEvent>,
+    pub out: &'a mut Vec<DecoderEvent>,
+    pub tap: &'a mut SymbolTap,
+    pub mapping: &'a Mapping,
 }
 
 impl Sink for Events<'_> {
     fn packet(&mut self, packet: Packet<'_>) {
         if let Some(frame) = frame(&packet, self.tracker) {
-            self.events.push(DecoderEvent::RemoteId(frame));
+            self.out.push(DecoderEvent::of(&frame));
         }
+    }
+
+    fn symbols(&mut self, soft: &[f32], phy: BlePhy, offset_hz: f64) {
+        self.tap
+            .levels(soft, &[], self.mapping, phy.soft_rate_hz(), offset_hz);
     }
 }
 

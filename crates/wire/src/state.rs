@@ -3,12 +3,11 @@ use utoipa::ToSchema;
 
 use crate::{
     channel::ChannelInfo,
-    decode::DvTrunkProtocol,
     device::{AgcGain, Capabilities, DeviceInfo, DeviceSettings},
     hunt::HuntStatus,
     network::NetworkExportStatus,
+    preroll::PreRollStatus,
     scan::ScannerStatus,
-    timemachine::TimeMachineStatus,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -56,8 +55,8 @@ pub struct RecordingStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AudioRecordingStatus {
     pub node: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fx: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx: Option<String>,
     pub file: String,
     pub started_at: String,
     pub channels: u8,
@@ -101,7 +100,9 @@ pub struct DeviceSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_export: Option<NetworkExportStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time_machine: Option<TimeMachineStatus>,
+    pub transmit: Option<crate::transmit::TransmitStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_roll: Option<PreRollStatus>,
     /// One scan per decoder that is being driven.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scanners: Vec<ScannerStatus>,
@@ -114,6 +115,14 @@ pub struct DeviceSet {
     pub virtual_lanes: Vec<crate::array::VirtualLane>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<crate::array::HeldLane>,
+    /// What the radio is used for, narrowed to what it can do.
+    #[serde(default)]
+    pub radio_use: crate::RadioUse,
+    /// The uses its duplex offers.
+    #[serde(default)]
+    pub uses: Vec<crate::RadioUse>,
+    #[serde(default)]
+    pub activity: crate::RadioActivity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -135,20 +144,33 @@ pub struct LaneLevel {
     pub peak_db: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TrunkFollower {
     pub device_set: u32,
     pub channel: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_channel: Option<u16>,
-    pub slot: u8,
+    /// The timeslot, on a protocol that shares a carrier between calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
     pub freq_hz: u64,
+    /// The talkgroup or radio the control channel last granted this channel to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_call: Option<bool>,
+    /// The control channel still grants this call, or its bursts still decode.
+    #[serde(default)]
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TrunkProblem {
     pub freq_hz: u64,
-    pub slot: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_channel: Option<u16>,
     pub reason: String,
@@ -173,6 +195,15 @@ pub struct TrunkChannel {
     pub confidence: u8,
 }
 
+/// A group talkgroup the system called, as the trunk node heard it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HeardTalkgroup {
+    pub id: u32,
+    /// Calls heard, each counted once however often the site repeats its grant.
+    pub calls: u32,
+    pub last_heard: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TrunkProbe {
     pub device_set: u32,
@@ -187,11 +218,11 @@ pub struct TrunkControl {
     pub freq_hz: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TrunkSystemStatus {
     pub node: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detected: Option<DvTrunkProtocol>,
+    pub detected: Option<String>,
     pub carriers: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<TrunkControl>,
@@ -199,6 +230,9 @@ pub struct TrunkSystemStatus {
     pub problems: Vec<TrunkProblem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channel_map: Vec<TrunkChannel>,
+    /// The talkgroups heard calling; the least recently heard drop out first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heard: Vec<HeardTalkgroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub probes: Vec<TrunkProbe>,
     #[serde(default)]
@@ -210,8 +244,38 @@ pub struct TrunkSystemStatus {
     /// Other frequencies the site runs a control channel on, found while searching.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_control_hz: Vec<u64>,
+    /// The code the site keys its bursts with: a colour code, NAC or RAN, as the protocol names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_code: Option<u8>,
+    pub color_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "crate::TrunkSite::is_empty")]
+    pub site: crate::TrunkSite,
+    /// Decoded frames the trunk follower fell too far behind to read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
+}
+
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip_serializing_if takes a reference"
+    )
+)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// A stream a node makes itself, outside any radio: a voice, an encoder's baseband. Its sinks
+/// show here the way a channel's do.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct NodeStream {
+    pub node: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_recordings: Vec<AudioRecordingStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseband_recording: Option<RecordingStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_export: Option<crate::network::NetworkExportStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -221,6 +285,8 @@ pub struct StateSnapshot {
     pub trunk_systems: Vec<TrunkSystemStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arrays: Vec<crate::array::ArrayStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_streams: Vec<NodeStream>,
     pub revision: u64,
 }
 

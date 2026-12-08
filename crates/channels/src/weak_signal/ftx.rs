@@ -1,16 +1,20 @@
 mod engine;
+mod expect;
 mod ldpc;
-mod message;
+pub(crate) mod message;
 mod protocol;
 mod synth;
 
 #[cfg(test)]
 mod comparison;
 
-pub(crate) use engine::Found;
+pub(crate) use engine::{Engine, Found, Search};
+pub(crate) use ldpc::{Code, N as LDPC_N};
+#[cfg(test)]
+pub(crate) use ldpc::{Decoder as LdpcDecoder, parity_check};
 pub(crate) use protocol::{FT4, FT8, Protocol};
 
-use engine::{Engine, Search};
+use expect::History;
 use message::CallBook;
 
 const PASSES: usize = 3;
@@ -19,6 +23,7 @@ const OSD_ORDER: usize = 3;
 pub(crate) struct FtxDecoder {
     engine: Engine,
     book: CallBook,
+    history: History,
 }
 
 impl FtxDecoder {
@@ -26,12 +31,16 @@ impl FtxDecoder {
         Self {
             engine: Engine::new(protocol),
             book: CallBook::default(),
+            history: History::new(protocol),
         }
     }
 
+    /// Decodes one window that starts `window_start` samples into the stream, so messages heard
+    /// in earlier windows can be looked for again where they should recur.
     pub(crate) fn decode(
         &mut self,
         samples: &[f32],
+        window_start: u64,
         low_hz: f32,
         high_hz: f32,
         max_candidates: usize,
@@ -43,13 +52,24 @@ impl FtxDecoder {
             passes: PASSES,
             osd_order: OSD_ORDER,
         };
+        let expected = self.history.expected(window_start, low_hz, high_hz);
         let book = &mut self.book;
-        self.engine.decode(samples, &search, &mut |payload, osd| {
-            if osd && !message::is_plain_standard(payload) {
-                return None;
-            }
-            message::unpack(payload, book)
-        })
+        let found = self
+            .engine
+            .decode(samples, &search, &expected, &mut |payload, osd| {
+                if osd && !message::is_plain_standard(payload) {
+                    return None;
+                }
+                message::unpack(payload, book)
+            });
+        self.history.remember(window_start, &found);
+        found
+    }
+
+    /// How many stations heard earlier it looks for again in a window at `window_start`.
+    #[cfg(test)]
+    pub(crate) fn expecting(&self, window_start: u64) -> usize {
+        self.history.expected(window_start, 0.0, f32::MAX).len()
     }
 }
 

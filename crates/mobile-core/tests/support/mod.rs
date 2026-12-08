@@ -11,15 +11,15 @@ use reqwest::{
 };
 use sdrmm_engine::Engine;
 use sdrmm_mobile_core::{
-    CoreConfig, CoreError, CoreEvent, LinkState, MobileCore, PairOffer, Platform, SavedServer,
-    SecretVault, VaultError,
+    CoreConfig, CoreError, CoreEvent, LinkState, MobileCore, PairOffer, PhoneClock, Platform,
+    SavedServer, SecretVault, VaultError,
 };
 use sdrmm_server::{Config, ServerHandle, ServerOptions, tls::Tls};
 use sdrmm_wire::{
-    ChannelNode, CreateWorkspaceRequest, CreatedRowId, DeviceNode, DeviceRef, GpsNode, HuntNode,
-    NodeBody, PairUri, PairingOffer, PatchEdge, PatchGraph, PatchNode, PhoneAccess,
-    PhoneAccessStatus, PhonesResponse, PortRef, Position, PositionSource, RackLayout, ServerEvent,
-    WorkspaceSnapshot,
+    ChannelNode, CreateWorkspaceRequest, CreatedRowId, DeviceBackend, DeviceNode, DeviceRef,
+    GpsNode, HuntNode, NodeBody, PairUri, PairingOffer, PatchEdge, PatchGraph, PatchNode,
+    PhoneAccess, PhoneAccessStatus, PhonesResponse, PortRef, Position, PositionSource, RackLayout,
+    ServerEvent, WorkspaceSnapshot,
 };
 use tempfile::TempDir;
 use tokio_tungstenite::{
@@ -49,6 +49,8 @@ impl Drop for TestServer {
 }
 
 pub async fn spawn_server() -> TestServer {
+    sdrmm_channels::builtin::install();
+    sdrmm_array::builtin::install();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut registry = sdrmm_device::DeviceRegistry::new();
     registry.register(1, Box::new(sdrmm_device_virtual::VirtualDriver::new()));
@@ -277,7 +279,7 @@ impl AdminSocket {
         match found {
             Ok(Some(found)) => found,
             Ok(None) => panic!("the admin socket closed before {what}"),
-            Err(_) => panic!("no {what} on the admin socket within {PATIENCE:?}"),
+            Err(elapsed) => panic!("no {what} on the admin socket within {PATIENCE:?}: {elapsed}"),
         }
     }
 }
@@ -342,9 +344,13 @@ impl Drop for TestPhone {
 
 impl TestPhone {
     pub fn new() -> Self {
+        Self::with_clock(PhoneClock::system())
+    }
+
+    pub fn with_clock(clock: PhoneClock) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let vault = Arc::new(MemoryVault::default());
-        let core = MobileCore::new(
+        let core = MobileCore::with_clock(
             CoreConfig {
                 app_version: "1.0".to_owned(),
                 platform: Platform::Ios,
@@ -352,6 +358,7 @@ impl TestPhone {
                 data_dir: dir.path().display().to_string(),
             },
             vault.clone(),
+            clock,
         )
         .expect("core starts");
         Self {
@@ -466,12 +473,15 @@ pub fn hunt_graph(phone: Option<&str>) -> PatchGraph {
                 "radio",
                 NodeBody::Device(DeviceNode {
                     device: Some(DeviceRef {
-                        backend: "virtual".to_owned(),
+                        backend: DeviceBackend::VIRTUAL,
                         serial: None,
                         key: Some("band".to_owned()),
                     }),
                     locked_streams: Vec::new(),
                     split_tuning: false,
+                    stopped: false,
+                    radio_use: sdrmm_wire::RadioUse::Receive,
+                    waiting: false,
                 }),
             ),
             node(
@@ -479,6 +489,7 @@ pub fn hunt_graph(phone: Option<&str>) -> PatchGraph {
                 NodeBody::Channel(ChannelNode {
                     channel_type: "nfm".to_owned(),
                     tuning_locked: false,
+                    audio: Default::default(),
                 }),
             ),
             node(HUNT, NodeBody::Hunt(HuntNode::default())),

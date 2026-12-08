@@ -1,9 +1,10 @@
 use super::*;
+use sdrmm_wire::DeviceBackend;
 
 #[tokio::test]
 async fn preset_capture_apply_delete_roundtrip() {
     let app = test_router();
-    let workspace = store_siggen_workspace(&app).await;
+    let workspace = store_band_workspace(&app).await;
     apply(&app, workspace).await;
     let ds = get_state(&app).await.device_sets[0].id;
 
@@ -121,12 +122,11 @@ async fn a_preset_carries_every_radio_the_workspace_draws() {
         id: "second".to_string(),
         body: sdrmm_wire::NodeBody::Device(sdrmm_wire::DeviceNode {
             device: Some(sdrmm_wire::DeviceRef {
-                backend: "virtual".to_string(),
+                backend: DeviceBackend::VIRTUAL,
                 serial: None,
                 key: Some("array4".to_string()),
             }),
-            locked_streams: Vec::new(),
-            split_tuning: false,
+            ..sdrmm_wire::DeviceNode::default()
         }),
         position: sdrmm_wire::Position { x: 0.0, y: 600.0 },
         size: None,
@@ -260,6 +260,46 @@ async fn a_preset_adds_its_decoders_as_nodes_and_opens_them() {
         .filter(|id| id.starts_with("preset:"))
         .collect();
     assert_eq!(added, vec![node.as_str()]);
+}
+
+#[tokio::test]
+async fn applying_a_preset_tells_once_of_a_choice_it_moved() {
+    let (app, store) = test_router_with_store();
+    let workspace = put_active_workspace(&app, &virtual_snapshot("band", &[])).await;
+    apply(&app, workspace).await;
+    let mut stale = nfm_at(0.0);
+    stale.params.settings["bandwidth_hz"] = 13_000.0.into();
+    assert!(sdrmm_decoder::check(&stale).is_err(), "13 kHz is offered");
+    let preset = store
+        .create_preset("stale", &preset_250k(vec![stale]))
+        .expect("preset");
+    let form = sdrmm_decoder::descriptor("nfm").expect("nfm").settings;
+    let width = form.iter().find(|field| field.key == "bandwidth_hz");
+    let moved = sdrmm_wire::WorkspaceNoticeKind::MovedChoices {
+        node: format!("preset:{preset}:0:ch0"),
+        fields: vec![width.expect("nfm has a width").label.clone()],
+    };
+
+    for applied in 1..=2 {
+        let path = format!("/api/presets/{preset}/apply");
+        let (status, body) = request(app.clone(), "POST", &path, None).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let detail = workspace_detail(&app, workspace).await;
+        let told: Vec<_> = detail.notices.into_iter().map(|told| told.notice).collect();
+        assert_eq!(told, vec![moved.clone(); applied]);
+        assert!(
+            detail
+                .snapshot
+                .graph
+                .node(&format!("preset:{preset}:0:ch0"))
+                .is_some()
+        );
+    }
 }
 
 #[tokio::test]

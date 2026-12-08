@@ -1,4 +1,5 @@
 use num_complex::Complex;
+use sdrmm_dsp::{Decibels, math::rng::Rng};
 
 use super::{
     BlePhy, Lane, Packet, RATE_HZ, Sink, Whitener, channel_index, crc_ok, crc24, rf_channel_at,
@@ -16,6 +17,19 @@ impl Sink for Collect {
     }
 }
 
+#[derive(Default)]
+struct Scope {
+    heard: Vec<(BlePhy, Vec<f32>, f64)>,
+}
+
+impl Sink for Scope {
+    fn packet(&mut self, _: Packet<'_>) {}
+
+    fn symbols(&mut self, soft: &[f32], phy: BlePhy, offset_hz: f64) {
+        self.heard.push((phy, soft.to_vec(), offset_hz));
+    }
+}
+
 pub(crate) fn pdu(length: usize) -> Vec<u8> {
     let mut pdu = vec![0x42, length as u8];
     pdu.extend((0..length).map(|k| (k * 29 + 7) as u8));
@@ -23,20 +37,9 @@ pub(crate) fn pdu(length: usize) -> Vec<u8> {
 }
 
 pub(crate) fn noise(iq: &mut [Complex<f32>], seed: u64, sigma: f32) {
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let mut uniform = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        ((state >> 11) as f64 / (1u64 << 53) as f64).max(1e-300)
-    };
+    let mut rng = Rng::mixed(seed);
     for sample in iq {
-        let radius = (-2.0 * uniform().ln()).sqrt();
-        let angle = std::f64::consts::TAU * uniform();
-        *sample += Complex::new(
-            (radius * angle.cos()) as f32 * sigma,
-            (radius * angle.sin()) as f32 * sigma,
-        );
+        *sample += rng.normal_pair(sigma);
     }
 }
 
@@ -55,7 +58,7 @@ pub(crate) fn on_air(
     for (n, sample) in iq.iter_mut().enumerate() {
         *sample *= Complex::from_polar(1.0, (step * n as f64) as f32);
     }
-    let sigma = (10f64.powf(-snr_db / 10.0) / 2.0).sqrt() as f32;
+    let sigma = ((-snr_db).db_to_power() / 2.0).sqrt() as f32;
     noise(&mut iq, seed, sigma);
     iq
 }
@@ -74,7 +77,34 @@ fn every_phy_loops_back_with_an_offset_carrier() {
     for phy in [BlePhy::Le1m, BlePhy::CodedS8, BlePhy::CodedS2] {
         let pdu = pdu(37);
         let found = receive(&on_air(&pdu, 12, phy, 61e3, 25.0, 3), 12);
-        assert_eq!(found.packets, vec![(pdu.clone(), phy)], "{phy:?}");
+        assert_eq!(found.packets, vec![(pdu, phy)], "{phy:?}");
+    }
+}
+
+#[test]
+fn every_phy_hands_the_scope_tight_soft_decisions() {
+    let pdu = pdu(37);
+    let bits = (pdu.len() + super::CRC_BYTES) * 8;
+    for (phy, count) in [
+        (BlePhy::Le1m, bits),
+        (BlePhy::CodedS8, 2 * (bits + super::coded::TERM_BITS)),
+        (BlePhy::CodedS2, 2 * (bits + super::coded::TERM_BITS)),
+    ] {
+        let mut lane = Lane::new(Some(12), channel_index(12)).unwrap();
+        let mut scope = Scope::default();
+        for block in on_air(&pdu, 12, phy, 61e3, 25.0, 3).chunks(2_048) {
+            lane.process(block, &mut scope);
+        }
+        assert_eq!(scope.heard.len(), 1, "{phy:?}");
+        let (heard, soft, offset_hz) = &scope.heard[0];
+        assert_eq!(*heard, phy);
+        assert_eq!(soft.len(), count, "{phy:?}");
+        let worst = soft
+            .iter()
+            .map(|value| (value.abs() - 1.0).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 0.5, "{phy:?} strays {worst} off its level");
+        assert!((offset_hz - 61e3).abs() < 5e3, "{phy:?} at {offset_hz} Hz");
     }
 }
 
@@ -104,7 +134,7 @@ fn whitening_follows_the_spec_register_for_every_channel() {
 fn the_crc_covers_the_pdu_least_significant_byte_first() {
     let pdu = pdu(10);
     let crc = crc24(&pdu);
-    let mut framed = pdu.clone();
+    let mut framed = pdu;
     framed.extend_from_slice(&crc.to_le_bytes()[..3]);
     assert!(crc_ok(&framed));
     framed[4] ^= 0x10;

@@ -20,25 +20,26 @@ import {
 import { gridLocator, usePositionStore } from "../../lib/position";
 import type { PatchNode, PositionFix, PositionSource } from "../../lib/types";
 import { useNow } from "../../lib/useNow";
-import { useWorkspaceContext } from "../context";
+import { useWorkspaceNow } from "../context";
 import { patchNode } from "../graph";
+import { Inspect, InspectSection } from "../inspector";
 import { GpsChoices } from "./GpsChoices";
 import { nmeaSuggestion, validHostPort } from "./gpsSource";
-import { FaceBody, FaceFooter, NodeShell } from "./NodeShell";
+import { FaceBody, FaceEmpty, NodeShell } from "./NodeShell";
 
 type Source<T extends PositionSource["type"]> = Extract<PositionSource, { type: T }>;
 
 type Change = (source: PositionSource) => void;
 
 export function GpsFace({ node }: { node: PatchNode }) {
-  const workspace = useWorkspaceContext();
+  const now = useWorkspaceNow();
   const state = usePositionStore((store) => store.sources[node.id]);
   if (node.kind !== "gps") {
     return null;
   }
   const source = node.data.source ?? null;
   const setSource = (next: PositionSource | null): void => {
-    workspace.edit((snapshot) => ({
+    now().edit((snapshot) => ({
       ...snapshot,
       graph: patchNode(snapshot.graph, node.id, (current) =>
         current.kind === "gps"
@@ -51,15 +52,19 @@ export function GpsFace({ node }: { node: PatchNode }) {
   const error = state?.error ?? null;
   if (source === null) {
     return (
-      <NodeShell node={node} title="GPS position" category="source">
-        <FaceBody>
-          <div className="flex flex-col gap-2 p-2">
+      <NodeShell node={node} title="GPS position" category="source" subtitle="no source">
+        <Inspect node={node.id}>
+          <InspectSection label="Source">
             <GpsChoices onChoose={setSource} />
-          </div>
+          </InspectSection>
+        </Inspect>
+        <FaceBody>
+          <FixReadout fix={null} phone={false} />
         </FaceBody>
       </NodeShell>
     );
   }
+  const waiting = fix === null ? (state?.waiting ?? null) : null;
   return (
     <NodeShell
       node={node}
@@ -68,30 +73,35 @@ export function GpsFace({ node }: { node: PatchNode }) {
       subtitle={
         source.type === "phone" ? (
           <PhoneStandingSaid phone={source.phone} error={error} />
+        ) : fix === null && waiting === null ? (
+          "no fix"
         ) : undefined
       }
     >
+      <Inspect node={node.id}>
+        <InspectSection label="Source">
+          <Chips inset="none">
+            <SourceChips source={source} onChange={setSource} />
+          </Chips>
+          <Button
+            type="button"
+            className={`${BTN_QUIET_DANGER} self-start`}
+            title="Free this node so you can pick a different source"
+            onClick={() => setSource(null)}
+          >
+            Forget source
+          </Button>
+        </InspectSection>
+      </Inspect>
       <FaceBody>
-        {fix !== null && <FixReadout fix={fix} phone={source.type === "phone"} />}
-        <Chips>
-          <SourceChips source={source} onChange={setSource} />
-        </Chips>
+        <FixReadout fix={fix} phone={source.type === "phone"} />
+        {waiting !== null && <FaceEmpty hint={waiting} />}
         {source.type === "phone" && <PhoneListFault />}
         {source.type === "nmea" && <SerialListFault />}
         {fix === null && error !== null && !shownAsStanding(source, error) && (
           <FaceFault message={error} />
         )}
       </FaceBody>
-      <FaceFooter>
-        <Button
-          type="button"
-          className={BTN_QUIET_DANGER}
-          title="Free this node so you can pick a different source"
-          onClick={() => setSource(null)}
-        >
-          Forget source
-        </Button>
-      </FaceFooter>
     </NodeShell>
   );
 }
@@ -140,19 +150,23 @@ function SerialListFault() {
   ) : null;
 }
 
-function FixReadout({ fix, phone }: { fix: PositionFix; phone: boolean }) {
-  const tilt = tiltLabel(fix);
+function FixReadout({ fix, phone }: { fix: PositionFix | null; phone: boolean }) {
+  const tilt = fix === null ? null : tiltLabel(fix);
   return (
     <Readouts>
       <Readout label="Position">
-        {fix.latitude.toFixed(6)}, {fix.longitude.toFixed(6)}
+        {fix === null ? null : `${fix.latitude.toFixed(6)}, ${fix.longitude.toFixed(6)}`}
       </Readout>
-      <Readout label="Grid">{gridLocator(fix.latitude, fix.longitude)}</Readout>
-      {fix.accuracy_m != null && <Readout label="Accuracy">±{fix.accuracy_m.toFixed(0)} m</Readout>}
-      {fix.speed_mps != null && (
-        <Readout label="Speed">{(fix.speed_mps * 3.6).toFixed(1)} km/h</Readout>
-      )}
-      {(phone || fix.heading_deg != null) && (
+      <Readout label="Grid">
+        {fix === null ? null : gridLocator(fix.latitude, fix.longitude)}
+      </Readout>
+      <Readout label="Accuracy">
+        {fix?.accuracy_m == null ? null : `±${fix.accuracy_m.toFixed(0)} m`}
+      </Readout>
+      <Readout label="Speed">
+        {fix?.speed_mps == null ? null : `${(fix.speed_mps * 3.6).toFixed(1)} km/h`}
+      </Readout>
+      {fix !== null && (phone || fix.heading_deg != null) && (
         <Readout label="Heading" title="True north">
           {headingLabel(fix)}
         </Readout>
@@ -162,7 +176,7 @@ function FixReadout({ fix, phone }: { fix: PositionFix; phone: boolean }) {
           {tilt}
         </Readout>
       )}
-      {phone && <FixAge time={fix.time} />}
+      {fix !== null && phone && <FixAge time={fix.time} />}
     </Readouts>
   );
 }
@@ -182,9 +196,10 @@ function SourceChips({ source, onChange }: { source: PositionSource; onChange: C
           title="Host and port of the gpsd daemon"
           value={source.address}
           onCommit={(address) => {
-            if (validHostPort(address)) {
-              onChange({ type: "gpsd", address });
+            if (!validHostPort(address)) {
+              return false;
             }
+            onChange({ type: "gpsd", address });
           }}
         />
       );

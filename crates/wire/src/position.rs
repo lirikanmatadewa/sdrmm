@@ -12,6 +12,8 @@ pub const MAX_POSITION_ENDPOINT_LEN: usize = 256;
 pub const MAX_POSITION_TIME_LEN: usize = 64;
 pub const MAX_YAW_RATE_DPS: f64 = 1_000.0;
 pub const MAX_HEADING_ACCURACY_DEG: f64 = 180.0;
+pub const WAITING_FOR_FIX: &str = "Waiting for a fix";
+pub const WIRE_A_POSITION: &str = "Wire a position";
 
 const fn default_nmea_update_interval_ms() -> u32 {
     DEFAULT_NMEA_UPDATE_INTERVAL_MS
@@ -128,7 +130,7 @@ pub struct GpsNode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct NmeaDeviceInfo {
+pub struct SerialDeviceInfo {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
@@ -143,8 +145,8 @@ pub struct NmeaDeviceInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct NmeaDevicesResponse {
-    pub devices: Vec<NmeaDeviceInfo>,
+pub struct SerialDevicesResponse {
+    pub devices: Vec<SerialDeviceInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -160,6 +162,9 @@ pub struct PositionFix {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_deg: Option<f64>,
     pub time: String,
+    /// `time` is on the server's clock, put there by a clock exchange.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub time_synced: bool,
     #[serde(flatten)]
     pub attitude: Attitude,
 }
@@ -228,6 +233,7 @@ mod tests {
             speed_mps: Some(12.0),
             track_deg: Some(180.0),
             time: "2026-08-14T12:00:00Z".to_owned(),
+            time_synced: false,
             attitude: Attitude::default(),
         }
     }
@@ -413,6 +419,14 @@ mod tests {
         assert!(json.get("attitude").is_none());
         assert!(json.get("pitch_deg").is_none());
         assert_eq!(serde_json::from_value::<PositionFix>(json).unwrap(), posed);
+
+        let synced = PositionFix {
+            time_synced: true,
+            ..fix()
+        };
+        let json = serde_json::to_value(&synced).unwrap();
+        assert_eq!(json["time_synced"], true);
+        assert_eq!(serde_json::from_value::<PositionFix>(json).unwrap(), synced);
 
         let plain: PositionFix = serde_json::from_str(
             r#"{"latitude":52.52,"longitude":13.405,"time":"2026-08-14T12:00:00Z"}"#,

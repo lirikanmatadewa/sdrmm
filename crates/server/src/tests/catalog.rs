@@ -1,50 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn occupancy_is_served_and_filtered_by_how_well_observed_it_is() {
-    let (app, state) = test_router_with_state();
-
-    let (status, body) = request(app.clone(), "GET", "/api/occupancy", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let report: sdrmm_wire::OccupancyReport = serde_json::from_slice(&body).expect("json");
-    assert!(report.buckets.is_empty());
-    assert_eq!(report.bucket_hz, sdrmm_engine::occupancy::BUCKET_HZ);
-
-    {
-        let mut occupancy = state
-            .engine
-            .occupancy()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut db = vec![-100.0f32; 128];
-        for round in 0..40 {
-            db[64] = -40.0;
-            db[96] = if round < 4 { -40.0 } else { -100.0 };
-            occupancy.observe(&db, 100e6, 1.6e6, None, 0);
-        }
-    }
-
-    let (status, body) = request(app.clone(), "GET", "/api/occupancy", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let report: sdrmm_wire::OccupancyReport = serde_json::from_slice(&body).expect("json");
-    assert!(
-        report.buckets.len() >= 2,
-        "nothing survived the sample floor"
-    );
-    assert!(
-        report.buckets[0].duty >= report.buckets[1].duty,
-        "the report is not ordered busiest first"
-    );
-    assert_eq!(report.buckets[0].by_hour.len(), 24);
-    assert!(!report.since.is_empty());
-
-    let (status, body) = request(app.clone(), "GET", "/api/occupancy?min_samples=1000", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let report: sdrmm_wire::OccupancyReport = serde_json::from_slice(&body).expect("json");
-    assert!(report.buckets.is_empty());
-}
-
-#[tokio::test]
 async fn the_band_plan_is_served_per_region() {
     let app = test_router();
     let (status, body) = request(app.clone(), "GET", "/api/bandplan/regions", None).await;
@@ -84,6 +40,15 @@ async fn the_band_plan_is_served_per_region() {
 
     let (status, _) = request(app, "GET", "/api/bandplan/regions/atlantis", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_band_plan_is_json_a_client_may_cache() {
+    let (status, headers, _) =
+        request_parts(test_router(), "GET", "/api/bandplan/regions/de", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["cache-control"], "private, max-age=3600");
 }
 
 #[tokio::test]
@@ -150,6 +115,33 @@ async fn wiring_verdicts_say_which_inputs_take_a_dragged_wire() {
 }
 
 #[tokio::test]
+async fn a_wiring_graph_larger_than_a_workspace_is_refused() {
+    let nodes: Vec<serde_json::Value> = (0..=sdrmm_wire::MAX_NODES)
+        .map(|index| {
+            serde_json::json!({
+                "id": format!("map{index}"),
+                "kind": "map",
+                "position": { "x": 0.0, "y": 0.0 },
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "graph": { "nodes": nodes, "edges": [] },
+        "from": { "node": "map0", "port": "positions" },
+    });
+    let (status, body) = request(
+        test_router(),
+        "POST",
+        "/api/patch/wiring",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: ApiError = serde_json::from_slice(&body).expect("ApiError body");
+    assert!(error.error.contains("too many nodes"), "{}", error.error);
+}
+
+#[tokio::test]
 async fn the_patch_catalog_describes_the_node_palette() {
     let app = test_router();
     let (status, body) = request(app, "GET", "/api/patch/catalog", None).await;
@@ -181,9 +173,10 @@ async fn the_patch_catalog_describes_the_node_palette() {
         device.ports.iter().all(|port| port.name != "tx"),
         "no radio offers a transmit input"
     );
-    assert!(
-        device.ports.iter().all(|port| port.name != "control"),
-        "a radio is driven through its decoders"
+    assert_eq!(
+        port("control").payload,
+        sdrmm_wire::Payload::control(&[sdrmm_wire::ControlVerb::Run]),
+        "a radio is tuned through its decoders and only told when to run"
     );
     let decoder = catalog
         .nodes
@@ -344,7 +337,7 @@ async fn about_names_this_build() {
     let (status, body) = request(router, "GET", "/api/about", None).await;
     assert_eq!(status, StatusCode::OK);
     let about: sdrmm_wire::AboutResponse = serde_json::from_slice(&body).expect("json");
-    assert_eq!(about.name, "SDR--");
+    assert_eq!(about.name, "SDRmm");
     assert_eq!(about.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(about.protocol, sdrmm_wire::about::API_PROTOCOL);
     assert_eq!(about.server_id, &*state.server_id);

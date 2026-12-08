@@ -1,21 +1,16 @@
-import { useState } from "react";
 import { Button } from "../../components/BaseControls";
 import { BTN_SM, TABLE_CELL, TABLE_HEAD } from "../../components/controls";
-import { MHZ_DIGITS } from "../../components/format";
-import { OptionalNumberField } from "../../components/NumberField";
 import { Unit } from "../../components/Unit";
-import type { DmrChannelEntry, TrunkChannel } from "../../lib/types";
+import type { TrunkChannel, TrunkChannelEntry } from "../../lib/types";
+import { FaceEmpty } from "./NodeShell";
 import {
-  channelEntry,
-  MAX_LOGICAL_CHANNEL,
   planSummary,
   trunkChannelSourceHint,
   trunkChannelSourceLabel,
   trunkChannelSourceTone,
   usable,
-  withChannel,
   withoutChannel,
-} from "./dmrTrunk";
+} from "./trunk";
 
 export function ChannelPlanTable({
   label,
@@ -23,28 +18,21 @@ export function ChannelPlanTable({
   entries,
   found,
   following,
+  hint,
   onChange,
 }: {
   label: string;
   rows: readonly TrunkChannel[];
-  entries: readonly DmrChannelEntry[];
-  found: readonly DmrChannelEntry[];
+  entries: readonly TrunkChannelEntry[];
+  found: readonly TrunkChannelEntry[];
   following: ReadonlySet<number>;
-  onChange: (entries: DmrChannelEntry[]) => void;
+  /** What the empty table waits for, if it waits for a setting. */
+  hint?: string | null;
+  onChange: (entries: TrunkChannelEntry[]) => void;
 }) {
-  const [lcn, setLcn] = useState<number | null>(null);
-  const [mhz, setMhz] = useState<number | null>(null);
-  const pending = channelEntry(lcn, mhz);
-  const add = () => {
-    if (pending === null) {
-      return;
-    }
-    onChange(withChannel(entries, pending));
-    setLcn(null);
-    setMhz(null);
-  };
+  const summary = planSummary(rows);
   return (
-    <div className="border-b border-line">
+    <div className="flex min-h-32 flex-1 flex-col">
       <div className="flex items-center justify-between gap-2 px-2 pt-2">
         <span className="legend">{label}</span>
         {found.length > 0 && (
@@ -53,12 +41,12 @@ export function ChannelPlanTable({
           </Button>
         )}
       </div>
-      <div className="max-h-48 overflow-y-auto">
+      <div className="m-2 flex min-h-0 flex-1 flex-col overflow-y-auto rounded-control border border-line">
         <table className="w-full border-collapse font-mono text-xs">
           <thead className="sticky top-0 bg-panel">
             <tr>
-              <th className={`${TABLE_HEAD} text-right`}>LCN</th>
-              <th className={`${TABLE_HEAD} text-right`}>
+              <th className={`${TABLE_HEAD} w-0 text-right`}>LCN</th>
+              <th className={`${TABLE_HEAD} w-0 text-right`}>
                 <Unit symbol="MHz" />
               </th>
               <th className={TABLE_HEAD}>Known by</th>
@@ -71,7 +59,7 @@ export function ChannelPlanTable({
             {rows.map((channel) => (
               <tr
                 key={channel.logical_channel}
-                className={following.has(channel.logical_channel) ? "bg-accent/10" : undefined}
+                className={`border-t border-line ${following.has(channel.logical_channel) ? "bg-accent/10" : ""}`}
               >
                 <td className={`${TABLE_CELL} text-right text-ink`}>{channel.logical_channel}</td>
                 <td
@@ -104,34 +92,9 @@ export function ChannelPlanTable({
             ))}
           </tbody>
         </table>
+        {rows.length === 0 && <FaceEmpty hint={hint ?? undefined} />}
       </div>
-      <div className="flex items-center gap-2 px-2 pt-2">
-        <OptionalNumberField
-          label="Logical channel to add"
-          placeholder="LCN"
-          value={lcn}
-          min={0}
-          max={MAX_LOGICAL_CHANNEL}
-          step={1}
-          className="w-16"
-          onCommit={setLcn}
-        />
-        <OptionalNumberField
-          label="Frequency to add"
-          placeholder="451.0125"
-          value={mhz}
-          min={0}
-          step={0.0125}
-          digits={MHZ_DIGITS}
-          className="w-28"
-          unit="MHz"
-          onCommit={setMhz}
-        />
-        <Button type="button" className={BTN_SM} disabled={pending === null} onClick={add}>
-          Add
-        </Button>
-      </div>
-      <p className="px-2 py-2 text-xs text-ink-dim">{planSummary(rows)}</p>
+      {summary !== null && <p className="px-2 pb-2 text-xs text-ink-dim">{summary}</p>}
     </div>
   );
 }

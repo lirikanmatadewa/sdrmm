@@ -12,13 +12,20 @@ publish = false
 name = "sdrmm-desktop"
 path = "src/main.rs"
 
+[[bin]]
+name = "sdrmm-desktop-helper"
+path = "src/helper.rs"
+
 [lints]
 workspace = true
 
 [features]
-default = ["soapy", "sdrplay", "rtlsdr", "hackrf", "airspy", "airspyhf", "funcube", "espsdr", "ad936x", "net-client", "gpu-fft"]
+default = ["soapy", "sdrplay", "aaronia", "tektronix", "signalhound", "rtlsdr", "hackrf", "airspy", "airspyhf", "funcube", "espsdr", "ad936x", "net-client", "gpu-fft"]
 soapy = ["sdrmm-server/soapy", "sdrmm-engine/soapy", "dep:sdrmm-device-soapy"]
 sdrplay = ["sdrmm-server/sdrplay", "sdrmm-engine/sdrplay"]
+aaronia = ["sdrmm-server/aaronia", "sdrmm-engine/aaronia"]
+tektronix = ["sdrmm-server/tektronix", "sdrmm-engine/tektronix"]
+signalhound = ["sdrmm-server/signalhound", "sdrmm-engine/signalhound"]
 rtlsdr = ["sdrmm-server/rtlsdr", "sdrmm-engine/rtlsdr"]
 hackrf = ["sdrmm-server/hackrf", "sdrmm-engine/hackrf"]
 airspy = ["sdrmm-server/airspy", "sdrmm-engine/airspy"]
@@ -28,24 +35,34 @@ espsdr = ["sdrmm-server/espsdr", "sdrmm-engine/espsdr"]
 ad936x = ["sdrmm-server/ad936x", "sdrmm-engine/ad936x"]
 net-client = ["sdrmm-server/net-client", "sdrmm-engine/net-client"]
 gpu-fft = ["sdrmm-server/gpu-fft", "sdrmm-engine/gpu-fft"]
+dvsi = ["sdrmm-server/dvsi"]
 
 [build-dependencies]
-tauri-build = { version = "2.7", features = [] }
+winresource = "0.1.34"
 
 [dependencies]
 sdrmm-server.workspace = true
+sdrmm-channels = { workspace = true, features = ["synth"] }
+sdrmm-array.workspace = true
 sdrmm-engine.workspace = true
+sdrmm-plugins.workspace = true
 sdrmm-device-soapy = { workspace = true, optional = true }
 anyhow.workspace = true
-tauri = { version = "2.12", features = [] }
-tauri-plugin-updater = { version = "2.13", default-features = false, features = ["zip", "system-proxy"] }
-tauri-plugin-dialog = "2"
-rfd = { version = "0.16", default-features = false }
-tauri-plugin-notification = "2.5.1"
-serde_json.workspace = true
+cef = { version = "158.0.0", default-features = false, features = ["sandbox"] }
+cargo-packager-updater = "0.2.3"
+dirs.workspace = true
+notify-rust = "4.19.0"
+opener = { version = "0.9.0", features = ["reveal"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "common-controls-v6"] }
+semver = "1"
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 tracing.workspace = true
-tauri-plugin-opener = "2.7.0"
+url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSThread"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,16 +1,17 @@
-use std::fmt::Write as _;
-
-use sdrmm_dsp::hdlc_fcs_ok;
-use sdrmm_wire::{
-    DecoderEvent, TetrapolAddress, TetrapolLogicalChannel, TetrapolMessage, TetrapolPayload,
-};
+use crate::tetrapol::TetrapolAddress;
+use crate::tetrapol::TetrapolLogicalChannel;
+use crate::tetrapol::TetrapolMessage;
+use crate::tetrapol::TetrapolPayload;
+use sdrmm_crypto::hex_string as hex;
+use sdrmm_dsp::{fnv1a, hdlc_fcs_ok};
+use sdrmm_wire::DecoderEvent;
 
 use super::{
     assembly::{Assembler, MAX_FRAME_BYTES, Step},
     coding::{BLOCK_BYTES, Block, Decoded},
     message,
 };
-use crate::ChannelOutputs;
+use sdrmm_decoder::ChannelOutputs;
 
 const SUPERFRAME: u64 = 200;
 const HALF_SUPERFRAME: u64 = 100;
@@ -138,26 +139,6 @@ impl Recent {
         self.next = (self.next + 1) % RECENT;
         true
     }
-
-    fn reset(&mut self) {
-        self.entries = [None; RECENT];
-    }
-}
-
-fn fnv(parts: &[&[u8]]) -> u64 {
-    parts
-        .iter()
-        .flat_map(|part| part.iter())
-        .fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
-        })
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
 }
 
 fn du(info: &[u8]) -> Option<Du<'_>> {
@@ -197,6 +178,15 @@ fn tpdu(info: &[u8]) -> Option<&[u8]> {
     info.get(3..3 + len)
 }
 
+/// The terminals a paging frame calls.
+fn paged(frame: &[u8]) -> impl Iterator<Item = TetrapolAddress> + '_ {
+    frame
+        .get(BLOCK_BYTES..BLOCK_BYTES + 2 * PCH_ADDRESSES)
+        .into_iter()
+        .flat_map(|addresses| addresses.as_chunks::<2>().0)
+        .filter_map(|&[high, low]| message::address(high, low))
+}
+
 #[derive(Clone, Copy)]
 struct Origin {
     route: Route,
@@ -219,6 +209,7 @@ pub(crate) struct Link {
     voice: Voice,
     traffic_at: Option<u64>,
     code: u8,
+    /// Frames the link rejected so far, as its messages report them.
     rejected: u32,
 }
 
@@ -241,12 +232,10 @@ impl Link {
         }
     }
 
-    pub(crate) fn rejected(&self) -> u32 {
-        self.rejected
-    }
-
-    pub(crate) fn reject(&mut self) {
+    /// Books a frame that failed its checks, and counts it for the messages' own report.
+    pub(crate) fn reject(&mut self, out: &mut ChannelOutputs) {
         self.rejected = self.rejected.saturating_add(1);
+        out.reject(1);
     }
 
     pub(crate) fn reset(&mut self) {
@@ -258,11 +247,6 @@ impl Link {
             assembler.clear();
         }
         self.segments.reset();
-    }
-
-    pub(crate) fn forget(&mut self) {
-        self.reset();
-        self.recent.reset();
     }
 
     pub(crate) fn frame(&mut self, decoded: Option<(Decoded, u8)>, out: &mut ChannelOutputs) {
@@ -343,7 +327,7 @@ impl Link {
 
     fn stepped(&mut self, step: Step, route: Route, out: &mut ChannelOutputs) {
         if step.lost {
-            self.reject();
+            self.reject(out);
         }
         let Some(completed) = step.completed else {
             return;
@@ -365,16 +349,12 @@ impl Link {
     }
 
     fn paging(&mut self, frame: &[u8], origin: Origin, out: &mut ChannelOutputs) {
-        let terminals: Vec<TetrapolAddress> = frame
-            .get(BLOCK_BYTES..BLOCK_BYTES + 2 * PCH_ADDRESSES)
-            .into_iter()
-            .flat_map(|addresses| addresses.as_chunks::<2>().0)
-            .filter_map(|&[high, low]| message::address(high, low))
-            .collect();
-        if terminals.is_empty() || !self.recent.fresh(fnv(&[frame]), origin.start) {
+        if paged(frame).next().is_none() || !self.recent.fresh(fnv1a(&[frame]), origin.start) {
             return;
         }
-        let payload = TetrapolPayload::Paging { terminals };
+        let payload = TetrapolPayload::Paging {
+            terminals: paged(frame).collect(),
+        };
         self.emit(origin, None, payload, frame, out);
     }
 
@@ -384,7 +364,7 @@ impl Link {
         }
         if !hdlc_fcs_ok(frame) {
             if self.superframe.is_some() || self.traffic(origin.start) {
-                self.reject();
+                self.reject(out);
             }
             return;
         }
@@ -407,7 +387,7 @@ impl Link {
                 }) => {
                     let (lost, done) = self.segments.push(reference, packet, last, data);
                     if lost {
-                        self.reject();
+                        self.reject(out);
                     }
                     if done {
                         let mut tsdu = [0u8; MAX_TSDU];
@@ -417,7 +397,7 @@ impl Link {
                         self.tsdu(&tsdu[..len], address, origin, out);
                     }
                 }
-                None => self.reject(),
+                None => self.reject(out),
             }
         } else if command & 1 == 0
             && let Some(tsdu) = tpdu(info)
@@ -447,7 +427,7 @@ impl Link {
         if message::first_bch_block(tsdu).is_some() {
             head[1] &= !message::BCH_BLOCK_BIT;
         }
-        let key = fnv(&[&key_address, &head[..head_len], &stable[head_len..]]);
+        let key = fnv1a(&[&key_address, &head[..head_len], &stable[head_len..]]);
         if self.recent.fresh(key, origin.start) {
             self.emit(origin, address, payload, tsdu, out);
         }
@@ -468,7 +448,7 @@ impl Link {
         data: &[u8],
         out: &mut ChannelOutputs,
     ) {
-        out.events.push(DecoderEvent::Tetrapol(TetrapolMessage {
+        out.events.push(DecoderEvent::of(&TetrapolMessage {
             channel: self.channel(origin.start),
             frame: self
                 .frame_number(origin.start)
@@ -487,7 +467,7 @@ impl Link {
         }
         let seconds = self.voice.frames as f32 * FRAME_S;
         self.voice.frames = 0;
-        out.events.push(DecoderEvent::Tetrapol(TetrapolMessage {
+        out.events.push(DecoderEvent::of(&TetrapolMessage {
             channel: TetrapolLogicalChannel::Traffic,
             frame: None,
             scrambling: self.voice.scrambling,

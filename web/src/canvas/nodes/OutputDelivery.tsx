@@ -3,13 +3,13 @@ import { FaceFault } from "../../components/face/Fault";
 import { FaceStats, Stat } from "../../components/face/Stats";
 import { formatCount } from "../../components/format";
 import type { ServerEvent } from "../../lib/types";
-import { useWorkspaceContext } from "../context";
+import { useWorkspaceSelect } from "../context";
 import { FaceFooter } from "./NodeShell";
 
 export type DeliveryStatus = Extract<ServerEvent, { type: "EventOutputStatus" }>["data"];
 
 export function OutputDelivery({ node }: { node: string }) {
-  const { socket } = useWorkspaceContext();
+  const socket = useWorkspaceSelect((workspace) => workspace.socket);
   const [status, setStatus] = useState<DeliveryStatus | null>(null);
   useEffect(() => {
     const offEvent = socket.on("event", (event: ServerEvent) => {
@@ -25,24 +25,20 @@ export function OutputDelivery({ node }: { node: string }) {
 }
 
 export function DeliveryReadout({ status }: { status: DeliveryStatus | null }) {
-  if (status === null) {
-    return null;
-  }
+  const failed = status?.failed ?? 0;
   return (
     <>
-      {status.error ? <FaceFault message="Delivery failed" detail={status.error} /> : null}
-      {status.delivered + status.failed > 0 && (
-        <FaceFooter>
-          <FaceStats>
-            <Stat label="Sent" title="Events delivered">
-              {formatCount(status.delivered)}
-            </Stat>
-            <Stat label="Failed" title="Events not delivered">
-              {formatCount(status.failed)}
-            </Stat>
-          </FaceStats>
-        </FaceFooter>
-      )}
+      {status?.error ? <FaceFault message="Delivery failed" detail={status.error} /> : null}
+      <FaceFooter>
+        <FaceStats>
+          <Stat label="Sent" title="Events delivered">
+            {formatCount(status?.delivered ?? 0)}
+          </Stat>
+          <Stat label="Failed" title="Events not delivered" tone={failed > 0 ? "warn" : undefined}>
+            {formatCount(failed)}
+          </Stat>
+        </FaceStats>
+      </FaceFooter>
     </>
   );
 }

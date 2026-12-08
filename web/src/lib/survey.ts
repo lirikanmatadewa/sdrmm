@@ -1,17 +1,11 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
-import { create } from "zustand";
 import { controlSurvey, surveyQuery } from "./api";
 import { omitNodes } from "./byNode";
-import { clearAction, failAction } from "./refusals";
-import type {
-  ServerEvent,
-  SurveyAction,
-  SurveyCell,
-  SurveyGrid,
-  SurveyStop,
-  SurveyUpdate,
-} from "./types";
+import { SURVEY_LIMITS } from "./limits";
+import { defineLiveStore, type LiveState } from "./liveStore";
+import { clearAction, flagAction } from "./refusals";
+import type { SurveyAction, SurveyCell, SurveyGrid, SurveyStop, SurveyUpdate } from "./types";
 import { useSeed } from "./useSeed";
 
 export interface SurveyState {
@@ -24,13 +18,15 @@ export interface SurveyState {
   behind: boolean;
 }
 
-export interface SurveyStore {
+interface Surveys {
   byNode: Readonly<Record<string, SurveyState>>;
-  observe: (event: ServerEvent) => void;
-  seed: (grid: SurveyGrid) => void;
-  forget: (nodes: readonly string[]) => void;
-  reset: () => void;
 }
+
+interface SurveyActions {
+  seed: (grid: SurveyGrid) => void;
+}
+
+export type SurveyStore = LiveState<Surveys, SurveyActions>;
 
 export const EMPTY_SURVEY: SurveyState = {
   cells: [],
@@ -42,15 +38,13 @@ export const EMPTY_SURVEY: SurveyState = {
   behind: false,
 };
 
-const METRES_PER_DEG_LON = 111_320;
-const METRES_PER_DEG_LAT = 110_540;
-const CELL_M = 10;
-
 export function cellKey(cell: SurveyCell): string {
   const lat = (cell.latitude * Math.PI) / 180;
-  const x = cell.longitude * METRES_PER_DEG_LON * Math.max(0.01, Math.cos(lat));
-  const y = cell.latitude * METRES_PER_DEG_LAT;
-  return `${Math.round(cell.frequency_hz)}:${Math.round(x / CELL_M)}:${Math.round(y / CELL_M)}`;
+  const cos = Math.max(SURVEY_LIMITS.min_cos_lat, Math.cos(lat));
+  const x = cell.longitude * SURVEY_LIMITS.metres_per_degree_lon * cos;
+  const y = cell.latitude * SURVEY_LIMITS.metres_per_degree_lat;
+  const cellM = SURVEY_LIMITS.cell_m;
+  return `${Math.round(cell.frequency_hz)}:${Math.round(x / cellM)}:${Math.round(y / cellM)}`;
 }
 
 export function withCell(
@@ -93,34 +87,35 @@ function followed(previous: SurveyState, update: SurveyUpdate): SurveyState {
   };
 }
 
-export const useSurveyStore = create<SurveyStore>((set) => ({
-  byNode: {},
-  observe: (event) => {
-    if (event.type === "Hello") {
-      set({ byNode: {} });
-    } else if (event.type === "SurveyUpdate") {
+export const useSurveyStore = defineLiveStore<Surveys, SurveyActions>({
+  name: "survey",
+  lifetime: "workspace",
+  initial: () => ({ byNode: {} }),
+  observe: (event, set) => {
+    if (event.type === "SurveyUpdate") {
       const { node, update } = event.data;
       set((state) => ({
         byNode: { ...state.byNode, [node]: followed(state.byNode[node] ?? EMPTY_SURVEY, update) },
       }));
     }
   },
-  seed: (grid) =>
-    set((state) => ({
-      byNode: {
-        ...state.byNode,
-        [grid.node]: {
-          ...(state.byNode[grid.node] ?? EMPTY_SURVEY),
-          cells: grid.cells,
-          recording: grid.recording,
-          dropped: grid.dropped ?? 0,
-          behind: false,
+  forgetNodes: (state, nodes) => ({ byNode: omitNodes(state.byNode, nodes) }),
+  actions: (set) => ({
+    seed: (grid) =>
+      set((state) => ({
+        byNode: {
+          ...state.byNode,
+          [grid.node]: {
+            ...(state.byNode[grid.node] ?? EMPTY_SURVEY),
+            cells: grid.cells,
+            recording: grid.recording,
+            dropped: grid.dropped ?? 0,
+            behind: false,
+          },
         },
-      },
-    })),
-  forget: (nodes) => set((state) => ({ byNode: omitNodes(state.byNode, nodes) })),
-  reset: () => set({ byNode: {} }),
-}));
+      })),
+  }),
+});
 
 export const SURVEY_ACTION = "Survey";
 
@@ -156,7 +151,7 @@ export function useSurveyControl(node: string): {
       seedSurvey(grid);
       clearAction(node, SURVEY_ACTION);
     },
-    onError: (error) => failAction(node, SURVEY_ACTION, error),
+    onError: (error) => flagAction(node, SURVEY_ACTION, error),
   });
   return { control: (action) => send.mutate(action), pending: send.isPending };
 }
