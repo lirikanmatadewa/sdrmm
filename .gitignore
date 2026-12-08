@@ -56,3 +56,6 @@ site/downloads/worker-configuration.d.ts
 .superpowers
 
 promo/
+# pixi environments
+.pixi/*
+!.pixi/config.toml
